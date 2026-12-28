@@ -31,6 +31,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/receiptcontent"
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
 	"github.com/luckyPipewrench/pipelock/internal/redact"
+	"github.com/luckyPipewrench/pipelock/internal/scanner"
 	"github.com/luckyPipewrench/pipelock/internal/session"
 	"github.com/luckyPipewrench/pipelock/internal/verification"
 )
@@ -106,10 +107,18 @@ const (
 // receipt altogether.
 var ErrExtensionMerge = errors.New("receipt extension merge failed")
 
+// ErrEmitterUnhealthy identifies a repeat refusal after a writer failure.
+// The original error remains available through errors.Is.
+var ErrEmitterUnhealthy = errors.New("receipt emitter unhealthy")
+
 // ErrReceiptPostAdvance means the v1 chain position was consumed before its
 // recorder write finished. A required group must stop admissions because the
 // missing position cannot be safely retried on another shard.
 var ErrReceiptPostAdvance = errors.New("receipt chain advanced before persistence failed")
+
+// ErrReceiptNotAppended means the recorder refused the receipt before its
+// chain position was consumed. Retrying on the same writer cannot duplicate it.
+var ErrReceiptNotAppended = errors.New("receipt was not appended")
 
 // Emitter produces signed action receipts and writes them to the flight recorder.
 // It is safe for concurrent use - the underlying recorder handles its own locking.
@@ -218,6 +227,7 @@ type Emitter struct {
 
 // EmitterConfig holds the configuration for creating an Emitter.
 type EmitterConfig struct {
+	NativeCapacity *aelpkg.Capacity
 	// StartupVerification reports and cancels successor history verification.
 	// It is not retained by receipt emission or by a later startup.
 	StartupVerification verification.Options
@@ -359,7 +369,7 @@ func NewEmitter(cfg EmitterConfig) *Emitter {
 		e.linkPredecessor()
 		e.chainMu.Unlock()
 	}
-	e.nativeAEL = aelpkg.NewEmitter(cfg.Recorder, cfg.PrivKey, runNonce, cfg.HeartbeatSeconds)
+	e.nativeAEL = aelpkg.NewEmitter(cfg.Recorder, cfg.PrivKey, runNonce, cfg.HeartbeatSeconds, cfg.NativeCapacity)
 	return e
 }
 
@@ -592,8 +602,24 @@ func (e *Emitter) SignerKeyHex() string {
 
 // EmitOpts holds the per-decision context for emitting a receipt.
 type EmitOpts struct {
+	// RequireStorage reserves space for a required pre-forward decision.
+	// On a buffered outcome it only marks the result as owed.
+	RequireStorage bool `json:"-"`
+	// A stream opening can reserve its result without signing an intent.
+	// A terminal record can use the allowance for its own opening or
+	// for the parent action that was refused before forwarding.
+	ReserveResult          bool   `json:"-"`
+	SettleResultFor        string `json:"-"`
+	NativeLease            *aelpkg.Lease
+	NativeTerminalLease    *aelpkg.Lease
+	nativeEmitter          *Emitter
+	resultOwner            *recorder.ReceiptOwner
+	requiredHeartbeat      bool
 	promptInjectionModeSet bool
 	promptInjectionMode    string
+	// ContentScanContext can cancel an ordinary action's content inspection.
+	// Once the scan succeeds, the emission owns append and confirmation.
+	ContentScanContext context.Context `json:"-"`
 	// ShardIndex is selected once at admission and copied into later outcome,
 	// failure-marker, and v2 emissions. It is runtime-only, never signed JSON.
 	ShardIndex            int
@@ -735,20 +761,43 @@ func (e *Emitter) DurabilityBlocks() uint64 {
 // single heartbeat on crash is acceptable because the resulting gap is
 // detectable in the chain and self-heals on the next beat.
 func (e *Emitter) EmitHeartbeat() error {
+	return e.emitHeartbeat(false)
+}
+
+// EmitRequiredHeartbeat stops admission before returning a pre-write
+// reservation refusal. Existing leases can still record their outcomes.
+func (e *Emitter) EmitRequiredHeartbeat() error {
+	return e.emitHeartbeat(true)
+}
+
+func (e *Emitter) emitHeartbeat(required bool) error {
 	if e == nil {
 		return nil
 	}
 	return e.emitWithControl(EmitOpts{
-		ActionID:  NewActionID(),
-		Verdict:   config.ActionAllow,
-		Transport: sessionControlTransport,
-		Target:    sessionHeartbeatTarget,
+		ActionID:          NewActionID(),
+		Verdict:           config.ActionAllow,
+		Transport:         sessionControlTransport,
+		Target:            sessionHeartbeatTarget,
+		requiredHeartbeat: required,
 	}, false, func() (*SessionControl, error) {
 		return &SessionControl{
 			Kind:      SessionControlHeartbeat,
 			Heartbeat: &SessionHeartbeat{},
 		}, nil
 	})
+}
+
+// Only a pre-append reservation refusal can request a drain. A write
+// or sync failure must still take the runtime's immediate failure path.
+func (e *Emitter) heartbeatReservationError(opts EmitOpts, err error) error {
+	if opts.requiredHeartbeat && errors.Is(err, recorder.ErrReservation) && !errors.Is(err, recorder.ErrDurabilityInherited) {
+		if capacity := e.NativeCapacity(); capacity != nil {
+			capacity.Stop(err)
+			return errors.Join(aelpkg.ErrCapacity, err)
+		}
+	}
+	return err
 }
 
 // EmitSessionClose emits a signed session_close control receipt that seals the
@@ -789,6 +838,120 @@ func (e *Emitter) EmitSessionClose(closeReason string) error {
 	})
 }
 
+// NativeCapacity returns the coordinator for this emitter's native stream.
+func (e *Emitter) NativeCapacity() *aelpkg.Capacity {
+	if e == nil {
+		return nil
+	}
+	return e.nativeAEL.Capacity()
+}
+
+// ReserveNativeRecords holds the maximum encoded size of each record the
+// mediated unit can owe. NewActionID returns canonical UUIDv7 text and
+// ActionUnclassified is the longest valid class.
+func (e *Emitter) ReserveNativeRecords(records int) (*aelpkg.Lease, error) {
+	if e == nil {
+		return nil, nil
+	}
+	return e.nativeAEL.Reserve(records, aelpkg.ActivityRecordLimit(len(ActionUnclassified), maxActionIDBytes))
+}
+
+// AdmitNative reserves native evidence space for the lifetime of a mediated
+// unit. The shared stop remains in force across signed runs.
+func (e *Emitter) AdmitNative(opts EmitOpts, records int) (EmitOpts, error) {
+	select {
+	case <-e.NativeCapacity().Stopped():
+		return opts, aelpkg.ErrCapacity
+	default:
+	}
+	if e == nil || !e.nativeAEL.Opened() || errors.Is(e.HealthError(), errEmitterRetired) {
+		// An aborted replacement can leave the retired writer published.
+		// Continue policy inspection so an existing denial keeps its reason.
+		// Required effects still pass the receipt health gate before forwarding.
+		return opts, nil
+	}
+	lease, err := e.ReserveNativeRecords(records)
+	if err == nil || errors.Is(err, aelpkg.ErrUnavailable) {
+		// A waived admission still routes warnings to the selected writer.
+		opts.nativeEmitter = e
+	}
+	if err == nil {
+		opts.NativeLease = lease
+	}
+	return opts, err
+}
+
+// ReserveNativeChild admits another unit on the same signed stream.
+func (opts EmitOpts) ReserveNativeChild(records int) (EmitOpts, error) {
+	lease, err := opts.NativeLease.Reserve(records)
+	// A stream and each of its messages finish independently.
+	opts.resultOwner = nil
+	opts.NativeLease = lease
+	opts.NativeTerminalLease = nil
+	return opts, err
+}
+
+// ReserveNativeTerminal sets aside part of the admitted budget for terminal
+// evidence. Supporting decisions cannot consume the terminal reservation.
+func (opts EmitOpts) ReserveNativeTerminal() (EmitOpts, error) {
+	// A terminal outcome, a stream close decision, and a failure marker.
+	const terminalRecords = 3
+	terminal, err := opts.NativeLease.Split(terminalRecords)
+	if err != nil {
+		opts.NativeLease.Release()
+		return EmitOpts{}, err
+	}
+	opts.NativeTerminalLease = terminal
+	return opts, nil
+}
+
+// WithResultOwner gives a single-phase admission a lifetime even when an
+// embedded caller has no native lease. Paired replies can outlive the request
+// and continue to use their own settlement path.
+func (opts EmitOpts) WithResultOwner() EmitOpts {
+	if opts.NativeLease == nil && opts.resultOwner == nil {
+		opts.resultOwner = new(recorder.ReceiptOwner)
+		opts.resultOwner.Retain()
+	}
+	return opts
+}
+
+// ReleaseNativeAdmission settles both parts of the unit's reservation.
+func (opts EmitOpts) ReleaseNativeAdmission() {
+	opts.NativeLease.Release()
+	opts.NativeTerminalLease.Release()
+	opts.resultOwner.Release()
+}
+
+// NativeTerminal routes standalone close or outcome evidence to its reserved
+// slots. The returned options also keep any follow-up failure marker there.
+func (opts EmitOpts) NativeTerminal() EmitOpts {
+	if opts.NativeTerminalLease != nil {
+		opts.NativeLease = opts.NativeTerminalLease
+		opts.NativeTerminalLease = nil
+	}
+	return opts
+}
+
+// InheritAdmission routes a receipt to the shard and reservation for its unit.
+func (opts EmitOpts) InheritAdmission(admission EmitOpts) EmitOpts {
+	// A result can be reported through its stream's options. Keep the owner
+	// of the message that reserved it.
+	if opts.resultOwner == nil {
+		opts.resultOwner = admission.resultOwner
+	}
+	if admission.ShardSelected {
+		opts.ShardIndex = admission.ShardIndex
+		opts.ShardSelected = true
+	}
+	if admission.NativeLease != nil {
+		opts.NativeLease = admission.NativeLease
+		opts.NativeTerminalLease = admission.NativeTerminalLease
+		opts.nativeEmitter = admission.nativeEmitter
+	}
+	return opts
+}
+
 // Emit creates, signs, and records an action receipt for a proxy decision.
 // The call is synchronous through the recorder mutex - same as recordDecision.
 // Errors are returned but should be logged, not propagated to callers.
@@ -815,7 +978,7 @@ func (e *Emitter) emitWithControl(opts EmitOpts, durable bool, buildControl lock
 	}
 	if healthErr := e.HealthError(); healthErr != nil {
 		e.recordFailure(FailReasonUnavailable)
-		return fmt.Errorf("receipt emitter unhealthy: %w", healthErr)
+		return fmt.Errorf("%w: %w", ErrEmitterUnhealthy, healthErr)
 	}
 
 	actionType := e.classifyAction(opts)
@@ -865,9 +1028,15 @@ func (e *Emitter) emitWithControl(opts EmitOpts, durable bool, buildControl lock
 		reduceActionTargets(&tmpl.ActionRecord)
 	} else {
 		var scanErr error
-		tmpl, content, scanErr = e.scanActionContent(tmpl)
+		ctx := opts.ContentScanContext
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		tmpl, content, scanErr = e.scanActionContent(ctx, tmpl)
 		if scanErr != nil {
-			e.recordFailure(FailReasonContent)
+			if !IsContentScanCanceled(scanErr) {
+				e.recordFailure(FailReasonContent)
+			}
 			return fmt.Errorf("validating receipt content: %w", scanErr)
 		}
 	}
@@ -910,10 +1079,15 @@ func (e *Emitter) emitWithControl(opts EmitOpts, durable bool, buildControl lock
 	// signer rotation cannot append after the old native AEL run is closed.
 	if healthErr := e.HealthError(); healthErr != nil {
 		e.recordFailure(FailReasonUnavailable)
-		return fmt.Errorf("receipt emitter unhealthy: %w", healthErr)
+		return fmt.Errorf("%w: %w", ErrEmitterUnhealthy, healthErr)
+	}
+	if !lifecycle && opts.ContentScanContext != nil {
+		if err := opts.ContentScanContext.Err(); err != nil {
+			return fmt.Errorf("validating receipt content: %w", errors.Join(scanner.ErrTextDLPIncomplete, err))
+		}
 	}
 
-	if e.rootEmitted {
+	if e.rootEmitted || e.closeEmitted && opts.DecisionPhase == DecisionPhaseOutcome {
 		e.recordFailure(FailReasonSealed)
 		return ErrChainSealed
 	}
@@ -962,17 +1136,12 @@ func (e *Emitter) emitWithControl(opts EmitOpts, durable bool, buildControl lock
 		}
 	}
 
-	receiptHash, err := ReceiptHash(rcpt)
+	receiptJSON, receiptHash, err := marshalAndHash(rcpt)
 	if err != nil {
 		e.recordFailure(FailReasonHash)
 		return fmt.Errorf("hashing receipt: %w", err)
 	}
 
-	receiptJSON, err := Marshal(rcpt)
-	if err != nil {
-		e.recordFailure(FailReasonMarshal)
-		return fmt.Errorf("marshaling receipt: %w", err)
-	}
 	if lifecycle {
 		// Lifecycle controls are validate-or-fail: never redacted, and a
 		// refusal reports no success.
@@ -994,6 +1163,42 @@ func (e *Emitter) emitWithControl(opts EmitOpts, durable bool, buildControl lock
 
 	openControl := isSessionOpenControl(sessionControl)
 	closeControl := isSessionCloseControl(sessionControl)
+	native, prepareErr := e.prepareNativeAEL(ar, sessionControl, opts.NativeLease)
+	if errors.Is(prepareErr, recorder.ErrReservation) || errors.Is(prepareErr, aelpkg.ErrCapacity) || errors.Is(prepareErr, aelpkg.ErrRecordTooLarge) || errors.Is(prepareErr, aelpkg.ErrInvalidLease) {
+		e.recordFailure(FailReasonAEL)
+		emitErr := fmt.Errorf("emitting native AEL record: %w", prepareErr)
+		// A refused admission can recover. A required result is already
+		// owed and this refusal leaves no gap in the signed sequence.
+		if (durable || opts.RequireStorage) && opts.storageResultFor() != "" && errors.Is(prepareErr, recorder.ErrReservation) {
+			e.MarkUnhealthy(emitErr)
+		}
+		return e.heartbeatReservationError(opts, emitErr)
+	}
+	defer native.Cancel()
+	scan.Storage = opts.StorageRequest()
+	if opts.requiredHeartbeat {
+		scan.Storage = recorder.RequiredHeartbeat()
+	}
+	if opts.RequireStorage && durable && opts.storageResultFor() == "" {
+		if prepareErr != nil {
+			// The native writer itself is broken, not short of space. Stop
+			// admission as an append failure would, before v1 advances.
+			e.recordFailure(FailReasonAEL)
+			emitErr := fmt.Errorf("preparing required native evidence: %w", prepareErr)
+			e.MarkUnhealthy(emitErr)
+			return emitErr
+		}
+		if err := native.ReserveStorage(); err != nil {
+			e.recordFailure(FailReasonAEL)
+			return fmt.Errorf("%w: %w", ErrReceiptNotAppended, err)
+		}
+	}
+	appendNative := func(durable bool) error {
+		if prepareErr != nil {
+			return prepareErr
+		}
+		return native.Append(durable)
+	}
 
 	entry := recorder.Entry{
 		SessionID: e.session,
@@ -1041,7 +1246,7 @@ func (e *Emitter) emitWithControl(opts EmitOpts, durable bool, buildControl lock
 		pending := deferredDurableEmission{rcpt: rcpt, ticket: ticket}
 		// The AEL record is appended in the same order as its receipt; its
 		// sync is reserved here and confirmed with the receipt's.
-		if aelErr := e.emitNativeAEL(ar, nil, false); aelErr != nil {
+		if aelErr := appendNative(false); aelErr != nil {
 			pending.aelErr = fmt.Errorf("emitting native AEL record: %w", aelErr)
 		} else if e.nativeAEL != nil && e.sessionOpenEmitted {
 			pending.waitAEL, aelErr = e.nativeAEL.ReserveDurability()
@@ -1065,7 +1270,8 @@ func (e *Emitter) emitWithControl(opts EmitOpts, durable bool, buildControl lock
 			} else {
 				e.recordFailure(FailReasonRecord)
 			}
-			return fmt.Errorf("recording receipt before chain advance: %w", recordErr)
+			emitErr := fmt.Errorf("recording receipt before chain advance: %w: %w", ErrReceiptNotAppended, recordErr)
+			return e.heartbeatReservationError(opts, emitErr)
 		}
 		// A failed first write may leave no successor chain at all. Never
 		// claim its predecessor; later attempts have advanced chain state
@@ -1085,6 +1291,9 @@ func (e *Emitter) emitWithControl(opts EmitOpts, durable bool, buildControl lock
 		if openControl && e.receiptHashRecorded(receiptHash) {
 			e.sessionOpenEmitted = true
 			e.openNonce = sessionControl.Open.OpenNonce
+			if e.nativeAEL != nil {
+				e.MarkUnhealthy(emitErr)
+			}
 			if durable && errors.Is(recordErr, recorder.ErrDurability) {
 				e.openErr = emitErr
 			}
@@ -1108,7 +1317,7 @@ func (e *Emitter) emitWithControl(opts EmitOpts, durable bool, buildControl lock
 		e.linked = true
 		e.linkPredecessor()
 	}
-	if err := e.emitNativeAEL(ar, sessionControl, durable); err != nil {
+	if err := appendNative(durable); err != nil {
 		e.recordFailure(FailReasonAEL)
 		emitErr := fmt.Errorf("emitting native AEL record: %w", err)
 		// The receipt is already persisted and its chain position consumed. Do not
@@ -1216,36 +1425,24 @@ func mergePostureAvailabilityExtension(ext json.RawMessage, value string) (json.
 	return merged, nil
 }
 
-func (e *Emitter) emitNativeAEL(ar ActionRecord, control *SessionControl, durable bool) error {
+func (e *Emitter) prepareNativeAEL(ar ActionRecord, control *SessionControl, lease *aelpkg.Lease) (*aelpkg.PreparedRecord, error) {
 	if e.nativeAEL == nil {
-		return nil
-	}
-	ensureOpen := func() error {
-		if e.nativeAEL.Opened() {
-			return nil
-		}
-		return e.nativeAEL.EmitOpen()
+		return nil, nil
 	}
 	if control != nil {
 		switch control.Kind {
 		case SessionControlOpen:
-			return e.nativeAEL.EmitOpen()
+			return e.nativeAEL.PrepareOpen()
 		case SessionControlHeartbeat:
 			if !e.sessionOpenEmitted {
-				return nil
+				return nil, nil
 			}
-			if err := ensureOpen(); err != nil {
-				return err
-			}
-			return e.nativeAEL.EmitHeartbeat()
+			return e.nativeAEL.PrepareHeartbeat()
 		case SessionControlClose:
 			if !e.sessionOpenEmitted {
-				return nil
+				return nil, nil
 			}
-			if err := ensureOpen(); err != nil {
-				return err
-			}
-			return e.nativeAEL.EmitClose()
+			return e.nativeAEL.PrepareClose()
 		}
 	}
 	// Receipt emitters are also used directly by compatibility tools and unit
@@ -1253,10 +1450,10 @@ func (e *Emitter) emitNativeAEL(ar ActionRecord, control *SessionControl, durabl
 	// only for a run with an explicit open record; production runtimes always
 	// open the session before mediating traffic.
 	if !e.sessionOpenEmitted {
-		return nil
+		return nil, nil
 	}
-	if err := ensureOpen(); err != nil {
-		return err
+	if len(ar.ActionID) > maxActionIDBytes {
+		return nil, fmt.Errorf("%w: action_id exceeds %d bytes", aelpkg.ErrRecordTooLarge, maxActionIDBytes)
 	}
 	direction := "internal"
 	switch ar.ActionType {
@@ -1265,11 +1462,11 @@ func (e *Emitter) emitNativeAEL(ar ActionRecord, control *SessionControl, durabl
 	case ActionWrite, ActionDelegate, ActionSpend, ActionCommit, ActionActuate:
 		direction = "out"
 	}
-	return e.nativeAEL.EmitActivity(aelpkg.Activity{
+	return e.nativeAEL.PrepareActivity(aelpkg.Activity{
 		Class:     string(ar.ActionType),
 		ID:        ar.ActionID,
 		Direction: direction,
-	}, durable)
+	}, lease)
 }
 
 // CloseNativeAEL closes this emitter's native AEL run when the proxy replaces
@@ -1305,8 +1502,9 @@ func (e *Emitter) AbortNativeAEL() error {
 var errEmitterRetired = errors.New("receipt emitter retired after signer rotation")
 
 // RetireNativeAEL atomically closes the native run and bricks this emitter so
-// stale or already-admitted calls cannot append receipts after key rotation.
-func (e *Emitter) RetireNativeAEL() error {
+// stale calls cannot append receipts after key rotation. An optional snapshot
+// rejects retirement when the chain advanced during replacement staging.
+func (e *Emitter) RetireNativeAEL(expected ...HealthSnapshot) error {
 	if e == nil {
 		return nil
 	}
@@ -1314,8 +1512,14 @@ func (e *Emitter) RetireNativeAEL() error {
 	defer e.emissionGate.Unlock()
 	e.chainMu.Lock()
 	defer e.chainMu.Unlock()
+	if len(expected) != 0 && (expected[0].ChainSeq != e.chainSeq || expected[0].PrevHash != e.chainPrevHash) {
+		return errors.New("receipt chain advanced during rotation staging")
+	}
 	if e.nativeAEL != nil && e.nativeAEL.Opened() {
-		if err := e.nativeAEL.EmitClose(); err != nil {
+		if err := e.nativeAEL.EmitCloseIfIdle(); err != nil {
+			if errors.Is(err, aelpkg.ErrActiveAdmission) {
+				return err
+			}
 			e.recordFailure(FailReasonAEL)
 			closeErr := fmt.Errorf("closing native AEL run: %w", err)
 			e.MarkUnhealthy(closeErr)
@@ -1848,10 +2052,14 @@ func receiptBytesFromEntry(entry recorder.Entry) ([]byte, error) {
 }
 
 func recorderFiles(dir, session string) ([]string, error) {
+	return recorderFilesScoped(dir, session, nil)
+}
+
+func recorderFilesScoped(dir, session string, excluded map[string]bool) ([]string, error) {
 	if dir == "" {
 		return nil, nil
 	}
-	ix, err := indexRecorderFiles(dir)
+	ix, err := indexRecorderFilesScoped(dir, excluded)
 	if err != nil {
 		return nil, err
 	}
@@ -1895,22 +2103,20 @@ func (ix evidenceIndex) files(session string) ([]string, error) {
 // read ceiling guards query paths that would otherwise present a partial view
 // as complete, while this index must see every shard to be correct at all.
 func indexRecorderFiles(dir string) (evidenceIndex, error) {
-	return indexRecorderFilesWithGroupFilter(dir, false)
+	return indexRecorderFilesScoped(dir, nil)
 }
 
-// indexRecorderFilesExcludingReceiptGroups filters each session before adding
-// it to the legacy index. A disk-backed name spool keeps historical group
-// filenames out of Go heap while retaining complete directory coverage.
-func indexRecorderFilesExcludingReceiptGroups(dir string) (evidenceIndex, error) {
-	return indexRecorderFilesExcludingGroupsSpill(dir)
-}
-
-func indexRecorderFilesWithGroupFilter(dir string, excludeGroups bool) (evidenceIndex, error) {
+func indexRecorderFilesScoped(dir string, excluded map[string]bool) (evidenceIndex, error) {
 	dirEntries, err := os.ReadDir(filepath.Clean(dir))
 	if err != nil {
 		return nil, fmt.Errorf("reading evidence directory: %w", err)
 	}
+	return indexRecorderEntries(dir, dirEntries, func(name, _ string) bool { return excluded[name] }), nil
+}
 
+// indexRecorderEntries groups the evidence shards of one listing by session,
+// leaving out those skip names by file name or session.
+func indexRecorderEntries(dir string, dirEntries []os.DirEntry, skip func(name, session string) bool) evidenceIndex {
 	// Match on parsed session EQUALITY, not on an "evidence-<session>-" prefix.
 	// This scan and the recorder's own resume scan read the same directory, so
 	// when they disagreed about membership the emitter could attribute another
@@ -1922,10 +2128,6 @@ func indexRecorderFilesWithGroupFilter(dir string, excludeGroups bool) (evidence
 	var currentShards []indexedRecorderShard
 	flush := func() {
 		if currentSession == "" || len(currentShards) == 0 {
-			return
-		}
-		if excludeGroups && isGroupSessionShards(currentShards) {
-			currentSession, currentShards = "", nil
 			return
 		}
 		bySession[currentSession] = append(bySession[currentSession], currentShards...)
@@ -1940,7 +2142,7 @@ func indexRecorderFilesWithGroupFilter(dir string, excludeGroups bool) (evidence
 			continue
 		}
 		parsedSession, seqStart, ok := recorder.ParseEvidenceFilename(name)
-		if !ok {
+		if !ok || skip(name, parsedSession) {
 			continue
 		}
 		if currentSession != "" && currentSession != parsedSession {
@@ -1970,7 +2172,7 @@ func indexRecorderFilesWithGroupFilter(dir string, excludeGroups bool) (evidence
 		}
 		ix[session] = files
 	}
-	return ix, nil
+	return ix
 }
 
 func isGroupSessionShards(shards []indexedRecorderShard) bool {
@@ -1979,7 +2181,35 @@ func isGroupSessionShards(shards []indexedRecorderShard) bool {
 			continue
 		}
 		first, seen, err := firstGroupEvidenceEntry(shard.path)
-		return err != nil || seen && first.Type == recorder.GroupGateEntryType
+		return err == nil && seen && first.Type == recorder.GroupGateEntryType
 	}
 	return false
+}
+
+func (opts EmitOpts) storageResultFor() string {
+	if opts.DecisionPhase == DecisionPhaseOutcome {
+		return opts.ActionID
+	}
+	return opts.SettleResultFor
+}
+
+// SetNativeReserveForTest replaces physical allocation on the native log.
+func (e *Emitter) SetNativeReserveForTest(reserve func(*os.File, int64, int64) error) {
+	e.nativeAEL.SetReserveForTest(reserve)
+}
+
+// StorageRequest carries the same admission to each configured receipt
+// family. The recorder scopes its accounting to the actual entry type.
+func (opts EmitOpts) StorageRequest() recorder.StorageRequest {
+	var req recorder.StorageRequest
+	owner := opts.NativeLease.ReceiptOwner()
+	if owner == nil && (opts.ReserveResult || opts.SettleResultFor != "") {
+		owner = opts.resultOwner
+	}
+	if action := opts.storageResultFor(); action != "" {
+		req.SettleStorage(owner, action)
+	} else if opts.RequireStorage {
+		req.RequireStorage(owner, opts.ActionID, opts.DecisionPhase == DecisionPhaseIntent || opts.ReserveResult)
+	}
+	return req
 }

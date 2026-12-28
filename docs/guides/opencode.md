@@ -4,7 +4,7 @@ OpenCode is sst's coding agent — a terminal-first agent with native MCP server
 
 ## Why OpenCode Needs an Agent Firewall
 
-OpenCode runs long sessions across multiple repos, calls many MCP tools, and frequently fetches remote context (docs, READMEs, issues). That makes it a high-value injection target and a high-value secret-exfil target. Pipelock closes both:
+OpenCode runs long sessions across multiple repos, calls many MCP tools, and frequently fetches remote context (docs, READMEs, issues). That makes it a high-value injection target and a high-value secret-exfil target. Pipelock doesn't detect prompt injection in general; it focuses on limiting what a tricked agent can leak or reach:
 
 | Workflow | What OpenCode accesses | What could go wrong |
 |---|---|---|
@@ -18,7 +18,7 @@ OpenCode runs long sessions across multiple repos, calls many MCP tools, and fre
 
 ```bash
 # 1. Install pipelock (requires Go 1.26+)
-git clone --branch v3.8.0 --depth 1 https://github.com/pipelab-org/pipelock.git
+git clone --branch v3.9.0 --depth 1 https://github.com/pipelab-org/pipelock.git
 make -C pipelock install
 # or (macOS): brew install luckyPipewrench/tap/pipelock
 
@@ -41,6 +41,8 @@ it cannot safely normalize (for example one still carrying a `headers` field
 outside the wrapped command) is refused with a message identifying the file
 and entry, and nothing is changed.
 
+The installer refuses an entry with a non-empty `oauth` object or `oauth: true`. It converts other remote entries, including one with an empty `oauth` object. If it can't pass one of an entry's headers through, such as `Accept`, it prints a warning and leaves that entry unwrapped, so read the warnings before you rely on a server being scanned. A server that uses the client's own sign-in can no longer sign in once converted. Put that entry back to its original remote form after each install, and see [remote MCP sign-in](claude-code.md#remote-mcp-servers-that-use-the-clients-own-sign-in).
+
 After restarting OpenCode, use `opencode mcp list` and a harmless tool action
 to confirm the server connects. A rewritten config does not by itself prove an
 MCP connection.
@@ -49,25 +51,25 @@ MCP connection.
 
 | Direction | What | Scanning |
 |---|---|---|
-| OpenCode → MCP server | Tool call arguments | DLP (secrets, credentials, env-leak), input injection patterns, tool-policy rules |
-| MCP server → OpenCode | Tool results, error responses | Response injection patterns with 6-pass normalisation |
-| Tool definitions | `tools/list` responses | Poisoned descriptions, schema injection, rug-pull drift |
+| OpenCode → MCP server | Tool call arguments | DLP (secrets, credentials, env-leak), wording rules that are on, tool-policy rules |
+| MCP server → OpenCode | Tool results, error responses | Secrets, and wording rules that are on, with 6-pass normalisation. Built-in phrase rules are off unless you opt in |
+| Tool definitions | `tools/list` responses | Rug-pull drift, lookalike names, wording rules that are on |
 | Tool sequences | Multi-call patterns | Chain detection (recon-then-exfil, etc.) |
-| Session inventory | First-seen tool set | Inventory pinning across the session |
+| Session binding | Tool names in `tools/call` requests | When enabled, checks calls against the session's [recorded tool names](../configuration.md#mcp-session-binding). The default action is `warn`. |
 
 ## Forward Proxy Mode for HTTP
 
 For shell-executed HTTP (curl, wget, fetch), run pipelock as a forward proxy:
 
 ```bash
-pipelock generate config --preset balanced > pipelock.yaml
+pipelock generate config --preset balanced -o pipelock.yaml
 pipelock run --config pipelock.yaml &
 export HTTPS_PROXY=http://127.0.0.1:8888
 export HTTP_PROXY=http://127.0.0.1:8888
 export NO_PROXY=127.0.0.1,localhost
 ```
 
-This adds DLP / SSRF / response-injection scanning to outbound HTTP requests from OpenCode tool calls that honor the proxy settings. Use containment or another network boundary for tools that ignore proxy environment variables or open raw sockets directly.
+This adds DLP, SSRF, and response checks to outbound HTTP requests from OpenCode tool calls that honor the proxy settings. Use containment or another network boundary for tools that ignore proxy environment variables or open raw sockets directly.
 
 ## Choosing a Config
 

@@ -140,6 +140,12 @@ func TestContinueInstallAndRemove_GlobalAndBlockFiles(t *testing.T) {
 	if !bytes.Equal(first, second) {
 		t.Fatal("second install changed an already wrapped config")
 	}
+	// A broken policy must not prevent restoring the original servers.
+	bad := filepath.Join(home, "broken.yaml")
+	if err := os.WriteFile(bad, []byte("mode: invalid\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PIPELOCK_CONFIG", bad)
 	if err := runContinueCmd(t, "remove"); err != nil {
 		t.Fatalf("remove: %v", err)
 	}
@@ -996,7 +1002,7 @@ func TestWriteInstallerBackup_NeverFollowsTheBackupPath(t *testing.T) {
 		if statErr != nil || !info.IsDir() || info.Mode().Perm() != before.Mode().Perm() {
 			t.Fatalf("directory was altered: %v %v", info, statErr)
 		}
-		leftovers, _ := filepath.Glob(filepath.Join(dir, "dir.yaml.bak.tmp-*"))
+		leftovers, _ := filepath.Glob(filepath.Join(dir, "dir.yaml.tmp-*"))
 		if len(leftovers) != 0 {
 			t.Fatalf("temporary backup files were left behind: %v", leftovers)
 		}

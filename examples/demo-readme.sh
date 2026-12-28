@@ -6,7 +6,7 @@
 # Shows a 4-step attack escalation: raw key, encoded key, DNS exfil, then clean pass.
 #
 # Record:
-#   asciinema rec assets/demo.cast -c "bash examples/demo-site.sh" --cols 80 --rows 24
+#   asciinema rec assets/demo.cast -c "bash examples/demo-readme.sh" --cols 80 --rows 24
 # Convert:
 #   agg assets/demo.cast assets/demo.gif --theme monokai --font-size 16
 
@@ -72,6 +72,6 @@ pause
 # --- Done ---
 echo ""
 echo -e "${GREEN}Single binary. Ordered scanner pipeline. DLP, DNS exfil, SSRF, and more.${RESET}"
-echo -e "${GREEN}git clone --branch v3.8.0 --depth 1 https://github.com/pipelab-org/pipelock.git${RESET}"
+echo -e "${GREEN}git clone --branch v3.9.0 --depth 1 https://github.com/pipelab-org/pipelock.git${RESET}"
 echo -e "${GREEN}make -C pipelock install${RESET}"
 echo ""

@@ -31,6 +31,10 @@ const (
 
 var runIDPattern = regexp.MustCompile(`^[0-9a-f]{32}$`)
 
+// ValidRunID reports whether run has the only form an emitter writes. Check a
+// run ID read from evidence before using it in a path.
+func ValidRunID(run string) bool { return runIDPattern.MatchString(run) }
+
 type Activity struct{ Class, ID, Direction string }
 
 type manifest struct {
@@ -80,14 +84,20 @@ type Emitter struct {
 	opened, closed bool
 	lastErr        error
 	fileSync       func(*os.File) error
+	reserveSpace   func(*os.File, int64, int64) error
 	syncBatch      *durabilityBatch
 	syncMu         sync.Mutex
+	capacity       *Capacity
+	written        int64
+	allocated      int64
+	reserved       int64
+	prepared       *PreparedRecord
 }
 
 // NewEmitter creates the manifest, published key, and compact record stream.
 // Initialization errors are sticky and surface through the first lifecycle
 // emission so require_receipts can fail closed.
-func NewEmitter(rec *recorder.Recorder, privKey ed25519.PrivateKey, run string, heartbeatSeconds int) *Emitter {
+func NewEmitter(rec *recorder.Recorder, privKey ed25519.PrivateKey, run string, heartbeatSeconds int, capacity ...*Capacity) *Emitter {
 	if rec == nil || len(privKey) != ed25519.PrivateKeySize || !runIDPattern.MatchString(run) || rec.Dir() == "" {
 		return nil
 	}
@@ -100,9 +110,23 @@ func NewEmitter(rec *recorder.Recorder, privKey ed25519.PrivateKey, run string, 
 	if heartbeatSeconds > 0 {
 		heartbeatTolerance = max(1, heartbeatSeconds/10)
 	}
-	e := &Emitter{privKey: privKey, run: run, keyID: hex.EncodeToString(sum[:]), hmax: heartbeatSeconds, htol: heartbeatTolerance, now: time.Now, prev: zeroHash}
+	e := &Emitter{privKey: privKey, run: run, keyID: hex.EncodeToString(sum[:]), hmax: heartbeatSeconds, htol: heartbeatTolerance, now: time.Now, prev: zeroHash, reserveSpace: recorder.ReserveFileSpace}
+	if len(capacity) != 0 {
+		e.capacity = capacity[0]
+	}
+	if e.capacity == nil {
+		e.capacity = NewCapacity(0)
+	}
 	e.lastErr = e.initializeArtifact(rec.Dir(), pub)
 	return e
+}
+
+// Capacity returns the admission coordinator for this native stream.
+func (e *Emitter) Capacity() *Capacity {
+	if e == nil {
+		return nil
+	}
+	return e.capacity
 }
 
 func (e *Emitter) Dir() string {
@@ -196,18 +220,45 @@ func writeExclusive(path string, data []byte, mode os.FileMode) error {
 
 func (e *Emitter) EmitOpen() error      { return e.emit("open", nil, true) }
 func (e *Emitter) EmitHeartbeat() error { return e.emit("heartbeat", nil, false) }
-func (e *Emitter) EmitClose() error     { return e.emit("close", nil, true) }
+func (e *Emitter) EmitClose() error     { return e.emit(closeRecordKind, nil, true) }
 
-func (e *Emitter) EmitActivity(activity Activity, durable bool) error {
+func activityFields(activity Activity) (map[string]any, error) {
 	if activity.Class == "" || activity.ID == "" {
-		return errors.New("AEL activity class and id are required")
+		return nil, errors.New("AEL activity class and id are required")
 	}
 	switch activity.Direction {
 	case "in", "out", "internal":
 	default:
-		return fmt.Errorf("invalid AEL activity direction %q", activity.Direction)
+		return nil, fmt.Errorf("invalid AEL activity direction %q", activity.Direction)
 	}
-	return e.emit("activity", map[string]any{"event": map[string]any{"class": activity.Class, "dir": activity.Direction, "id": activity.ID}}, durable)
+	return map[string]any{"event": map[string]any{"class": activity.Class, "dir": activity.Direction, "id": activity.ID}}, nil
+}
+
+// PrepareActivity encodes and reserves a record before its paired receipt is
+// persisted. The receipt writer must either append it or cancel it.
+func (e *Emitter) PrepareActivity(activity Activity, lease *Lease) (*PreparedRecord, error) {
+	fields, err := activityFields(activity)
+	if err != nil {
+		return nil, err
+	}
+	return e.prepare("activity", fields, lease)
+}
+
+func (e *Emitter) EmitActivity(activity Activity, durable bool) error {
+	fields, err := activityFields(activity)
+	if err != nil {
+		return err
+	}
+	return e.emit("activity", fields, durable)
+}
+
+func (e *Emitter) PrepareOpen() (*PreparedRecord, error) { return e.prepare("open", nil, nil) }
+func (e *Emitter) PrepareHeartbeat() (*PreparedRecord, error) {
+	return e.prepare("heartbeat", nil, nil)
+}
+
+func (e *Emitter) PrepareClose() (*PreparedRecord, error) {
+	return e.prepare(closeRecordKind, nil, nil)
 }
 
 func (e *Emitter) Opened() bool {
@@ -227,8 +278,14 @@ func (e *Emitter) Abort() error {
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if e.prepared != nil {
+		e.prepared.cancelLocked()
+	}
 	if e.file == nil {
 		return nil
+	}
+	if e.allocated > e.written {
+		recorder.ReleaseFileSpace(e.file)
 	}
 	err := e.file.Close()
 	e.file = nil
@@ -239,43 +296,185 @@ func (e *Emitter) Abort() error {
 	return err
 }
 
+// ErrActiveAdmission means the stream still owes evidence for admitted work.
+var ErrActiveAdmission = errors.New("native AEL stream has outstanding admissions")
+
+// EmitCloseIfIdle closes an old signing stream only after its admissions settle.
+func (e *Emitter) EmitCloseIfIdle() error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.capacity.mu.Lock()
+	active := e.capacity.active
+	e.capacity.mu.Unlock()
+	if active != 0 {
+		return ErrActiveAdmission
+	}
+	record, err := e.prepareLocked(closeRecordKind, nil, nil)
+	if err != nil {
+		return err
+	}
+	return record.appendLocked(true)
+}
+
 func (e *Emitter) emit(kind string, extra map[string]any, durable bool) error {
 	if e == nil {
 		return nil
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	record, err := e.prepareLocked(kind, extra, nil)
+	if err != nil {
+		return err
+	}
+	return record.appendLocked(durable)
+}
+
+// PreparedRecord holds the next encoded record until its receipt is persisted.
+type PreparedRecord struct {
+	priorAllocation int64
+	emitter         *Emitter
+	lease           *Lease
+	kind            string
+	canonical       []byte
+	size            int64
+}
+
+func (e *Emitter) prepare(kind string, extra map[string]any, lease *Lease) (*PreparedRecord, error) {
+	if e == nil {
+		return nil, nil
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.prepareLocked(kind, extra, lease)
+}
+
+func (e *Emitter) prepareLocked(kind string, extra map[string]any, lease *Lease) (*PreparedRecord, error) {
+	if lease != nil && lease.waived {
+		if lease.emitter != e || lease.released {
+			return nil, ErrInvalidLease
+		}
+		return nil, ErrUnavailable
+	}
+	if e.prepared != nil {
+		return nil, errors.New("native AEL stream has a pending record")
+	}
 	if e.lastErr != nil {
-		return fmt.Errorf("native AEL emitter unhealthy: %w", e.lastErr)
+		return nil, fmt.Errorf("native AEL emitter unhealthy: %w", e.lastErr)
 	}
 	if e.closed {
-		return errors.New("native AEL run is closed")
+		return nil, errors.New("native AEL run is closed")
 	}
 	if kind == "open" {
 		if e.opened || e.seq != 0 {
-			return errors.New("native AEL run is already open")
+			return nil, errors.New("native AEL run is already open")
 		}
 	} else if !e.opened {
-		return errors.New("native AEL run is not open")
+		return nil, errors.New("native AEL run is not open")
 	}
-	if e.seq > maxSafeInt {
+	if e.seq >= maxSafeInt {
 		e.lastErr = errors.New("native AEL sequence exceeds the canonical JSON safe-integer limit")
-		return e.lastErr
+		return nil, e.lastErr
 	}
-	payload := map[string]any{"key": e.keyID, "prev": e.prev, "recorder": recorderID, "run": e.run, "seq": e.seq, "ts": e.now().UTC().Format(time.RFC3339Nano), "type": kind, "v": recordVersion}
+	ts := e.now().UTC()
+	if ts.Year() < 0 || ts.Year() > 9999 {
+		return nil, errors.New("native AEL timestamp is outside the RFC3339 year range")
+	}
+	payload := map[string]any{"key": e.keyID, "prev": e.prev, "recorder": recorderID, "run": e.run, "seq": e.seq, "ts": ts.Format(time.RFC3339Nano), "type": kind, "v": recordVersion}
 	for key, value := range extra {
 		payload[key] = value
 	}
 	if kind == "open" {
 		payload["hmax"], payload["htol"] = e.hmax, e.htol
 	}
-	if kind == "close" {
+	if kind == closeRecordKind {
 		payload["count"], payload["head"] = e.seq+1, e.prev
 	}
 	canonical, err := json.Marshal(payload)
 	if err != nil {
-		return fmt.Errorf("marshal canonical AEL payload: %w", err)
+		return nil, fmt.Errorf("marshal canonical AEL payload: %w", err)
 	}
+	size := int64(recordLineSize(len(canonical)))
+	if e.allocated > 0 && lease == nil && kind != closeRecordKind && e.reserved > 0 {
+		if err := e.reserveThrough(e.written + e.reserved + size + maxCloseBytes); err != nil {
+			return nil, err
+		}
+	}
+	if err := e.checkRecordSpace(kind, size, lease); err != nil {
+		return nil, err
+	}
+	if lease != nil {
+		lease.remaining -= lease.recordLimit
+	}
+	record := &PreparedRecord{priorAllocation: e.allocated, emitter: e, lease: lease, kind: kind, canonical: canonical, size: size}
+	e.prepared = record
+	return record, nil
+}
+
+// Cancel discards an unpersisted record and restores its reservation.
+func (r *PreparedRecord) Cancel() {
+	if r == nil {
+		return
+	}
+	e := r.emitter
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	r.cancelLocked()
+}
+
+func (r *PreparedRecord) cancelLocked() {
+	e := r.emitter
+	if e.prepared != r {
+		return
+	}
+	e.prepared = nil
+	// Trim to EOF only when no earlier admission owns the tail. Otherwise
+	// keep the extension accounted for and reuse it until normal close.
+	if e.file != nil && r.priorAllocation <= e.written && e.allocated > e.written && recorder.ReleaseFileSpace(e.file) {
+		e.allocated = r.priorAllocation
+	}
+	if r.lease != nil {
+		if !r.lease.released {
+			r.lease.remaining += r.lease.recordLimit
+			return
+		}
+		e.reserved -= r.lease.recordLimit
+	}
+	if r.settlesAdmission() {
+		e.capacity.settle()
+	}
+}
+
+func (r *PreparedRecord) settlesAdmission() bool {
+	if r.lease != nil {
+		return r.lease.released
+	}
+	return r.kind != closeRecordKind
+}
+
+func (r *PreparedRecord) Append(durable bool) error {
+	if r == nil {
+		return nil
+	}
+	e := r.emitter
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return r.appendLocked(durable)
+}
+
+func (r *PreparedRecord) appendLocked(durable bool) error {
+	e := r.emitter
+	if e.prepared != r {
+		return errors.New("native AEL record is no longer pending")
+	}
+	e.prepared = nil
+	if r.lease != nil {
+		e.reserved -= r.lease.recordLimit
+	}
+	if r.settlesAdmission() {
+		defer e.capacity.settle()
+	}
+	kind := r.kind
+	canonical := r.canonical
 	sig := ed25519.Sign(e.privKey, canonical)
 	line := base64.RawURLEncoding.EncodeToString(canonical) + "." + base64.RawURLEncoding.EncodeToString(sig) + "\n"
 	next := sha256.Sum256(canonical)
@@ -285,10 +484,12 @@ func (e *Emitter) emit(kind string, extra map[string]any, durable bool) error {
 	if kind == "open" {
 		e.opened = true
 	}
-	if kind == "close" {
+	if kind == closeRecordKind {
 		e.closed = true
 	}
-	if _, err = e.file.WriteString(line); err == nil && durable {
+	n, err := e.file.WriteString(line)
+	e.written += int64(n)
+	if err == nil && durable {
 		fn := e.fileSync
 		if fn == nil {
 			err = e.file.Sync()
@@ -300,7 +501,10 @@ func (e *Emitter) emit(kind string, extra map[string]any, durable bool) error {
 		e.lastErr = err
 		return fmt.Errorf("persist native AEL %s: %w", kind, err)
 	}
-	if kind == "close" {
+	if kind == closeRecordKind {
+		if e.allocated > e.written {
+			recorder.ReleaseFileSpace(e.file)
+		}
 		if err := e.file.Close(); err != nil {
 			e.lastErr = err
 			return fmt.Errorf("close native AEL stream: %w", err)
@@ -310,5 +514,36 @@ func (e *Emitter) emit(kind string, extra map[string]any, durable bool) error {
 			return fmt.Errorf("sync closed native AEL stream directory: %w", err)
 		}
 	}
+	return nil
+}
+
+// ReserveStorage backs the existing native run budget on its own file.
+// Leased appends transfer at most one reserved slot to written bytes.
+func (r *PreparedRecord) ReserveStorage() error {
+	if r == nil {
+		return nil
+	}
+	e := r.emitter
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.prepared != r || e.file == nil {
+		return ErrInvalidLease
+	}
+	end := e.written + e.reserved + maxCloseBytes
+	if r.lease == nil {
+		end += r.size
+	}
+	return e.reserveThrough(end)
+}
+
+func (e *Emitter) reserveThrough(end int64) error {
+	start := max(e.written, e.allocated)
+	if end <= start {
+		return nil
+	}
+	if err := e.reserveSpace(e.file, start, end-start); err != nil {
+		return fmt.Errorf("%w: native log: %w", recorder.ErrReservation, err)
+	}
+	e.allocated = end
 	return nil
 }

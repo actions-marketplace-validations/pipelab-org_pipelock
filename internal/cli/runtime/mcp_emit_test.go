@@ -7,7 +7,6 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -157,6 +156,9 @@ func TestMCPProxyDeliversBlockedEventToWebhook(t *testing.T) {
 	if !strings.Contains(stdout, `"id":2`) || !strings.Contains(stdout, `"error"`) {
 		t.Fatalf("expected tool call 2 to be blocked, stdout:\n%s", stdout)
 	}
+	// A launch without --agent uses fallback policy. The launcher makes
+	// no assertion about which client sent an individual protocol message.
+	requireMCPAuditAttribution(t, stderr, "fallback", "fallback", "unreported")
 
 	// The emitter is closed when the command returns, and the webhook sink
 	// drains its queue on Close, so delivery has completed by now.
@@ -166,6 +168,9 @@ func TestMCPProxyDeliversBlockedEventToWebhook(t *testing.T) {
 	}
 	var sawBlocked bool
 	for _, body := range bodies {
+		if strings.Contains(body, `"selection_method"`) || strings.Contains(body, `"policy_binding"`) || strings.Contains(body, `"caller_authentication"`) {
+			t.Fatal("webhook contains local attribution")
+		}
 		if strings.Contains(body, secret) {
 			t.Fatalf("webhook event leaked the blocked secret: %s", body)
 		}
@@ -178,18 +183,52 @@ func TestMCPProxyDeliversBlockedEventToWebhook(t *testing.T) {
 	}
 }
 
+func TestMCPLaunchWarningAttribution(t *testing.T) {
+	path := writeMCPEmitConfig(t, `dlp:
+  patterns:
+    - name: Catalog observation
+      regex: 'fixture-catalog'
+      severity: medium
+      action: warn
+`)
+	input := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_status","arguments":{"book":"fixture-catalog"}}}` + "\n"
+	_, logs, err := runMCPProxyCommandWithInput(t, mcpEmitProxyArgs(path), input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireMCPEventAttribution(t, logs, "dlp_warn", "fallback", "fallback", "unreported")
+}
+
+func requireMCPAuditAttribution(t *testing.T, logs, method, policy, caller string) {
+	t.Helper()
+	requireMCPEventAttribution(t, logs, "blocked", method, policy, caller)
+}
+
+func requireMCPEventAttribution(t *testing.T, logs, event, method, policy, caller string) {
+	t.Helper()
+	for line := range strings.SplitSeq(logs, "\n") {
+		if !strings.Contains(line, `"event":"`+event+`"`) {
+			continue
+		}
+		for key, want := range map[string]string{
+			"selection_method": method, "policy_binding": policy, "caller_authentication": caller,
+		} {
+			if strings.Count(line, `"`+key+`":`) != 1 || !strings.Contains(line, `"`+key+`":"`+want+`"`) {
+				t.Fatalf("%s event: want one %s=%s", event, key, want)
+			}
+		}
+		return
+	}
+	t.Fatalf("missing local MCP %s event", event)
+}
+
 // TestMCPProxyRefusesStartWhenEmitSinkCannotBeBuilt proves the wrapper fails
 // closed: a configured audit destination that cannot be created stops startup
 // before the wrapped server is launched.
 func TestMCPProxyRefusesStartWhenEmitSinkCannotBeBuilt(t *testing.T) {
 	// A valid tcp syslog address with nothing listening: the sink dials at
 	// construction, so building it fails with connection refused.
-	ln, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	closedAddr := ln.Addr().String()
-	_ = ln.Close()
+	closedAddr := testport.Addr(t)
 
 	configPath := writeMCPEmitConfig(t, fmt.Sprintf(`emit:
   syslog:
@@ -210,7 +249,7 @@ func TestMCPProxyRefusesStartWhenEmitSinkCannotBeBuilt(t *testing.T) {
 }
 
 func TestRunMCPListenerToolPolicyEmitsOneBlock(t *testing.T) {
-	testport.WithRetry(t, 2, func(addrs []string) error {
+	testport.WithAddrs(t, 2, func(addrs []string) error {
 		fetchAddr, mcpAddr := addrs[0], addrs[1]
 		recorder := &webhookRecorder{}
 		webhook := httptest.NewServer(recorder)
@@ -263,7 +302,7 @@ emit:
 				t.Error("run MCP listener did not stop")
 			}
 		}()
-		if err := waitForPortOrCommandExitResult(mcpAddr, errCh, buf, webhook, upstream); err != nil {
+		if err := waitForPortOrCommandExitResult(mcpAddr, errCh, buf); err != nil {
 			return err
 		}
 		body := postTokenlessListenerToolCall(t, mcpAddr, 1)

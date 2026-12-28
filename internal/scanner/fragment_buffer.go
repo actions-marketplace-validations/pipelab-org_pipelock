@@ -12,8 +12,10 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/luckyPipewrench/pipelock/internal/carddlp"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/identitykey"
 	"github.com/luckyPipewrench/pipelock/internal/normalize"
@@ -21,9 +23,10 @@ import (
 
 // DLPMatch describes a single DLP pattern match found in reassembled fragments.
 type DLPMatch struct {
-	PatternName string
-	Matched     string
-	Warn        bool // true for warn-mode patterns (informational only)
+	inspectionCompression compressionIssue
+	PatternName           string
+	Matched               string
+	Warn                  bool // true for warn-mode patterns (informational only)
 	// Contributors identifies only the retained source requests whose bytes
 	// overlap this occurrence. Values are opaque, caller-sanitized identifiers.
 	Contributors [][]byte
@@ -45,6 +48,9 @@ func (m DLPMatch) IsInspectionLimit() bool {
 	return (TextDLPMatch{PatternName: m.PatternName}).IsInspectionLimit()
 }
 
+// InspectionDetail retains the cause attached to a fragment inspection refusal.
+func (m DLPMatch) InspectionDetail() string { return m.inspectionCompression.reason() }
+
 // MaxFragmentSourceRequestIDBytes bounds provenance metadata independently of
 // caller behavior. It matches the MCP capture RPC-ID ceiling; keeping the
 // guard here prevents another FragmentAppend caller from turning a small
@@ -65,7 +71,27 @@ type fragment struct {
 	at              time.Time
 	sourceRequestID []byte
 	continuity      []byte
+	// alone is shared by the copies that scans take of a retained fragment.
+	alone *atomic.Pointer[fragmentMatches]
 }
+
+// fragmentMatches remembers where one scanner finds matches inside one request
+// on its own. Every later scan of a stream with a finding needs that again, and
+// retained bytes do not change. data identifies them, because the size limit can
+// trim a fragment.
+type fragmentMatches struct {
+	scanner *Scanner
+	data    []byte
+	views   [2][]fragmentMatch // ordinary and card text, nil until scanned
+}
+
+type fragmentMatch struct {
+	pattern    string
+	start, end int // in the normalized request
+}
+
+// maxRememberedMatches bounds what one retained request keeps.
+const maxRememberedMatches = 64
 
 // sessionBuffer accumulates outbound fragments for a single session.
 type sessionBuffer struct {
@@ -141,6 +167,18 @@ type FragmentAppendResult struct {
 	// both manufactures a match from unrelated data and lets one client pad
 	// another's stream, so the caller must treat the request as uninspected.
 	OwnerMismatch bool
+	// Informational reports a joined scan observation without adding a
+	// warning to the matches used for enforcement.
+	Informational bool
+	// Incomplete records interruption at the scan boundary. JoinedFinding
+	// preserves a detection only if attribution could not finish.
+	Incomplete    bool
+	JoinedFinding bool
+}
+
+// Refused reports an admission error independently of scan observations.
+func (r FragmentAppendResult) Refused() bool {
+	return r.CapacityExceeded || r.PathDepthExceeded || r.OwnerMismatch
 }
 
 // FragmentBuffer accumulates outbound payloads per session in rolling buffers.
@@ -264,6 +302,12 @@ func (fb *FragmentBuffer) AppendOwnedInGroup(owner identitykey.CEEIdentity, grou
 	return fb.appendLocked(owner.Key(), group.Key(), streamKey.Key(), payload)
 }
 
+// finishScan also covers appends with no retained groups to scan.
+func (r FragmentAppendResult) finishScan(ctx context.Context) FragmentAppendResult {
+	r.Incomplete = r.Incomplete || ctx.Err() != nil
+	return r
+}
+
 // AppendAndScanOwnedInGroup captures the completed stream before retention
 // eviction, then scans that immutable snapshot after releasing the ledger lock.
 // A completing request must not evict the bytes needed to inspect itself. The
@@ -278,7 +322,8 @@ func (fb *FragmentBuffer) AppendAndScanOwnedInGroup(ctx context.Context, owner i
 	fb.maybeCleanupLocked(time.Now())
 	result := fb.appendWithSnapshotLocked(owner.Key(), group.Key(), streamKey.Key(), FragmentPiece{Data: payload}, nil, &snapshot)
 	fb.mu.Unlock()
-	return result, fb.scanBatchWithCleanMemo(ctx, sc, snapshot, fragmentStreamKindData+streamKey.Key())
+	matches := fb.scanBatchObserved(ctx, sc, snapshot, owner.Key(), fragmentStreamKindData+streamKey.Key(), &result)
+	return result.finishScan(ctx), matches
 }
 
 // FragmentPiece is one leaf inside a stream. Continuity is the identity that
@@ -341,7 +386,7 @@ func (fb *FragmentBuffer) AppendAndScanOwnedBatch(ctx context.Context, owner ide
 		} else {
 			result = fb.appendSnapshotLocked(owner.Key(), item.Group.Key(), item.Stream.Key(), FragmentPiece{Data: item.Payload}, item.SourceRequestID, &snapshots[i])
 		}
-		if result != (FragmentAppendResult{}) {
+		if result.Refused() {
 			break
 		}
 		appended++
@@ -350,14 +395,14 @@ func (fb *FragmentBuffer) AppendAndScanOwnedBatch(ctx context.Context, owner ide
 		fb.retainStreamLocked(owner.Key(), item.Stream.Key())
 	}
 	fb.mu.Unlock()
-	if result != (FragmentAppendResult{}) {
+	if result.Refused() {
 		return result, nil
 	}
 	matches := make([][]DLPMatch, len(snapshots))
 	for i, item := range appends {
-		matches[i] = fb.scanBatchWithCleanMemo(ctx, sc, snapshots[i], fragmentStreamKindData+item.Stream.Key())
+		matches[i] = fb.scanBatchObserved(ctx, sc, snapshots[i], owner.Key(), fragmentStreamKindData+item.Stream.Key(), &result)
 	}
-	return FragmentAppendResult{}, matches
+	return result.finishScan(ctx), matches
 }
 
 // appendLocked performs the buffer append. Must be called with fb.mu held and
@@ -369,7 +414,7 @@ func (fb *FragmentBuffer) appendLocked(owner, group, streamKey string, payload [
 
 func (fb *FragmentBuffer) appendWithSnapshotLocked(owner, group, streamKey string, piece FragmentPiece, sourceRequestID []byte, snapshot *[]fragment) FragmentAppendResult {
 	result := fb.appendSnapshotLocked(owner, group, streamKey, piece, sourceRequestID, snapshot)
-	if result == (FragmentAppendResult{}) {
+	if !result.Refused() {
 		fb.retainStreamLocked(owner, streamKey)
 	}
 	return result
@@ -380,7 +425,7 @@ func (fb *FragmentBuffer) appendPiecesSnapshotLocked(owner, group, streamKey str
 	var result FragmentAppendResult
 	for _, piece := range merged {
 		result = fb.appendSnapshotLocked(owner, group, streamKey, piece, sourceRequestID, nil)
-		if result != (FragmentAppendResult{}) {
+		if result.Refused() {
 			return result
 		}
 	}
@@ -460,6 +505,7 @@ func (fb *FragmentBuffer) appendSnapshotLocked(owner, group, streamKey string, p
 		at:              now,
 		sourceRequestID: requestID,
 		continuity:      continuity,
+		alone:           new(atomic.Pointer[fragmentMatches]),
 	})
 	sb.totalBytes += len(copied)
 	if snapshot != nil {
@@ -712,9 +758,9 @@ func (fb *FragmentBuffer) AppendAndScanPathSegmentsOwned(ctx context.Context, ow
 	result := fb.appendPathSegmentsWithSnapshot(owner, streamKey, segments, &snapshots, &snapshotKeys)
 	var matches []DLPMatch
 	for i, fragments := range snapshots {
-		matches = append(matches, fb.scanBatchWithCleanMemo(ctx, sc, fragments, snapshotKeys[i])...)
+		matches = append(matches, fb.scanBatchObserved(ctx, sc, fragments, owner.Key(), snapshotKeys[i], &result)...)
 	}
-	return result, matches
+	return result.finishScan(ctx), matches
 }
 
 func (fb *FragmentBuffer) appendPathSegmentsWithSnapshot(owner identitykey.CEEIdentity, streamKey identitykey.CEEStream, segments [][]byte, snapshots *[][]fragment, snapshotKeys *[]string) FragmentAppendResult {
@@ -800,7 +846,7 @@ func (fb *FragmentBuffer) appendPathSegmentsWithSnapshot(owner identitykey.CEEId
 
 func (fb *FragmentBuffer) appendPathFragmentLocked(ps *pathSessionBuffer, pb *pathPositionBuffer, payload []byte) {
 	copied := append([]byte(nil), payload...)
-	pb.fragments, pb.storage = appendFragmentReusingStorage(pb.fragments, pb.storage, fragment{data: copied, at: time.Now()})
+	pb.fragments, pb.storage = appendFragmentReusingStorage(pb.fragments, pb.storage, fragment{data: copied, at: time.Now(), alone: new(atomic.Pointer[fragmentMatches])})
 	pb.totalBytes += len(copied)
 	ps.totalBytes += len(copied)
 }
@@ -897,6 +943,10 @@ func scanOneFragmentContinuity(ctx context.Context, sc *Scanner, fragments []fra
 }
 
 func scanOneFragmentContinuityMemo(ctx context.Context, sc *Scanner, fragments []fragment, memo *fragmentCleanMemo, stream string) []DLPMatch {
+	return (fragmentScanView{memo: memo, stream: stream}).scanContinuity(ctx, sc, fragments)
+}
+
+func (view fragmentScanView) scanContinuity(ctx context.Context, sc *Scanner, fragments []fragment) []DLPMatch {
 	if len(fragments) < minFragmentsForMatch {
 		return nil
 	}
@@ -917,21 +967,23 @@ func scanOneFragmentContinuityMemo(ctx context.Context, sc *Scanner, fragments [
 			decoded = append([]fragment(nil), fragments...)
 		}
 		decoded[i].data = []byte(next)
+		decoded[i].alone = nil // this text is not what the buffer retains
 	}
 	if decoded == nil {
-		return scanOneFragmentContinuityView(ctx, sc, fragments, memo, stream, false)
+		return view.scanView(ctx, sc, fragments)
 	}
 	if sharedDecodesFrom(ctx) == nil {
 		var release func()
 		ctx, release = WithSharedDecodes(ctx)
 		defer release()
 	}
-	matches := scanOneFragmentContinuityView(ctx, sc, fragments, memo, stream, false)
+	matches := view.scanView(ctx, sc, fragments)
 	byPattern := make(map[string][]DLPMatch, len(matches))
 	for _, match := range matches {
 		byPattern[match.PatternName] = append(byPattern[match.PatternName], match)
 	}
-	for _, match := range scanOneFragmentContinuityView(ctx, sc, decoded, memo, stream, true) {
+	view.tagView = true
+	for _, match := range view.scanView(ctx, sc, decoded) {
 		if slices.ContainsFunc(byPattern[match.PatternName], func(prior DLPMatch) bool {
 			return prior.Matched == match.Matched && prior.Warn == match.Warn && slices.EqualFunc(prior.Contributors, match.Contributors, bytes.Equal)
 		}) {
@@ -944,11 +996,14 @@ func scanOneFragmentContinuityMemo(ctx context.Context, sc *Scanner, fragments [
 	return matches
 }
 
-func scanOneFragmentContinuityView(ctx context.Context, sc *Scanner, fragments []fragment, memo *fragmentCleanMemo, stream string, tagView bool) []DLPMatch {
-	if len(fragments) < minFragmentsForMatch {
-		return nil
-	}
+type fragmentScanView struct {
+	result         *FragmentAppendResult
+	memo           *fragmentCleanMemo
+	stream         string
+	tagView, cards bool
+}
 
+func joinNormalizedFragments(fragments []fragment, normalizeView func([]byte) ([]byte, bool)) (string, bool) {
 	var buf strings.Builder
 	size := 0
 	for _, f := range fragments {
@@ -956,23 +1011,169 @@ func scanOneFragmentContinuityView(ctx context.Context, sc *Scanner, fragments [
 	}
 	buf.Grow(size)
 	for _, f := range fragments {
-		normalized, stable := normalizeFragmentForDLP(f.data)
+		normalized, stable := normalizeView(f.data)
 		if !stable {
 			// Scanner spans index another normalization pass. If the bounded
 			// pipeline does not reach a fixed point, no fragment boundary can be
 			// trusted; block without claiming contributor provenance.
-			return []DLPMatch{{PatternName: fragmentDLPNormalizationFailure}}
+			return "", false
 		}
 		_, _ = buf.Write(normalized)
 	}
+	return buf.String(), true
+}
 
-	text := buf.String()
-	key := fragmentCleanKey{scanner: sc, stream: stream, continuity: string(fragments[0].continuity), unicodeTags: tagView}
-	if memo != nil && memo.lookup(key, text) {
+func fragmentsHaveCardWhitespace(fragments []fragment) bool {
+	for _, f := range fragments {
+		if bytes.ContainsAny(f.data, "\t\n\r") {
+			return true
+		}
+	}
+	return false
+}
+
+func splitFragmentViewResult(combined TextDLPResult, cards bool) TextDLPResult {
+	out := TextDLPResult{
+		Incomplete: combined.Incomplete,
+	}
+	for _, m := range combined.Matches {
+		if m.genericCard == cards {
+			out.Matches = append(out.Matches, m)
+		}
+	}
+	for _, m := range combined.InformationalMatches {
+		if m.genericCard == cards {
+			out.InformationalMatches = append(out.InformationalMatches, m)
+		}
+	}
+	out.Clean = len(out.Matches) == 0 && !out.Incomplete
+	return out
+}
+
+func (nonCardView fragmentScanView) scanView(ctx context.Context, sc *Scanner, fragments []fragment) []DLPMatch {
+	if len(fragments) < minFragmentsForMatch {
 		return nil
 	}
-	result := sc.ScanTextForDLP(ctx, text)
-	if result.Clean && len(result.Matches) == 0 && len(result.InformationalMatches) == 0 {
+	memo, stream, tagView := nonCardView.memo, nonCardView.stream, nonCardView.tagView
+	cardView := nonCardView
+	cardView.cards = true
+
+	text, ok := joinNormalizedFragments(fragments, normalizeFragmentForDLP)
+	if !sc.hasGenericCardPatterns() {
+		if !ok {
+			return []DLPMatch{{PatternName: fragmentDLPNormalizationFailure}}
+		}
+		return scanFragmentViewPrepared(ctx, sc, fragments, nonCardView, text, nil, false)
+	}
+
+	var (
+		cardText string
+		cardOK   bool
+	)
+	if !fragmentsHaveCardWhitespace(fragments) {
+		// normalize.ForCardText is identical to normalize.ForDLP when no
+		// fragment contains \t, \n, or \r.
+		cardText, cardOK = text, ok
+	} else {
+		cardText, cardOK = joinNormalizedFragments(fragments, normalizeFragmentForCardText)
+	}
+
+	if !ok || !cardOK {
+		var matches []DLPMatch
+		if !ok {
+			matches = append(matches, DLPMatch{PatternName: fragmentDLPNormalizationFailure})
+		} else {
+			matches = append(matches, scanFragmentViewPrepared(ctx, sc, fragments, nonCardView, text, nil, false)...)
+		}
+		if !cardOK {
+			matches = append(matches, DLPMatch{PatternName: fragmentDLPNormalizationFailure})
+		} else {
+			matches = append(matches, scanFragmentViewPrepared(ctx, sc, fragments, cardView, cardText, nil, false)...)
+		}
+		return matches
+	}
+
+	nonCardKey := fragmentCleanKey{scanner: sc, stream: stream, continuity: string(fragments[0].continuity), unicodeTags: tagView, cardText: false}
+	cardKey := fragmentCleanKey{scanner: sc, stream: stream, continuity: string(fragments[0].continuity), unicodeTags: tagView, cardText: true}
+	nonCardClean := memo != nil && memo.lookup(nonCardKey, text)
+	cardClean := memo != nil && memo.lookup(cardKey, cardText)
+	if nonCardClean && cardClean {
+		return nil
+	}
+
+	if !nonCardClean && !cardClean && text == cardText {
+		combined := sc.ScanTextForDLPQuiet(ctx, text)
+		seenWarning := len(combined.InformationalMatches) > 0
+		if combined.Clean && len(combined.Matches) == 0 && !seenWarning {
+			if memo != nil {
+				memo.store(nonCardKey, text)
+				memo.store(cardKey, cardText)
+			}
+			return nil
+		}
+		nonCardRes := splitFragmentViewResult(combined, false)
+		cardRes := splitFragmentViewResult(combined, true)
+		matches := scanFragmentViewPrepared(ctx, sc, fragments, nonCardView, text, &nonCardRes, seenWarning)
+		cards := scanFragmentViewPrepared(ctx, sc, fragments, cardView, cardText, &cardRes, seenWarning)
+		return append(matches, cards...)
+	}
+
+	var matches []DLPMatch
+	if !nonCardClean {
+		matches = append(matches, scanFragmentViewPrepared(ctx, sc, fragments, nonCardView, text, nil, false)...)
+	}
+	if !cardClean {
+		matches = append(matches, scanFragmentViewPrepared(ctx, sc, fragments, cardView, cardText, nil, false)...)
+	}
+	return matches
+}
+
+func scanFragmentViewPrepared(ctx context.Context, sc *Scanner, fragments []fragment, view fragmentScanView, text string, preScanned *TextDLPResult, preSeenWarning bool) []DLPMatch {
+	memo, stream, tagView := view.memo, view.stream, view.tagView
+	normalizeView := normalizeFragmentForDLP
+	if view.cards {
+		normalizeView = normalizeFragmentForCardText
+	}
+	seenWarning := preSeenWarning
+	scan := func(candidate string, quiet bool) TextDLPResult {
+		result := sc.ScanTextForDLPQuiet(ctx, candidate)
+		seenWarning = seenWarning || len(result.InformationalMatches) > 0
+		result.Matches = slices.DeleteFunc(result.Matches, func(m TextDLPMatch) bool { return m.genericCard != view.cards })
+		result.InformationalMatches = slices.DeleteFunc(result.InformationalMatches, func(m TextDLPMatch) bool { return m.genericCard != view.cards })
+		result.Clean = len(result.Matches) == 0 && !result.Incomplete
+		if !quiet {
+			sc.EmitTextDLPWarnMatches(ctx, result.InformationalMatches)
+		}
+		return result
+	}
+
+	key := fragmentCleanKey{scanner: sc, stream: stream, continuity: string(fragments[0].continuity), unicodeTags: tagView, cardText: view.cards}
+	var result TextDLPResult
+	if preScanned != nil {
+		result = *preScanned
+		sc.EmitTextDLPWarnMatches(ctx, result.InformationalMatches)
+	} else {
+		if memo != nil && memo.lookup(key, text) {
+			return nil
+		}
+		result = scan(text, false)
+	}
+	if view.result != nil {
+		view.result.Incomplete = view.result.Incomplete || result.Incomplete
+		view.result.Informational = view.result.Informational || len(result.InformationalMatches) > 0
+		for _, m := range result.Matches {
+			if !m.IsInspectionLimit() && !m.IsInformational() {
+				defer func() {
+					if result.Incomplete || ctx.Err() != nil {
+						view.result.JoinedFinding = true
+						view.result.Incomplete = true
+					}
+				}()
+				break
+			}
+		}
+	}
+	if result.Clean && len(result.Matches) == 0 && len(result.InformationalMatches) == 0 && !seenWarning {
 		if memo != nil {
 			memo.store(key, text)
 		}
@@ -990,7 +1191,7 @@ func scanOneFragmentContinuityView(ctx context.Context, sc *Scanner, fragments [
 	ranges := make([]fragmentRange, 0, len(fragments))
 	position := 0
 	for _, f := range fragments {
-		normalized, _ := normalizeFragmentForDLP(f.data) // Checked above; data is immutable.
+		normalized, _ := normalizeView(f.data) // Checked above; data is immutable.
 		end := position + len(normalized)
 		ranges = append(ranges, fragmentRange{start: position, end: end, normalized: normalized, fragment: f})
 		position = end
@@ -1006,23 +1207,27 @@ func scanOneFragmentContinuityView(ctx context.Context, sc *Scanner, fragments [
 	// offsets no longer line up with fragment ranges. Map positions back
 	// through the removed image spans instead.
 	if excised, decoded, removed := stripVerifiedImageDataURLSpans(text, true); len(removed) > 0 {
-		return imageSplicedFragmentMatches(ctx, sc, excised, decoded, removed, ranges, result.Matches)
+		return imageSplicedFragmentMatches(ctx, sc, imageSpliceView{excised: excised, decoded: decoded, removed: removed, ranges: ranges, joined: result.Matches, normalize: normalizeView})
 	}
-	complete := completeFragmentOccurrences(ctx, sc, ranges)
-	patternSet := make(map[string]struct{}, len(result.Matches))
+	complete := completeFragmentOccurrences(ctx, sc, ranges, view.cards)
+	patternSet := make(map[string]compressionIssue, len(result.Matches))
 	patternNames := make([]string, 0, len(result.Matches))
 	for _, match := range result.Matches {
 		if _, duplicate := patternSet[match.PatternName]; duplicate {
 			continue
 		}
-		patternSet[match.PatternName] = struct{}{}
+		patternSet[match.PatternName] = match.inspectionCompression
 		patternNames = append(patternNames, match.PatternName)
 	}
 	sort.Strings(patternNames)
 	for _, patternName := range patternNames {
-		masked := []byte(text)
+		if match, found := crossFragmentCardCandidate(sc, text, patternName, ranges, nil); found {
+			matches = append(matches, match)
+			continue
+		}
+		masked, changed := []byte(text), false
 		for _, occurrence := range complete[patternName] {
-			_ = maskFragmentOccurrence(masked, occurrence.start, occurrence.end)
+			changed = maskFragmentOccurrence(masked, occurrence.start, occurrence.end) || changed
 		}
 		// Mask only complete occurrences of this pattern. Masking every rule at
 		// once could erase a longer cross-fragment match from a different rule.
@@ -1030,7 +1235,11 @@ func scanOneFragmentContinuityView(ctx context.Context, sc *Scanner, fragments [
 		// complete occurrences until the next one crosses a request boundary or
 		// the rule disappears.
 		for {
-			maskedResult := sc.ScanTextForDLPQuiet(ctx, string(masked))
+			// With nothing masked, this is the text that result is about.
+			maskedResult := result
+			if changed {
+				maskedResult = scan(string(masked), true)
+			}
 			remasked := false
 			crossed := false
 			var rawTargets []TextDLPMatch
@@ -1050,11 +1259,11 @@ func scanOneFragmentContinuityView(ctx context.Context, sc *Scanner, fragments [
 				span := match.Span()
 				if spanIsWithinOneFragment(ranges, span.ByteStart, span.ByteEnd) && spanHoldsRule(ctx, sc, masked, span.ByteStart, span.ByteEnd, match.PatternName) {
 					if maskFragmentOccurrence(masked, span.ByteStart, span.ByteEnd) {
-						remasked = true
+						remasked, changed = true, true
 					} else {
 						// A rule that matches the replacement bytes cannot make
 						// progress. Report rather than loop forever or drop it.
-						matches = append(matches, DLPMatch{PatternName: match.PatternName})
+						matches = append(matches, DLPMatch{PatternName: match.PatternName, inspectionCompression: match.inspectionCompression})
 						crossed = true
 					}
 					continue
@@ -1063,7 +1272,7 @@ func scanOneFragmentContinuityView(ctx context.Context, sc *Scanner, fragments [
 					// The span claims one request but its bytes do not match
 					// the rule there: the scanner rewrote text before recording
 					// positions. The location is unknown, so report the rule.
-					matches = append(matches, DLPMatch{PatternName: match.PatternName})
+					matches = append(matches, DLPMatch{PatternName: match.PatternName, inspectionCompression: match.inspectionCompression})
 					crossed = true
 					continue
 				}
@@ -1071,7 +1280,7 @@ func scanOneFragmentContinuityView(ctx context.Context, sc *Scanner, fragments [
 				crossed = true
 			}
 			if len(rawTargets) == 0 && invalidTargetFound {
-				matches = append(matches, DLPMatch{PatternName: patternName})
+				matches = append(matches, DLPMatch{PatternName: patternName, inspectionCompression: patternSet[patternName]})
 				crossed = true
 			}
 			if crossed || len(rawTargets) == 0 || !remasked {
@@ -1086,13 +1295,21 @@ func scanOneFragmentContinuityView(ctx context.Context, sc *Scanner, fragments [
 }
 
 func normalizeFragmentForDLP(payload []byte) ([]byte, bool) {
+	return normalizeFragmentWith(payload, normalize.ForDLP)
+}
+
+func normalizeFragmentForCardText(payload []byte) ([]byte, bool) {
+	return normalizeFragmentWith(payload, normalize.ForCardText)
+}
+
+func normalizeFragmentWith(payload []byte, fold func(string) string) ([]byte, bool) {
 	current := string(payload)
 	// ForDLP has two stages that can expose input to a later stage: NFKC and
 	// the trailing NFD used to remove combining marks. Two changing passes plus
 	// one equality check therefore cover the current pipeline. A future change
 	// that needs more passes fails closed instead of reviving coordinate drift.
 	for range maxFragmentDLPNormalizationPasses {
-		next := normalize.ForDLP(current)
+		next := fold(current)
 		if next == current {
 			return []byte(next), true
 		}
@@ -1117,6 +1334,14 @@ type fragmentOccurrence struct {
 	end   int
 }
 
+type imageSpliceView struct {
+	excised, decoded string
+	removed          []textByteSpan
+	ranges           []fragmentRange
+	joined           []TextDLPMatch
+	normalize        func([]byte) ([]byte, bool)
+}
+
 // imageSplicedFragmentMatches attributes joined-window findings after image
 // excision has rewritten the text. Excision only removes byte ranges and
 // appends decoded image bytes after the surrounding text, so a position in the
@@ -1124,11 +1349,13 @@ type fragmentOccurrence struct {
 // that maps inside one fragment is blanked in place and the window rescanned,
 // so a whole copy cannot hide a split copy. A match in the decoded image bytes,
 // or one without a raw position, has no original location and is reported.
-func imageSplicedFragmentMatches(ctx context.Context, sc *Scanner, excised, decoded string, removed []textByteSpan, ranges []fragmentRange, joined []TextDLPMatch) []DLPMatch {
+func imageSplicedFragmentMatches(ctx context.Context, sc *Scanner, view imageSpliceView) []DLPMatch {
+	excised, decoded, removed, ranges, joined := view.excised, view.decoded, view.removed, view.ranges, view.joined
+	normalizeView := view.normalize
 	// Scanner spans are in DLP-normalized coordinates. If normalizing the
 	// surrounding text would move bytes, positions cannot be trusted, so
 	// every joined rule is reported without attribution.
-	if normalized, stable := normalizeFragmentForDLP([]byte(excised)); !stable || string(normalized) != excised {
+	if normalized, stable := normalizeView([]byte(excised)); !stable || string(normalized) != excised {
 		return unattributedFragmentMatches(joined)
 	}
 	window := excised
@@ -1156,6 +1383,10 @@ func imageSplicedFragmentMatches(ctx context.Context, sc *Scanner, excised, deco
 			continue
 		}
 		reported[name] = struct{}{}
+		if match, found := crossFragmentCardCandidate(sc, excised, name, ranges, toOriginal); found {
+			matches = append(matches, match)
+			continue
+		}
 		masked := []byte(window)
 		for attempt := 0; ; attempt++ {
 			// Each single-request copy costs a full rescan. Bound the work and
@@ -1239,22 +1470,53 @@ func unattributedFragmentMatches(joined []TextDLPMatch) []DLPMatch {
 	return matches
 }
 
-func completeFragmentOccurrences(ctx context.Context, sc *Scanner, ranges []fragmentRange) map[string][]fragmentOccurrence {
+func completeFragmentOccurrences(ctx context.Context, sc *Scanner, ranges []fragmentRange, cards bool) map[string][]fragmentOccurrence {
 	complete := make(map[string][]fragmentOccurrence)
 	for _, r := range ranges {
-		fragmentResult := sc.ScanTextForDLPQuiet(ctx, string(r.normalized))
-		for _, match := range fragmentResult.Matches {
-			span := match.Span()
-			if match.Encoded != "" || span.ViewLabel != ViewDLPNormalized || span.ByteStart < 0 || span.ByteEnd > len(r.normalized) || span.ByteStart >= span.ByteEnd {
-				continue
-			}
-			complete[match.PatternName] = append(complete[match.PatternName], fragmentOccurrence{
-				start: r.start + span.ByteStart,
-				end:   r.start + span.ByteEnd,
-			})
+		for _, match := range matchesInFragment(ctx, sc, r, cards) {
+			complete[match.pattern] = append(complete[match.pattern], fragmentOccurrence{start: r.start + match.start, end: r.start + match.end})
 		}
 	}
 	return complete
+}
+
+// matchesInFragment locates the matches that one request holds by itself, in
+// its ordinary or its card text.
+func matchesInFragment(ctx context.Context, sc *Scanner, r fragmentRange, cards bool) []fragmentMatch {
+	f, view := r.fragment, 0
+	if cards && fragmentsHaveCardWhitespace([]fragment{f}) { // else both texts are the same
+		view = 1
+	}
+	next := &fragmentMatches{scanner: sc, data: f.data}
+	if f.alone != nil {
+		if known := f.alone.Load(); known != nil && known.scanner == sc && sameStorage(known.data, f.data) {
+			if found := known.views[view]; found != nil {
+				return found
+			}
+			next.views = known.views
+		}
+	}
+	scanCtx, compressionTouched := withCleanScanCompressionObserver(ctx)
+	result := sc.ScanTextForDLPQuiet(scanCtx, string(r.normalized))
+	found := make([]fragmentMatch, 0, len(result.Matches))
+	for _, match := range result.Matches {
+		span := match.Span()
+		if match.Encoded != "" || span.ViewLabel != ViewDLPNormalized || span.ByteStart < 0 || span.ByteEnd > len(r.normalized) || span.ByteStart >= span.ByteEnd {
+			continue
+		}
+		found = append(found, fragmentMatch{pattern: match.PatternName, start: span.ByteStart, end: span.ByteEnd})
+	}
+	// Reading compressed data also counts against the request being scanned.
+	if f.alone != nil && !result.Incomplete && !compressionTouched.Load() && ctx.Err() == nil && len(found) <= maxRememberedMatches {
+		next.views[view] = found
+		f.alone.Store(next)
+	}
+	return found
+}
+
+// sameStorage reports whether two slices are the same bytes in memory.
+func sameStorage(a, b []byte) bool {
+	return len(a) == len(b) && (len(a) == 0 || &a[0] == &b[0])
 }
 
 func appendCrossFragmentMatch(matches []DLPMatch, match TextDLPMatch, ranges []fragmentRange, bufferLen int) []DLPMatch {
@@ -1263,7 +1525,7 @@ func appendCrossFragmentMatch(matches []DLPMatch, match TextDLPMatch, ranges []f
 		// The scanner found a real DLP match but did not expose a raw-view
 		// coordinate that could prove it was wholly inspected in one request.
 		// Do not turn missing provenance into an allow decision.
-		return append(matches, DLPMatch{PatternName: match.PatternName})
+		return append(matches, DLPMatch{PatternName: match.PatternName, inspectionCompression: match.inspectionCompression})
 	}
 	if spanIsWithinOneFragment(ranges, span.ByteStart, span.ByteEnd) {
 		return matches
@@ -1626,6 +1888,7 @@ func (fb *FragmentBuffer) cleanupLocked(now time.Time) {
 // A memo entry certifies only a warning-free full scan of identical normalized
 // text within one buffer, stream, continuity and immutable scanner generation.
 type fragmentCleanKey struct {
+	cardText           bool
 	scanner            *Scanner
 	stream, continuity string
 	unicodeTags        bool
@@ -1673,6 +1936,14 @@ func (m *fragmentCleanMemo) store(key fragmentCleanKey, text string) {
 }
 
 func (fb *FragmentBuffer) scanBatchWithCleanMemo(ctx context.Context, sc *Scanner, fragments []fragment, stream string) []DLPMatch {
+	return fb.scanBatchObserved(ctx, sc, fragments, "", stream, nil)
+}
+
+func (fb *FragmentBuffer) scanBatchObserved(ctx context.Context, sc *Scanner, fragments []fragment, owner, stream string, result *FragmentAppendResult) []DLPMatch {
+	if owner == "" { // unclassified: the stream is its own owner
+		owner = stream
+	}
+	ctx = sc.withHistoryScope(ctx, owner)
 	fb.mu.Lock()
 	limit := 4 * fb.maxBytes
 	fb.mu.Unlock()
@@ -1684,8 +1955,37 @@ func (fb *FragmentBuffer) scanBatchWithCleanMemo(ctx context.Context, sc *Scanne
 	}
 	fb.cleanMemo.mu.Unlock()
 	var matches []DLPMatch
+	view := fragmentScanView{memo: &fb.cleanMemo, stream: stream, result: result}
 	for _, group := range fragmentContinuityGroups(fragments) {
-		matches = append(matches, scanOneFragmentContinuityMemo(ctx, sc, group, &fb.cleanMemo, stream)...)
+		matches = append(matches, view.scanContinuity(ctx, sc, group)...)
 	}
 	return matches
+}
+
+// Enumerate raw card spans before masking whole occurrences. A shorter card
+// and a longer cross-fragment card may share every byte, including their start.
+// Encoded findings still use the existing rescan path when no raw span crosses.
+func crossFragmentCardCandidate(sc *Scanner, text, name string, ranges []fragmentRange, toOriginal func(int, bool) int) (DLPMatch, bool) {
+	for _, pattern := range sc.dlpPatterns {
+		if pattern.name != name || !pattern.cardPrefixRetry {
+			continue
+		}
+		var match DLPMatch
+		found := carddlp.Visit(text, false, func(c carddlp.Candidate) bool {
+			if c.PublicExample || !pattern.accepts(text, c.Start, c.End) {
+				return false
+			}
+			start, end := c.Start, c.End
+			if toOriginal != nil {
+				start, end = toOriginal(start, false), toOriginal(end, true)
+			}
+			if spanIsWithinOneFragment(ranges, start, end) {
+				return false
+			}
+			match = DLPMatch{PatternName: name, Contributors: contributorsForSpan(ranges, start, end)}
+			return true
+		})
+		return match, found
+	}
+	return DLPMatch{}, false
 }

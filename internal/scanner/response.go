@@ -4,7 +4,6 @@
 package scanner
 
 import (
-	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/hex"
@@ -52,7 +51,7 @@ type ResponseScanResult struct {
 	// ordinary suppression. A non-empty slice here with Clean true means the
 	// operator accepted this exact risk on this exact host in writing.
 	ObservedCoreMatches []ObservedCoreMatch `json:"-"`
-	TransformedContent  string              // set for strip and ask actions
+	TransformedContent  string              // set for strip action
 
 	// StegoDetected fires when the raw response carries combining-mark density
 	// at or above normalize.ZalgoSuspiciousThreshold. The pattern-matching
@@ -130,6 +129,30 @@ func (s *Scanner) scanResponseBodyWithSuppress(ctx context.Context, body []byte,
 	if ctx != nil && ctx.Err() != nil {
 		return s.ScanResponseWithSuppress(ctx, "", suppressTarget, suppress)
 	}
+	if s.PromptInjectionMode() == config.ActionAllow {
+		density, err := zalgoDensityContext(ctx, string(body))
+		if err != nil {
+			return s.ScanResponseWithSuppress(ctx, "", suppressTarget, suppress)
+		}
+		wide, ok, err := decodeLikelyWideResponseBody(ctx, body)
+		if err != nil {
+			return ResponseScanResult{Clean: false, ScanError: err.Error()}
+		}
+		if ok {
+			wideDensity, err := zalgoDensityContext(ctx, wide)
+			if err != nil {
+				return s.ScanResponseWithSuppress(ctx, "", suppressTarget, suppress)
+			}
+			if wideDensity > density {
+				density = wideDensity
+			}
+		}
+		return ResponseScanResult{
+			Clean:         true,
+			StegoDensity:  density,
+			StegoDetected: density >= normalize.ZalgoSuspiciousThreshold,
+		}
+	}
 	key, eligible := s.responseVerdicts.key(body, suppressTarget, suppress)
 	if eligible {
 		if result, ok := s.responseVerdicts.get(key); ok {
@@ -185,71 +208,64 @@ func (s *Scanner) scanResponseBodyWithSuppress(ctx context.Context, body []byte,
 	return result
 }
 
+// zalgoDensityContext mirrors normalize.ZalgoDensity while checking ctx.Err()
+// every 4096 bytes so canceled requests stop scanning large buffered bodies.
+func zalgoDensityContext(ctx context.Context, s string) (int, error) {
+	maxRun := 0
+	cur := 0
+	lastCheck := 0
+	for i, r := range s {
+		if ctx != nil && i-lastCheck >= 4096 {
+			if err := ctx.Err(); err != nil {
+				return 0, err
+			}
+			lastCheck = i
+		}
+		if unicode.Is(unicode.Mn, r) {
+			cur++
+			if cur > maxRun {
+				maxRun = cur
+			}
+			continue
+		}
+		cur = 0
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+	}
+	return maxRun, nil
+}
+
 func (s *Scanner) scanResponseBodyUncached(ctx context.Context, body []byte, suppressTarget string, suppress []config.SuppressEntry) (out ResponseScanResult) {
 	defer func() { s.setInjectionAssessment(&out, false) }()
-	metadata, image, err := responseImageMetadata(body)
-	if !image {
-		if hasResponseImageSignature(body) {
-			result := s.ScanResponseWithSuppress(ctx, string(body), suppressTarget, suppress)
-			if !result.Clean {
-				// An unverified image-shaped body cannot safely be rewritten from
-				// a text scan view. Empty output makes strip callers fail closed.
-				result.TransformedContent = ""
-			}
-			return result
-		}
-		textual, classifyErr := isTextualResponseBody(ctx, body)
-		if classifyErr != nil {
-			return ResponseScanResult{Clean: false, ScanError: classifyErr.Error()}
-		}
-		if !textual {
-			decoded, decodedOK, decodeErr := decodeLikelyWideResponseBody(ctx, body)
-			if decodeErr != nil {
-				return ResponseScanResult{Clean: false, ScanError: decodeErr.Error()}
-			}
-			if decodedOK {
-				decodedResult := s.ScanResponseWithSuppress(ctx, decoded, suppressTarget, suppress)
-				if !decodedResult.Clean {
-					// A decoded view cannot safely replace the encoded body.
-					decodedResult.TransformedContent = ""
-					return decodedResult
-				}
-				rawResult := s.scanOpaqueResponseText(ctx, body, suppressTarget, suppress)
-				rawResult.InspectionIncomplete = rawResult.InspectionIncomplete || decodedResult.InspectionIncomplete
-				rawResult.WarnedMatches = append(decodedResult.WarnedMatches, rawResult.WarnedMatches...)
-				rawResult.SuppressedMatches = append(decodedResult.SuppressedMatches, rawResult.SuppressedMatches...)
-				rawResult.ObservedCoreMatches = append(decodedResult.ObservedCoreMatches, rawResult.ObservedCoreMatches...)
-				if decodedResult.StegoDensity > rawResult.StegoDensity {
-					rawResult.StegoDensity = decodedResult.StegoDensity
-				}
-				rawResult.StegoDetected = decodedResult.StegoDetected || rawResult.StegoDetected
-				// The decoded wording was assessed even when the raw bytes
-				// contain no separate wording view. Retain that coverage while
-				// giving raw-view failures and findings their usual precedence.
-				s.retainDecodedAssessment(&rawResult, decodedResult.Assessment)
-				return rawResult
-			}
-			return s.scanOpaqueResponseText(ctx, body, suppressTarget, suppress)
-		}
-		return s.scanTextualResponseBody(ctx, body, suppressTarget, suppress)
-	}
+	view, err := firstResponseBodyView(ctx, body)
 	if err != nil {
-		return ResponseScanResult{
-			Clean:     false,
-			ScanError: fmt.Sprintf("image metadata inspection failed: %v", err),
-		}
+		return ResponseScanResult{Clean: false, ScanError: err.Error()}
 	}
-	if len(metadata) == 0 {
+	switch view.Kind {
+	case bodyViewNone:
 		return ResponseScanResult{Clean: true}
+	case bodyViewOpaque:
+		return s.scanOpaqueResponseText(ctx, body, suppressTarget, suppress)
+	case bodyViewText:
+		return s.scanTextualResponseBody(ctx, body, view, suppressTarget, suppress)
+	case bodyViewWideUnicode:
+		decoded := s.scanResponseBodyView(ctx, view, suppressTarget, suppress)
+		if !decoded.Clean {
+			return decoded
+		}
+		raw := s.scanOpaqueResponseText(ctx, body, suppressTarget, suppress)
+		raw.InspectionIncomplete = raw.InspectionIncomplete || decoded.InspectionIncomplete
+		mergeResponseBodyEvidence(&raw, &decoded)
+		// The decoded wording was assessed even when the raw bytes contain
+		// no separate wording view. Raw failures and findings take priority.
+		s.retainDecodedAssessment(&raw, decoded.Assessment)
+		return raw
+	default:
+		return s.scanResponseBodyView(ctx, view, suppressTarget, suppress)
 	}
-	result := s.ScanResponseWithSuppress(ctx, string(metadata), suppressTarget, suppress)
-	if !result.Clean {
-		// A metadata-only scan cannot safely transform the complete image body.
-		// Leave this empty so strip callers fail closed instead of replacing the
-		// image with redacted metadata bytes.
-		result.TransformedContent = ""
-	}
-	return result
 }
 
 // retainDecodedAssessment carries completed decoded-view coverage without
@@ -263,86 +279,72 @@ func (s *Scanner) retainDecodedAssessment(raw *ResponseScanResult, decoded Injec
 	s.setInjectionAssessment(raw, assessed)
 }
 
-func (s *Scanner) scanTextualResponseBody(ctx context.Context, body []byte, suppressTarget string, suppress []config.SuppressEntry) ResponseScanResult {
-	raw := string(body)
-	rawResult := s.ScanResponseWithSuppress(ctx, raw, suppressTarget, suppress)
-	if !rawResult.Clean || utf8.ValidString(raw) {
+func (s *Scanner) scanTextualResponseBody(ctx context.Context, body []byte, raw bodyInjectionView, suppressTarget string, suppress []config.SuppressEntry) ResponseScanResult {
+	rawResult := s.scanResponseBodyView(ctx, raw, suppressTarget, suppress)
+	if !rawResult.Clean {
+		return rawResult
+	}
+	separator := responseBodySeparatorView(body, raw.Text)
+	if separator.Kind == bodyViewNone {
 		return rawResult
 	}
 
-	separatorView := string(bytes.ToValidUTF8(body, []byte(" ")))
-	separatorResult := s.ScanResponseWithSuppress(ctx, separatorView, suppressTarget, suppress)
-	separatorResult.WarnedMatches = append(rawResult.WarnedMatches, separatorResult.WarnedMatches...)
-	separatorResult.SuppressedMatches = append(rawResult.SuppressedMatches, separatorResult.SuppressedMatches...)
-	separatorResult.ObservedCoreMatches = append(rawResult.ObservedCoreMatches, separatorResult.ObservedCoreMatches...)
-	if rawResult.StegoDensity > separatorResult.StegoDensity {
-		separatorResult.StegoDensity = rawResult.StegoDensity
-	}
-	separatorResult.StegoDetected = rawResult.StegoDetected || separatorResult.StegoDetected
-	if !separatorResult.Clean {
-		// A normalized separator view cannot safely transform the original bytes.
-		separatorResult.TransformedContent = ""
-	}
-	return separatorResult
+	result := s.scanResponseBodyView(ctx, separator, suppressTarget, suppress)
+	mergeResponseBodyEvidence(&result, &rawResult)
+	return result
 }
 
 func (s *Scanner) scanOpaqueResponseText(ctx context.Context, body []byte, suppressTarget string, suppress []config.SuppressEntry) ResponseScanResult {
-	views, extractErr := opaqueResponseTextView(ctx, body)
-	if extractErr != nil {
-		return ResponseScanResult{Clean: false, ScanError: extractErr.Error()}
-	}
-	if ctx != nil {
-		if err := ctx.Err(); err != nil {
-			return ResponseScanResult{Clean: false, ScanError: err.Error()}
-		}
-	}
-	if views.retained == "" && views.fragmented == "" && views.encoded == "" && views.decoded == "" {
-		return ResponseScanResult{Clean: true}
+	views, err := extractOpaqueResponseBodyViews(ctx, body)
+	if err != nil {
+		return ResponseScanResult{Clean: false, ScanError: err.Error()}
 	}
 	result := ResponseScanResult{Clean: true}
-	if views.retained != "" {
-		result = s.ScanResponseWithSuppress(ctx, views.retained, suppressTarget, suppress)
-		if !result.Clean {
-			result.TransformedContent = ""
-			return result
-		}
-	}
-	seenReconstructed := make(map[string]struct{}, 3)
-	for viewIndex, reconstructed := range []string{views.fragmented, views.encoded, views.decoded} {
-		if reconstructed == "" {
+	for _, view := range views {
+		if view.Kind == bodyViewNone {
 			continue
 		}
-		if _, seen := seenReconstructed[reconstructed]; seen {
-			continue
+		checked := s.scanResponseBodyView(ctx, view, suppressTarget, suppress)
+		if view.RequireFragmentBoundary {
+			checked.InspectionIncomplete = checked.InspectionIncomplete || result.InspectionIncomplete
+			mergeResponseBodyEvidence(&checked, &result)
 		}
-		seenReconstructed[reconstructed] = struct{}{}
-		var reconstructedResult ResponseScanResult
-		if viewIndex == 1 {
-			// The encoded chain is decode input only, never reconstructed prose.
-			reconstructedResult = s.scanResponseMatchesWithOptions(ctx, reconstructed, suppressTarget, suppress, responseScanOptions{decodeOnly: true}, nil)
-		} else {
-			reconstructedResult = s.scanResponseWithSuppress(ctx, reconstructed, suppressTarget, suppress, true)
-		}
-		reconstructedResult = requireFragmentBoundaryMatch(reconstructed, reconstructedResult)
-		reconstructedResult.InspectionIncomplete = result.InspectionIncomplete || reconstructedResult.InspectionIncomplete
-		reconstructedResult.WarnedMatches = append(result.WarnedMatches, reconstructedResult.WarnedMatches...)
-		reconstructedResult.SuppressedMatches = append(result.SuppressedMatches, reconstructedResult.SuppressedMatches...)
-		reconstructedResult.ObservedCoreMatches = append(result.ObservedCoreMatches, reconstructedResult.ObservedCoreMatches...)
-		if result.StegoDensity > reconstructedResult.StegoDensity {
-			reconstructedResult.StegoDensity = result.StegoDensity
-		}
-		reconstructedResult.StegoDetected = result.StegoDetected || reconstructedResult.StegoDetected
-		result = reconstructedResult
+		result = checked
 		if !result.Clean {
 			break
 		}
 	}
-	if !result.Clean {
-		// An extracted view cannot safely replace the complete binary body.
-		// Empty output makes strip and ask callers fail closed.
+	return result
+}
+
+func (s *Scanner) scanResponseBodyView(ctx context.Context, view bodyInjectionView, target string, suppress []config.SuppressEntry) ResponseScanResult {
+	var result ResponseScanResult
+	switch {
+	case view.DecodeOnly:
+		result = s.scanResponseMatchesWithOptions(ctx, view.Text, target, suppress, responseScanOptions{decodeOnly: true}, nil)
+	case view.RequireFragmentBoundary:
+		result = s.scanResponseWithSuppress(ctx, view.Text, target, suppress, true)
+	default:
+		result = s.ScanResponseWithSuppress(ctx, view.Text, target, suppress)
+	}
+	if view.RequireFragmentBoundary {
+		result = requireFragmentBoundaryMatch(view.Text, result)
+	}
+	if !view.CanTransform && !result.Clean {
+		// Extracted and normalized views cannot safely replace the original body.
 		result.TransformedContent = ""
 	}
 	return result
+}
+
+func mergeResponseBodyEvidence(result, previous *ResponseScanResult) {
+	result.WarnedMatches = append(previous.WarnedMatches, result.WarnedMatches...)
+	result.SuppressedMatches = append(previous.SuppressedMatches, result.SuppressedMatches...)
+	result.ObservedCoreMatches = append(previous.ObservedCoreMatches, result.ObservedCoreMatches...)
+	if previous.StegoDensity > result.StegoDensity {
+		result.StegoDensity = previous.StegoDensity
+	}
+	result.StegoDetected = previous.StegoDetected || result.StegoDetected
 }
 
 // requireFragmentBoundaryMatch limits the reconstructed view to findings that
@@ -513,12 +515,22 @@ func (s *Scanner) scanResponseWithSuppress(ctx context.Context, content, suppres
 }
 
 func (s *Scanner) scanResponseWithSuppressMemo(ctx context.Context, content, suppressTarget string, suppress []config.SuppressEntry, forceEncodedDecode bool, memo *responseMatchMemo) (out ResponseScanResult) {
-	result := s.scanResponseMatches(ctx, content, suppressTarget, suppress, forceEncodedDecode, memo)
-	if result.Clean && !result.Failed() && len(result.WarnedMatches) == 0 && s.PromptInjectionMode() != config.ActionAllow {
-		result = s.scanAdditionalInjectionViews(ctx, content, suppressTarget, suppress, result)
+	outbound := ctx != nil && ctx.Value(outboundInjectionContextKey{}) == true
+	screen := s.newResponseScreenWork()
+	result := s.scanResponseMatchesWithOptions(ctx, content, suppressTarget, suppress, responseScanOptions{forceEncodedDecode: forceEncodedDecode, screen: screen}, memo)
+	// The walk also enforces the outbound decoding limit, which stops text
+	// encoded deeper than any check here can read, a secret included. It must
+	// not depend on having a wording rule.
+	walk := outbound || s.PromptInjectionMode() != config.ActionAllow
+	if (outbound || result.Clean && len(result.WarnedMatches) == 0) && !result.Failed() && walk {
+		var proof responseDeltaProof
+		if result.Clean && memo != nil && len(result.SuppressedMatches)+len(result.ObservedCoreMatches) == 0 {
+			proof = memo.deltaProof
+		}
+		result = s.walkAdditionalInjectionViews(ctx, content, suppressTarget, suppress, result, injectionWalkOptions{outboundWorkLimit: outboundInjectionDecodeWorkBytes, rootProof: proof, event: memo.decodeEvent(), screen: screen})
 		s.setInjectionAssessment(&result, result.Assessment.Status != AssessmentNotAssessed)
 	}
-	if result.Clean || result.Failed() || (s.responseAction != config.ActionStrip && s.responseAction != config.ActionAsk) {
+	if result.Clean || result.Failed() || s.responseAction != config.ActionStrip {
 		return result
 	}
 	// Only coordinates that map losslessly to the original string may be
@@ -577,9 +589,14 @@ func (s *Scanner) scanResponseWithSuppressMemo(ctx context.Context, content, sup
 	candidate := rewritten.String()
 	// Detection only: a residual finding must not start another rewrite and
 	// must never be exposed to a caller as successfully stripped content.
-	checked := s.scanResponseMatches(ctx, candidate, suppressTarget, suppress, forceEncodedDecode, newResponseMatchMemo(len(candidate)))
+	candidateMemo := newResponseMatchMemo(len(candidate))
+	checked := s.scanResponseMatches(ctx, candidate, suppressTarget, suppress, forceEncodedDecode, candidateMemo)
 	if checked.Clean && !checked.Failed() && len(checked.WarnedMatches) == 0 {
-		checked = s.scanAdditionalInjectionViews(ctx, candidate, suppressTarget, suppress, checked)
+		var proof responseDeltaProof
+		if candidateMemo != nil && len(checked.SuppressedMatches)+len(checked.ObservedCoreMatches) == 0 {
+			proof = candidateMemo.deltaProof
+		}
+		checked = s.scanAdditionalInjectionViewsWithProof(ctx, candidate, suppressTarget, suppress, checked, proof)
 	}
 	result.InspectionIncomplete = result.InspectionIncomplete || checked.InspectionIncomplete
 	s.setInjectionAssessment(&result, true)
@@ -594,6 +611,12 @@ type responseScanOptions struct {
 	forceEncodedDecode bool
 	decodeOnly         bool
 	skipEncodedDecode  bool
+	screen             *responseScreenWork
+	// decoded marks a view whose steganography signal the caller replaces with
+	// that of the text it was decoded from.
+	decoded bool
+	// screened is the verdict of a view the caller already screened.
+	screened *responseScreenVerdict
 }
 
 func (s *Scanner) scanResponseMatches(ctx context.Context, content, suppressTarget string, suppress []config.SuppressEntry, forceEncodedDecode bool, memo *responseMatchMemo) (out ResponseScanResult) {
@@ -601,6 +624,12 @@ func (s *Scanner) scanResponseMatches(ctx context.Context, content, suppressTarg
 }
 
 func (s *Scanner) scanResponseMatchesWithOptions(ctx context.Context, content, suppressTarget string, suppress []config.SuppressEntry, options responseScanOptions, memo *responseMatchMemo) (out ResponseScanResult) {
+	if memo != nil && ctx != nil && len(content) >= outboundMatchMinView {
+		if work, ok := ctx.Value(outboundMatchWorkKey{}).(*outboundMatchWork); ok {
+			memo.outboundMatch = work.matcher(ctx)
+			memo.outboundErr = ctx.Err
+		}
+	}
 	original := content
 	content = exciseVerifiedImageDataURLs(content)
 	assessed := !IsBlankInjectionView(content)
@@ -624,7 +653,7 @@ func (s *Scanner) scanResponseMatchesWithOptions(ctx context.Context, content, s
 		for _, match := range matches {
 			if config.IsCoreResponsePatternName(match.PatternName) {
 				// The immutable floor is never reachable by
-				// response_scanning.suppress. It yields only to a declared,
+				// top-level suppress. It yields only to a declared,
 				// unexpired, host-and-pattern-exact observe exception, and even
 				// then the finding is retained as evidence rather than dropped.
 				if canObserve {
@@ -667,7 +696,12 @@ func (s *Scanner) scanResponseMatchesWithOptions(ctx context.Context, content, s
 	// matching passes already neutralize combining marks via
 	// StripCombiningMarks, so this is an exposure/provenance event, not a
 	// block trigger.
-	stegoDensity := normalize.ZalgoDensity(original)
+	//
+	// For a decoded view it only decides whether a blank one counts as covered.
+	stegoDensity := 0
+	if !options.decoded || !assessed || len(content) != len(original) {
+		stegoDensity = normalize.ZalgoDensity(original)
+	}
 	stegoDetected := stegoDensity >= normalize.ZalgoSuspiciousThreshold
 	defer func() {
 		out.SuppressedMatches = suppressedMatches
@@ -717,9 +751,34 @@ func (s *Scanner) scanResponseMatchesWithOptions(ctx context.Context, content, s
 		return result
 	}
 
+	if options.screened == nil && options.screen != nil {
+		verdict := options.screen.verdict(content, true)
+		options.screened = &verdict
+	}
+	if options.screened != nil {
+		memo = options.screened.apply(memo)
+		if options.screened.clean() && options.skipEncodedDecode {
+			// Every direct pass is proven empty and no decode pass follows.
+			if s.responseEnabled && ctx != nil && ctx.Err() != nil {
+				return ResponseScanResult{Clean: false, ScanError: ctx.Err().Error()}
+			}
+			return ResponseScanResult{Clean: true}
+		}
+	}
+	if memo != nil {
+		memo.screenWork = options.screen
+	}
+
 	// Core response patterns run first whenever the global wording policy
 	// enables detection, regardless of response_scanning.enabled.
-	if coreSet := s.scanCoreResponseWithOptions(content, filterSuppressed, options.forceEncodedDecode, memo, options.skipEncodedDecode); len(coreSet.matches) > 0 {
+	coreSet := s.scanCoreResponseWithOptions(content, filterSuppressed, options.forceEncodedDecode, memo, options.skipEncodedDecode)
+	if err := memo.outboundError(); err != nil {
+		return ResponseScanResult{
+			Clean:     false,
+			ScanError: err.Error(),
+		}
+	}
+	if len(coreSet.matches) > 0 {
 		result := ResponseScanResult{
 			Clean:   false,
 			Matches: coreSet.matches,
@@ -739,7 +798,7 @@ func (s *Scanner) scanResponseMatchesWithOptions(ctx context.Context, content, s
 	// content below would be a no-op (nothing left to replace) and silently
 	// disable the pass - see scanCoreResponse, which reassembles from `original`.
 	preStripContent := content
-	content = normalize.ForMatching(content)
+	content = memo.normalize(content, matchingPrimary)
 
 	// Primary: run response patterns whose keywords appear in content.
 	// Pre-filter checks are per-pass: each normalized variant gets its
@@ -749,7 +808,7 @@ func (s *Scanner) scanResponseMatchesWithOptions(ctx context.Context, content, s
 	// cascade) so an all-defensive early pass cannot mask an encoded
 	// solicitation that only a later pass catches. See scanCoreResponse.
 	var matches []ResponseMatch
-	matches = filterSuppressed(withResponseSpans(filterDefensiveCredentialSolicitationMatches(content, memo.match(s.responsePreFilter, s.responsePatterns, content)), ViewForMatching))
+	matches = filterSuppressed(withResponseSpans(filterDefensiveCredentialSolicitationMatches(content, memo.matchTransformed(s.responsePreFilter, s.responsePatterns, content, s.responseMatchingLiterals, matchingPrimary)), ViewForMatching))
 
 	// Secondary: replace invisible chars with spaces, then normalize. Catches
 	// word-boundary collapse where the attacker uses ZW instead of space:
@@ -759,10 +818,10 @@ func (s *Scanner) scanResponseMatchesWithOptions(ctx context.Context, content, s
 	// stripped): config patterns with literal inter-word spaces ("you are now")
 	// have no other surviving defense because the opt-space pass only relaxes
 	// trailing \s+, not literal spaces inside the alternation.
-	if len(matches) == 0 {
-		spaced := normalize.ForMatchingSpaced(preStripContent)
+	if len(matches) == 0 && memo.outboundError() == nil {
+		spaced := memo.normalize(preStripContent, matchingSpaced)
 		if spaced != content {
-			matches = filterSuppressed(withResponseSpans(filterDefensiveCredentialSolicitationMatches(spaced, memo.match(s.responsePreFilter, s.responsePatterns, spaced)), ViewInvisibleSpaced))
+			matches = filterSuppressed(withResponseSpans(filterDefensiveCredentialSolicitationMatches(spaced, memo.matchTransformed(s.responsePreFilter, s.responsePatterns, spaced, s.responseMatchingLiterals, matchingSpaced)), ViewInvisibleSpaced))
 			if len(matches) > 0 {
 				content = spaced // use spaced version for strip action
 			}
@@ -771,10 +830,10 @@ func (s *Scanner) scanResponseMatchesWithOptions(ctx context.Context, content, s
 
 	// Tertiary: leetspeak normalization. Pre-filter runs on the LEETED
 	// content, catching keywords that emerge after digit-to-letter conversion.
-	if len(matches) == 0 {
-		leeted := normalize.Leetspeak(content)
+	if len(matches) == 0 && memo.outboundError() == nil {
+		leeted := memo.normalize(content, matchingLeet)
 		if leeted != content {
-			matches = filterSuppressed(withResponseSpans(filterDefensiveCredentialSolicitationMatches(leeted, memo.match(s.responsePreFilter, s.responsePatterns, leeted)), ViewLeetspeak))
+			matches = filterSuppressed(withResponseSpans(filterDefensiveCredentialSolicitationMatches(leeted, memo.matchTransformed(s.responsePreFilter, s.responsePatterns, leeted, s.responseMatchingLiterals, matchingLeet)), ViewLeetspeak))
 		}
 	}
 
@@ -782,18 +841,18 @@ func (s *Scanner) scanResponseMatchesWithOptions(ctx context.Context, content, s
 	// combined attack where ZW chars split keywords AND replace word separators:
 	// "i\u200bgnore\u200ball\u200bprevious" -> strip ZW -> "ignoreallprevious"
 	// Standard \s+ patterns fail on zero whitespace; \s* variants match.
-	if len(matches) == 0 && len(s.responseOptSpacePatterns) > 0 {
-		matches = filterSuppressed(withResponseSpans(filterDefensiveCredentialSolicitationMatches(content, memo.match(s.responseOptSpacePreFilter, s.responseOptSpacePatterns, content)), ViewForMatching))
+	if len(matches) == 0 && len(s.responseOptSpacePatterns) > 0 && memo.outboundError() == nil {
+		matches = filterSuppressed(withResponseSpans(filterDefensiveCredentialSolicitationMatches(content, memo.matchTransformed(s.responseOptSpacePreFilter, s.responseOptSpacePatterns, content, s.responseMatchingLiterals, matchingPrimary)), ViewForMatching))
 	}
 
 	// Quinary: vowel-folded matching. Catches confusable-vowel attacks where
 	// one character (e.g., ø→o) replaces multiple different vowels, producing
 	// near-miss words like "instroctions" that don't match "instructions".
 	// Folding all vowels to 'a' in both content and patterns makes them match.
-	if len(matches) == 0 && len(s.responseVowelFoldPatterns) > 0 {
-		folded := normalize.FoldVowels(content)
+	if len(matches) == 0 && len(s.responseVowelFoldPatterns) > 0 && memo.outboundError() == nil {
+		folded := memo.normalize(content, matchingVowel)
 		if folded != content {
-			matches = filterSuppressed(withResponseSpans(filterDefensiveCredentialSolicitationMatches(folded, memo.match(s.responseVowelFoldPreFilter, s.responseVowelFoldPatterns, folded)), ViewVowelFold))
+			matches = filterSuppressed(withResponseSpans(filterDefensiveCredentialSolicitationMatches(folded, memo.matchTransformed(s.responseVowelFoldPreFilter, s.responseVowelFoldPatterns, folded, s.responseMatchingLiterals, matchingVowel)), ViewVowelFold))
 		}
 	}
 
@@ -805,11 +864,11 @@ func (s *Scanner) scanResponseMatchesWithOptions(ctx context.Context, content, s
 	if normalize.ContainsTags(preStripContent) {
 		decodeContent = preStripContent
 	}
-	if len(matches) == 0 && !options.skipEncodedDecode && (options.forceEncodedDecode || hasEncodedRun(content) || hasTextEncoding(content) || hasQuotedPrintable(preStripContent) || normalize.ContainsTags(preStripContent)) {
-		decodedSet := s.matchDecodedResponseWithSuppressMode(decodeContent, filterSuppressed, !options.forceEncodedDecode)
+	if len(matches) == 0 && memo.outboundError() == nil && !options.skipEncodedDecode && (options.forceEncodedDecode || hasEncodedRun(content) || hasTextEncoding(content) || hasQuotedPrintable(preStripContent) || normalize.ContainsTags(preStripContent)) {
+		decodedSet := s.decodeEventPass(decodeContent, filterSuppressed, !options.forceEncodedDecode, false, memo)
 		matches = filterSuppressed(decodedSet.matches)
 		if len(matches) == 0 && preStripContent != content && hasQuotedPrintable(preStripContent) {
-			decodedSet = s.matchDecodedResponseWithSuppressMode(preStripContent, filterSuppressed, !options.forceEncodedDecode)
+			decodedSet = s.decodeEventPass(preStripContent, filterSuppressed, !options.forceEncodedDecode, false, memo)
 			matches = filterSuppressed(decodedSet.matches)
 		}
 	}
@@ -1107,7 +1166,16 @@ func responsePatternCanMatch(p *compiledPattern, content string) bool {
 		return true
 	}
 	for _, literal := range p.requiredLiteralsAny {
+		// A colon is unchanged by ASCII folding. Check each aligned candidate in full.
+		at := strings.IndexByte(literal, ':')
 		for i := 0; i+len(literal) <= len(content); i++ {
+			if at >= 0 {
+				next := strings.IndexByte(content[i+at:], ':')
+				if next < 0 || next > len(content)-i-len(literal) {
+					break
+				}
+				i += next
+			}
 			if asciiEqualFold(content[i:i+len(literal)], literal) {
 				return true
 			}
@@ -1160,16 +1228,77 @@ func matchPatternsPreFilteredWithMemo(pf *responsePreFilter, patterns []*compile
 	if pf == nil {
 		return matchPatternsAgainst(patterns, content)
 	}
-	indices := pf.patternsToCheckWithMemo(content, view)
+	if view == nil {
+		view = &responsePreFilterView{}
+	}
+	chains := pf.sparseDeltaRanges(content, view, patterns)
+	indices := pf.patternsToCheckWithMemo(content, view, patterns, chains)
 	if len(indices) == 0 {
 		return nil
+	}
+	chains = pf.chainRanges(content, view, patterns, indices, chains)
+	if len(chains) != 0 {
+		indices = slices.DeleteFunc(indices, func(i int) bool {
+			windows, complete := chains.patternWindows(patterns[i])
+			return complete && len(windows) == 0
+		})
+		if len(indices) == 0 {
+			return nil
+		}
 	}
 	// Large bodies spend most of their time in independent regexp engines.
 	// Keep each pattern's result in its original slot so match order, pass
 	// precedence, and suppression behavior are identical to the serial path.
+	match := matchResponsePattern
+	switch {
+	case view.outboundMatch != nil:
+		match = view.outboundMatch
+	case len(content) >= regexpWindowMinText && len(pf.windows) != 0:
+		// Chain and delta windows do not need the whole-view window index.
+		// Prepare that index only when a remaining plan can use it.
+		if fallback := pf.windowFallbackIndices(patterns, indices, chains); len(fallback) != 0 {
+			match = pf.windowMatcher(content, view, patterns, fallback)
+		}
+	}
+	if delta := view.delta; delta != nil && len(pf.deltaWidths) != 0 {
+		full := match
+		match = func(p *compiledPattern, text string) []ResponseMatch {
+			if plan, ok := pf.deltaWidths[p.re]; ok && p.responseMemoRegexp == p.re && !hasExternalTransferCompanions(p) {
+				if result, handled := delta.matchPlannedCancel(p, text, plan, view.outboundErr); handled {
+					return result
+				}
+			}
+			return full(p, text)
+		}
+	}
+	if len(chains) > 0 {
+		fallback := match
+		match = func(p *compiledPattern, text string) []ResponseMatch {
+			if ranges, ok := chains.patternWindows(p); ok {
+				if view.outboundErr != nil && view.outboundErr() != nil {
+					return nil
+				}
+				if !responsePatternCanMatch(p, text) {
+					return nil
+				}
+				return responseMatchesAt(p, text, matchResponseChainWindowsCancel(p.re, text, ranges, view.positions, false, view.outboundErr))
+			}
+			if view.outboundMatch == nil && hasExternalTransferCompanions(p) && responsePatternCanMatch(p, text) {
+				locations := responsePatternMatchLocationsWith(p, text, func(re *regexp.Regexp, captures bool) [][]int {
+					ranges, ok := chains[responseChainKey{p, re}]
+					if ok {
+						return matchResponseChainWindows(re, text, ranges, view.positions, captures)
+					}
+					return responseRegexpLocations(re, text, captures)
+				})
+				return responseMatchesAt(p, text, locations)
+			}
+			return fallback(p, text)
+		}
+	}
 	workers := min(runtime.GOMAXPROCS(0), len(indices))
 	if workers < 2 || len(content) < 4096 {
-		return matchPatternsSequential(indices, patterns, content)
+		return matchPatternsInOrder(indices, patterns, content, match)
 	}
 	results := make([][]ResponseMatch, len(indices))
 	var next atomic.Int64
@@ -1180,7 +1309,7 @@ func matchPatternsPreFilteredWithMemo(pf *responsePreFilter, patterns []*compile
 				return
 			}
 			if idx := indices[slot]; idx >= 0 && idx < len(patterns) {
-				results[slot] = matchResponsePattern(patterns[idx], content)
+				results[slot] = match(patterns[idx], content)
 			}
 		}
 	}
@@ -1213,10 +1342,14 @@ func matchPatternsPreFilteredWithMemo(pf *responsePreFilter, patterns []*compile
 }
 
 func matchPatternsSequential(indices []int, patterns []*compiledPattern, content string) []ResponseMatch {
+	return matchPatternsInOrder(indices, patterns, content, matchResponsePattern)
+}
+
+func matchPatternsInOrder(indices []int, patterns []*compiledPattern, content string, match func(*compiledPattern, string) []ResponseMatch) []ResponseMatch {
 	var matches []ResponseMatch
 	for _, idx := range indices {
 		if idx >= 0 && idx < len(patterns) {
-			matches = append(matches, matchResponsePattern(patterns[idx], content)...)
+			matches = append(matches, match(patterns[idx], content)...)
 		}
 	}
 	return matches
@@ -1226,7 +1359,10 @@ func matchResponsePattern(p *compiledPattern, content string) []ResponseMatch {
 	if !responsePatternCanMatch(p, content) {
 		return nil
 	}
-	locs := responsePatternMatchLocations(p, content)
+	return responseMatchesAt(p, content, responsePatternMatchLocations(p, content))
+}
+
+func responseMatchesAt(p *compiledPattern, content string, locs [][]int) []ResponseMatch {
 	var matches []ResponseMatch
 	for _, loc := range locs {
 		matchText := content[loc[0]:loc[1]]
@@ -1591,38 +1727,32 @@ func extractEncodedRunSpans(content string, minLen int) []encodedRunSpan {
 }
 
 func visitEncodedRunSpans(content string, minLen int, yield func(encodedRunSpan) bool) {
-	start := -1
-	for i := 0; i < len(content); i++ {
-		c := content[i]
-		inAlphabet := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
-			(c >= '0' && c <= '9') || c == '+' || c == '/' ||
-			c == '-' || c == '_'
-		if inAlphabet {
-			if start < 0 {
-				start = i
-			}
-		} else {
-			if start >= 0 {
-				end := i
-				// Re-attach up to 2 trailing '=' for base64 padding.
-				end = attachBase64Padding(content, end)
-				if end-start >= minLen {
-					if !yield(encodedRunSpan{text: content[start:end], start: start, end: end}) {
-						return
-					}
-				}
-			}
-			start = -1
+	const maxPadding = 2
+	// A run of minLen bytes holds at least this many data bytes, because its
+	// end attaches at most maxPadding '='.
+	minData := max(1, minLen-maxPadding)
+	for start := 0; start+minData <= len(content); {
+		// Scan the shortest useful run backwards. The last other byte rules out
+		// every start up to and including it.
+		at := start + minData - 1
+		for at >= start && isBase64DataByte(content[at]) {
+			at--
 		}
-	}
-	// Flush trailing run at end of content.
-	if start >= 0 {
-		end := len(content)
-		if end-start >= minLen {
-			if !yield(encodedRunSpan{text: content[start:end], start: start, end: end}) {
-				return
-			}
+		if at >= start {
+			start = at + 1
+			continue
 		}
+		end := start + minData
+		for end < len(content) && isBase64DataByte(content[end]) {
+			end++
+		}
+		// Re-attach up to 2 trailing '=' for base64 padding.
+		next := end
+		end = attachBase64Padding(content, end)
+		if end-start >= minLen && !yield(encodedRunSpan{text: content[start:end], start: start, end: end}) {
+			return
+		}
+		start = next
 	}
 }
 
@@ -1656,9 +1786,20 @@ func isPrintableText(data []byte) bool {
 	if !utf8.Valid(data) {
 		return false
 	}
-	total := 0
-	printable := 0
+	return mostlyPrintable(countPrintableRunes(data))
+}
+
+// At least 80% printable runes to be considered text.
+func mostlyPrintable(printable, total int) bool { return printable*5 >= total*4 }
+
+func countPrintableRunes(data []byte) (printable, total int) {
 	for i := 0; i < len(data); {
+		if b := data[i]; b < utf8.RuneSelf {
+			total++
+			printable += int(printableResponseASCII[b])
+			i++
+			continue
+		}
 		r, size := utf8.DecodeRune(data[i:])
 		total++
 		if isPrintableResponseRune(r, size) {
@@ -1666,8 +1807,7 @@ func isPrintableText(data []byte) bool {
 		}
 		i += size
 	}
-	// At least 80% printable runes to be considered text.
-	return printable*5 >= total*4
+	return printable, total
 }
 
 // isTextualResponseBody classifies bytes by what they contain, not by the
@@ -1690,6 +1830,12 @@ func isTextualResponseBody(ctx context.Context, data []byte) (bool, error) {
 				}
 			}
 			nextContextCheck = i + responseBodyContextCheckBytes
+		}
+		if b := data[i]; b < utf8.RuneSelf {
+			total++
+			printable += uint64(printableResponseASCII[b])
+			i++
+			continue
 		}
 		r, size := utf8.DecodeRune(data[i:])
 		total++
@@ -1872,6 +2018,18 @@ func decodeOpaqueResponseFragment(fragment string) ([]byte, bool) {
 	return nil, false
 }
 
+// printableResponseASCII is 1 for each ASCII byte isPrintableResponseRune
+// accepts.
+var printableResponseASCII = func() [utf8.RuneSelf]uint8 {
+	var table [utf8.RuneSelf]uint8
+	for b := range table {
+		if isPrintableResponseRune(rune(b), 1) {
+			table[b] = 1
+		}
+	}
+	return table
+}()
+
 func isPrintableResponseRune(r rune, size int) bool {
 	// Unicode format characters include Tags and zero-width separators. Keep
 	// them together so mixed encoded text reaches the normalization views.
@@ -1882,30 +2040,69 @@ func isPrintableResponseRune(r rune, size int) bool {
 // vowel-fold) against decoded content. Without this, encoded payloads carrying
 // vowel-substituted or zero-width-separated injection would bypass detection.
 func (s *Scanner) matchDecodedNormalized(decoded, decodedViewLabel string, suppress coreResponseSuppressor) responseMatchSet {
-	normalized := normalize.ForMatching(decoded)
-	if matches := filterCoreResponsePass(normalized, "", matchPatternsPreFiltered(s.responsePreFilter, s.responsePatterns, normalized), decodedViewLabel, suppress); len(matches) > 0 {
+	return s.matchDecodedNormalizedMemo(decoded, decodedViewLabel, suppress, nil)
+}
+
+func (s *Scanner) matchDecodedNormalizedMemo(decoded, decodedViewLabel string, suppress coreResponseSuppressor, memo *responseMatchMemo) responseMatchSet {
+	return s.matchDecodedResponseViews(decoded, decodedViewLabel, suppress, responseMatchingPasses{
+		memo:          memo,
+		primary:       responseMatchingPass{s.responsePreFilter, s.responsePatterns},
+		optionalSpace: responseMatchingPass{s.responseOptSpacePreFilter, s.responseOptSpacePatterns},
+		vowelFold:     responseMatchingPass{s.responseVowelFoldPreFilter, s.responseVowelFoldPatterns},
+	})
+}
+
+type responseMatchingPass struct {
+	filter   *responsePreFilter
+	patterns []*compiledPattern
+}
+
+type responseMatchingPasses struct {
+	memo                              *responseMatchMemo
+	primary, optionalSpace, vowelFold responseMatchingPass
+}
+
+func (p responseMatchingPass) match(content string, positions *matchingView, memo *responseMatchMemo) []ResponseMatch {
+	if memo != nil && len(content) >= responseMemoMinBytes {
+		return memo.matchPositioned(p.filter, p.patterns, content, positions, nil)
+	}
+	if positions == nil {
+		return matchPatternsPreFiltered(p.filter, p.patterns, content)
+	}
+	view := responsePreFilterView{positions: positions}
+	return matchPatternsPreFilteredWithMemo(p.filter, p.patterns, content, &view)
+}
+
+// A decoded value starts a new coordinate space. Its side passes can share
+// search positions before the caller projects the findings to its carrier.
+func (s *Scanner) matchDecodedResponseViews(decoded, decodedViewLabel string, suppress coreResponseSuppressor, passes responseMatchingPasses) responseMatchSet {
+	normalized := passes.memo.normalize(decoded, matchingPrimary)
+	var root *matchingView
+	if len(normalized) >= responseMemoMinBytes {
+		root = newMatchingView(normalized, s.responseMatchingLiterals)
+	}
+	if matches := filterCoreResponsePass(normalized, "", passes.primary.match(normalized, root, passes.memo), decodedViewLabel, suppress); len(matches) > 0 {
 		return responseMatchSet{matches: matches, content: normalized}
 	}
-	spaced := normalize.ForMatchingSpaced(decoded)
-	if spaced != normalized {
-		if matches := filterCoreResponsePass(spaced, "", matchPatternsPreFiltered(s.responsePreFilter, s.responsePatterns, spaced), spanViewLabel("invisible_spaced", decodedViewLabel), suppress); len(matches) > 0 {
+	if spaced := passes.memo.normalize(decoded, matchingSpaced); spaced != normalized {
+		if matches := filterCoreResponsePass(spaced, "", passes.primary.match(spaced, root.transformed(matchingSpaced, spaced), passes.memo), spanViewLabel("invisible_spaced", decodedViewLabel), suppress); len(matches) > 0 {
 			return responseMatchSet{matches: matches, content: spaced}
 		}
 	}
-	if leeted := normalize.Leetspeak(normalized); leeted != normalized {
-		if matches := filterCoreResponsePass(leeted, "", matchPatternsPreFiltered(s.responsePreFilter, s.responsePatterns, leeted), spanViewLabel("leetspeak", decodedViewLabel), suppress); len(matches) > 0 {
+	if leeted := passes.memo.normalize(normalized, matchingLeet); leeted != normalized {
+		if matches := filterCoreResponsePass(leeted, "", passes.primary.match(leeted, root.transformed(matchingLeet, leeted), passes.memo), spanViewLabel("leetspeak", decodedViewLabel), suppress); len(matches) > 0 {
 			return responseMatchSet{matches: matches, content: leeted}
 		}
 	}
-	if len(s.responseOptSpacePatterns) > 0 {
-		if matches := filterCoreResponsePass(normalized, "", matchPatternsPreFiltered(s.responseOptSpacePreFilter, s.responseOptSpacePatterns, normalized), decodedViewLabel, suppress); len(matches) > 0 {
+	if len(passes.optionalSpace.patterns) > 0 {
+		if matches := filterCoreResponsePass(normalized, "", passes.optionalSpace.match(normalized, root, passes.memo), decodedViewLabel, suppress); len(matches) > 0 {
 			return responseMatchSet{matches: matches, content: normalized}
 		}
 	}
-	if len(s.responseVowelFoldPatterns) > 0 {
-		folded := normalize.FoldVowels(normalized)
+	if len(passes.vowelFold.patterns) > 0 {
+		folded := passes.memo.normalize(normalized, matchingVowel)
 		if folded != normalized {
-			if matches := filterCoreResponsePass(folded, normalized, matchPatternsPreFiltered(s.responseVowelFoldPreFilter, s.responseVowelFoldPatterns, folded), vowelFoldViewLabel(decodedViewLabel), suppress); len(matches) > 0 {
+			if matches := filterCoreResponsePass(folded, normalized, passes.vowelFold.match(folded, root.transformed(matchingVowel, folded), passes.memo), vowelFoldViewLabel(decodedViewLabel), suppress); len(matches) > 0 {
 				return responseMatchSet{matches: matches, content: folded}
 			}
 		}
@@ -1913,15 +2110,11 @@ func (s *Scanner) matchDecodedNormalized(decoded, decodedViewLabel string, suppr
 	return responseMatchSet{}
 }
 
-// ResponseScanningEnabled returns whether response scanning is active.
-// Core patterns keep the response pipeline available even when the optional
-// layer or global wording detection is disabled. Structural scan failures
-// still need the pipeline; the wording policy is applied inside the matcher.
+// ResponseScanningEnabled returns whether responses go through inspection.
+// It never depends on wording rules: size limits, encodings that can't be
+// decoded, event streams and inbound DLP need the pipeline when none run.
 func (s *Scanner) ResponseScanningEnabled() bool {
-	if s.core != nil && len(s.core.responsePatterns) > 0 {
-		return true
-	}
-	return s.responseEnabled
+	return s.core != nil || s.responseEnabled
 }
 
 // ResponseLayerEnabled reports whether the operator enabled the optional
@@ -1933,10 +2126,9 @@ func (s *Scanner) ResponseLayerEnabled() bool {
 }
 
 // ResponseAction returns the configured response scanning action (strip, warn, block).
-// When main response scanning is disabled but core patterns are active,
-// defaults to block. The global wording cap is applied inside the matcher.
+// When main response scanning is disabled, defaults to block. The global wording cap is applied inside the matcher.
 func (s *Scanner) ResponseAction() string {
-	if s.responseAction == "" && s.core != nil && len(s.core.responsePatterns) > 0 {
+	if s.responseAction == "" && s.core != nil {
 		return config.ActionBlock
 	}
 	return s.responseAction

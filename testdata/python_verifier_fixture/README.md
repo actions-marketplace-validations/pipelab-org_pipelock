@@ -1,8 +1,13 @@
-# Python verifier — cross-implementation conformance for v2.4 learn-and-lock
+# Python verifier fixture — cross-implementation golden-vector checks
 
-Independently verifies the Ed25519 signatures on Go-emitted golden vectors,
-proving byte-identical JCS canonicalization between the Go and Python
-implementations.
+Independently verifies the Ed25519 signatures on Go-emitted golden vectors
+(contract, manifest, tombstone, key roster, verification metadata, and evidence
+receipt), proving byte-identical JCS canonicalization between Go and Python.
+
+This directory is an internal test fixture consumed by
+`internal/contract/python_roundtrip_test.go`. The in-repo AARP conformance
+reference lives at `sdk/verifiers/python/`, and the published user-facing Python
+verifier package is `pipelock-verify` on PyPI.
 
 ## Usage
 
@@ -13,7 +18,10 @@ pip install --require-hashes -r requirements.txt
 python3 verify.py ../../internal/contract/testdata/golden/
 ```
 
-Output: `OK <fixture>` per fixture or `FAIL <fixture>: <reason>`.
+The Go test compares the complete output with `expected.txt`. Seven sorted
+contract results and their summary come before the recovery authorization
+and root transition checks. Review changes to the expected transcript
+against the intended fixtures whenever coverage changes.
 Exits 0 on full success, 1 on any failure.
 
 ## Dependency pinning
@@ -24,10 +32,13 @@ lockfile with `==`-pinned versions and `--hash=sha256:...` lines for
 every wheel and sdist; this is the file `pip install --require-hashes`
 consumes.
 
-To refresh the lock after editing `requirements.in`:
+Run these commands from this directory with Python 3.14. By default
+pip-compile keeps compatible pins. For an intentional update, add
+`--upgrade-package cryptography==VERSION` with the reviewed version.
+Keep the 48.0.1 floor and test a new major before widening the bound.
 
 ```bash
-python3 -m venv /tmp/pip-compile-venv
+python3.14 -m venv /tmp/pip-compile-venv
 /tmp/pip-compile-venv/bin/pip install pip-tools
 /tmp/pip-compile-venv/bin/pip-compile \
     --generate-hashes \
@@ -47,3 +58,10 @@ security-fix releases fast-track.
 
 The Go-side shim test `internal/contract/python_roundtrip_test.go` runs this
 verifier when `python3` is available and is skipped under `go test -short`.
+
+After regenerating, install the lock in a fresh environment as above.
+With that environment active, run from the repository root:
+
+```bash
+PIPELOCK_REQUIRE_PYTHON_VERIFIER=1 go test -count=1 -run '^TestGoldenVectors_PythonVerifier$' ./internal/contract
+```

@@ -1,6 +1,6 @@
 # AGENTS.md - Pipelock Contributor Guide
 
-Pipelock is an agent firewall: a network and tool proxy that mediates AI-agent HTTP, WebSocket, and MCP traffic and scans it for secret exfiltration, prompt injection, SSRF, and tool poisoning. Proxy scanning covers traffic routed through Pipelock. On supported Linux setups, `pipelock contain` can also block direct egress using a private network namespace, nftables, and managed identities when configured and its live restrictions are verified. This does not provide automatic whole-host coverage; filesystem confinement is a separate setting. Configured MCP upstreams are an exception to private-address SSRF blocking: local/private servers are allowed, but cloud metadata endpoints remain blocked.
+Pipelock is an agent firewall: a network and tool proxy that mediates AI-agent HTTP, WebSocket, and MCP traffic and checks it for secret exfiltration, SSRF, operator tool rules, and changed tool definitions. Built-in prompt-injection wording rules are opt-in. Proxy scanning covers traffic routed through Pipelock. On supported Linux setups, `pipelock contain` can also block direct egress using a private network namespace, nftables, and managed identities when configured and its live restrictions are verified. This does not provide automatic whole-host coverage; filesystem confinement is a separate setting. Configured MCP upstreams are an exception to private-address SSRF blocking: local/private servers are allowed, but cloud metadata endpoints remain blocked.
 
 ## Quick Reference
 
@@ -20,10 +20,10 @@ The code-checked capability manifest is docs/security/capability-manifest.json. 
 
 | Capability | Access | Operator entry point | Platform or deployment qualifier |
 |---|---|---|---|
-| HTTP, WebSocket, and proxy mediation | Free | pipelock run | Applies only to traffic routed through Pipelock; direct agent egress needs containment or network policy. |
+| HTTP, WebSocket, and proxy mediation | Free | pipelock run | Applies only to traffic routed through Pipelock. The MCP child proxy uses cooperative environment settings. Direct agent egress needs containment or network policy. |
 | MCP proxy scanning | Free | pipelock mcp proxy | Applies only to MCP transports that run through the Pipelock proxy. |
 | Signed action receipts | Free | flight_recorder |  |
-| Host containment for agent processes | Free | pipelock contain | Kernel-enforced containment requires Linux, a private network namespace, nftables, and the managed identities. The recommended unprivileged systemd service emits signed pre-launch posture from a root signer that verifies its own managed namespace, live runtime mounts, and proxy doorway; contain run instead signs a host-side preflight and also emits a post-session workspace statement. Filesystem confinement is a separate containment.filesystem.mode setting. enforce hides the host filesystem with ProtectSystem=strict and ProtectHome=tmpfs and binds the agent home plus unexpired workspace grants. Every managed launch configures masks for host /run and /dev/shm and binds only the namespace identity under /run; systemd may add its own read-only, empty mount-propagation directory at /run/systemd/incoming. A visible service unit identity also permits exactly its root-owned, read-only tmpfs or ramfs credentials store under a private /run/credentials mask; only inspectable regular files and no nested mounts are accepted. Service-user-owned credential stores remain refused. The signer observes its own systemd-built twin mount namespace, so its runtime mount claim is a construction claim. The check detects a device that also appears in PID 1's mount table. It misses sharing visible only in another mount namespace, and a bind whose source was unmounted after binding. Omitted or off otherwise retains host filesystem visibility. A process that can create a user namespace can remount, same-uid /proc stays visible, private /tmp is shared with the network-namespace anchor and its forwarders, and operator-written units are left unchanged. |
+| Host containment for agent processes | Free | pipelock contain | Kernel-enforced containment requires Linux, a private network namespace, nftables, and the managed identities. The recommended unprivileged systemd service emits signed pre-launch posture from a root signer that verifies its own managed namespace, live runtime mounts, and proxy doorway; contain run signs a host-side preflight and can emit a signed post-session workspace statement. It detects and reports Git and agent or editor control-path changes at session end with an independent observation budget. Read-write grants permit modifications. Use an isolated agent-owned clone and reviewed bundle transfer to protect the operator Git directory. Filesystem confinement is a separate containment.filesystem.mode setting. enforce hides the host filesystem with ProtectSystem=strict and ProtectHome=tmpfs and binds the agent home plus unexpired workspace grants. Every managed launch configures masks for host /run and /dev/shm and binds only the namespace identity under /run; systemd may add its own read-only, empty mount-propagation directory at /run/systemd/incoming. A visible service unit identity also permits exactly its root-owned, read-only tmpfs or ramfs credentials store under a private /run/credentials mask; only inspectable regular files and no nested mounts are accepted. Service-user-owned credential stores remain refused. The signer observes its own systemd-built twin mount namespace, so its runtime mount claim is a construction claim. The check detects a device that also appears in PID 1's mount table. It misses sharing visible only in another mount namespace, and a bind whose source was unmounted after binding. Omitted or off otherwise retains host filesystem visibility. A process that can create a user namespace can remount, same-uid /proc stays visible, private /tmp is shared with the network-namespace anchor and its forwarders, and operator-written units are left unchanged. |
 | Single-agent process sandbox | Free | pipelock sandbox | Kernel isolation requires Linux user namespaces. Without them, best-effort network isolation only sets HTTP(S)_PROXY; seccomp adds restrictions only on linux/amd64. Unix socket isolation uses Landlock ABI 9 for pathname sockets and ABI 6 for abstract sockets; older linux/amd64 kernels deny Unix socket creation and datagram socketpairs in the workload while retaining connected stream and sequenced-packet pairs and the proxy bridge. |
 | Cooperative command launch | Free | pipelock exec | Steers cooperative Unix and Windows clients through a running proxy; programs can ignore environment settings. Use contain or sandbox for operating-system enforcement. |
 | Global canary tokens | Free | canary_tokens |  |
@@ -57,6 +57,7 @@ make build          # Compile with version ldflags
 make test           # Run the OSS race suite as sequential CI-shaped shards
 make test-cover     # Write coverage.html
 make lint           # Check linter version, run vet, lint, and test-stability checks
+make preflight      # Diff-aware local vet, cross-target vet, lint, race, and policy checks
 make bench          # Scanner and MCP benchmarks
 make fmt            # gofumpt via the pinned golangci-lint formatter
 make vet            # Static analysis
@@ -73,9 +74,24 @@ Capability separation limits the proxy's access to the agent's environment and f
 
 Three proxy modes share the main listener:
 
-- **Fetch** (`/fetch?url=...`): fetches a URL, extracts text, and scans responses for injection.
+- **Fetch** (`/fetch?url=...`): fetches a URL, extracts text, and applies the wording rules that are on.
 - **Forward proxy** (`CONNECT` and absolute-URI): standard HTTP proxy mode; hostnames enter the scanner pipeline.
 - **WebSocket** (`/ws?url=...`): bidirectional frame scanning, header DLP, and fragment reassembly.
+
+### Package Roles And Area-To-Doc Map
+
+Read the owning document before changing a subsystem or inventing a new abstraction. Canonical domain vocabulary lives in [docs/glossary/GLOSSARY-MAP.md](docs/glossary/GLOSSARY-MAP.md).
+
+| Area | Owning packages | Authoritative doc |
+|------|-----------------|-------------------|
+| Proxy modes and transports | `internal/proxy/` | [docs/guides/transport-modes.md](docs/guides/transport-modes.md) |
+| Scanner pipeline and DLP | `internal/scanner/`, `internal/redact/` | [docs/security-assurance.md](docs/security-assurance.md), [docs/guides/redaction.md](docs/guides/redaction.md) |
+| MCP mediation and tool security | `internal/mcp/`, `internal/cli/runtime/mcp.go` | [docs/configuration.md](docs/configuration.md) |
+| Config schema and hot reload | `internal/config/schema.go`, `internal/config/reloadwarn.go` | [docs/configuration.md](docs/configuration.md) |
+| Kill switch and containment | `internal/killswitch/`, `internal/cli/contain/`, `internal/sandbox/` | [docs/security/capability-manifest.json](docs/security/capability-manifest.json), [docs/contain-cli.md](docs/contain-cli.md), [docs/guides/sandbox.md](docs/guides/sandbox.md) |
+| Receipts, flight recorder, and verifiers | `internal/recorder/`, `internal/receipt/`, `sdk/verifiers/`, `sdk/receipt-v3/` | [docs/evidence/README.md](docs/evidence/README.md), [docs/receipts/versioning.md](docs/receipts/versioning.md) |
+| Rule bundles and tiers | `internal/rules/` | [docs/rules.md](docs/rules.md) |
+| Conductor and enterprise surfaces | `enterprise/` | [docs/guides/conductor.md](docs/guides/conductor.md) |
 
 ### Scanner Pipeline
 
@@ -128,10 +144,11 @@ Webhook, syslog, and OTLP sinks queue events for asynchronous delivery without b
 ## Testing
 
 - Local validation: follow the [pre-commit checklist](CONTRIBUTING.md#pre-commit-checklist).
-- Coverage target for new code: 95%, including error paths.
+- Coverage target for new code: 95%, including error paths, where it adds meaningful behavioral or security checks; Codecov is an optional diagnostic check, not a required merge gate.
 - Test-count command: `go test -v ./... 2>&1 | grep -c -- '--- PASS:'`
 - Synchronization uses channels or poll-with-deadline, not `time.Sleep`.
 - Network tests bind `:0` and read back the selected address; fixed ports are checked by `scripts/check-test-stability.sh`.
+- Never close a `:0` listener and keep using its address: the kernel can hand that port to the next listener. For an address that must be known before the bind, or must refuse connections, use `internal/testport`.
 - Security-sensitive boolean defaults need tests for omitted, YAML null/blank, explicit false, explicit true, reload with change, and reload without change.
 - Transport claims need coverage for each applicable surface: fetch, forward proxy, CONNECT, WebSocket, MCP stdio, MCP HTTP/SSE. Document transport-specific exceptions.
 - Hot-reload tests cover first load, first reload, unrelated reload, downgrade/revocation, stale cached state, and preservation of runtime security state.
@@ -171,6 +188,8 @@ net.ListenConfig{}.Listen(ctx, ...)   // free port binding
 - Transport or security behavior changes need parity tests across applicable surfaces and exploit-style regression cases.
 - Example config snippets are executable claims; render and validate Helm/YAML examples instead of prose-checking them.
 - Stateful security features need create, rotate, revoke, recover, and inspect/approve coverage.
+- Changing rule-bundle fields or a format version in `internal/rules` also changes the contract that `pipelock-rules` publishes; see [Bundle format contract](docs/rules.md#bundle-format-contract).
+- **Hit-every-surface check:** receipt format changes must stay in sync across `cmd/pipelock-verifier/`, Go, Python (`sdk/verifiers/python/`), Rust (`sdk/verifiers/rust/`), TypeScript (`sdk/verifiers/ts/`), WASM verifiers, and `docs/security/receipt-readers.json`; config schema changes must stay in sync across `internal/config/schema.go`, presets in `configs/`, and `docs/configuration.md`; capability changes must regenerate `docs/security/capability-manifest.json` and `AGENTS.md` (`go generate ./internal/capabilitymanifest`).
 
 ## Code Style
 

@@ -45,7 +45,7 @@ An earlier interleaved comparison measured clean-text canary scanning about 54% 
 
 ### MCP Scanning (tool call/response inspection)
 
-JSON-RPC parsing + text extraction + prompt injection pattern matching.
+JSON-RPC parsing + text extraction + phrase matching with the built-in rules on.
 
 | Operation | Latency | Throughput (one request at a time) |
 |-----------|---------|--------------------:|
@@ -53,10 +53,11 @@ JSON-RPC parsing + text extraction + prompt injection pattern matching.
 | Injection detected (early exit) | ~155 μs | ~6,500/sec |
 | Text extraction | ~6.6 μs | ~152,000/sec |
 
-### Response Scanning (fetched content injection detection)
+### Response Scanning (built-in phrase rules on fetched content)
 
-Pattern matching against 34 prompt-injection and state/control patterns on
-fetched page content.
+Pattern matching against the 34 built-in phrase rules v3.6.0 ran by default, on
+fetched page content. Later releases leave these rules
+[off unless you ask for them](guides/upgrading-wording-rules.md).
 
 | Operation | Latency | Throughput (one request at a time) |
 |-----------|---------|--------------------:|
@@ -214,16 +215,58 @@ Response scanning is the most CPU-intensive path. At high throughput with large 
 
 ## Deployment Sizing
 
-The recommendations below are older rules of thumb. The v3.6.0 scanner/MCP benchmark run didn't measure deployment-level request mixes or memory use.
+### Memory with receipts on
+
+These figures come from enforced-limit load tests with required receipts, default detection, and one receipt chain: a proxy limited by its container cgroup (swap off) on a Ryzen 7 5800 host, driven with small forward HTTP requests. Memory includes the Go runtime, receipt content scanning, and page cache charged to the container.
+
+| Situation | Measured memory |
+|---|---|
+| Startup, before traffic | 60-100 MiB |
+| 1 client, working memory | median 133 MiB, p90 139 MiB |
+| 4 clients, working memory | median 147 MiB, p90 154 MiB |
+| Peak, 1-16 clients | 135-177 MiB |
+| Peak, 64 clients or 8 chains | 180-196 MiB |
+
+For the Helm chart, start with at least a 256Mi limit and a 160Mi request. With receipts off, the same 16-client load peaked at 116 MiB. In the earlier 128 MiB test the kernel killed the proxy during the first requests and receipts were lost.
+
+#### Large buffered responses
+
+Scanning a large response needs far more memory than the response itself, so `pipelock run` uses a memory limit to make large responses take turns.
+
+- If you set `GOMEMLIMIT`, that value is used. Otherwise, on Linux, the proxy checks its cgroup and parents under `/sys/fs/cgroup`, takes the smallest limit it finds and leaves some room outside the Go heap: a quarter of the limit up to 64 MiB, or 10% if that's more. The room is mostly for kernel socket buffers, which count against a container. Startup prints the limit in use.
+- With no limit set, nothing queues. `GOMEMLIMIT=off` also turns queueing off, for responses and for request bodies.
+- A standalone `pipelock mcp proxy` doesn't read the cgroup limit or queue responses.
+
+Fetch, forward, intercepted CONNECT and reverse proxy responses share the queue. The first 64 KiB of a response never waits. Beyond that:
+
+- **Arriving:** the ordinary read is charged as its buffer capacity grows. Smaller reads that fit can pass larger ones, and buffers up to 1 MiB keep a quarter of the read allowance to themselves, so slow large downloads leave room for ordinary pages. If every large response is waiting for more space, the oldest continues outside the allowance until it finishes. Structured and size-exempt continuations reserve an estimate for incoming bytes and keep their own quotas.
+- **Scanning:** once the body is complete, its scan is charged 12 bytes for each body byte. Scans queue in the order they request space, and one that is larger than the whole allowance runs alone.
+
+Memory admission uses `fetch_proxy.timeout_seconds` as a waiting budget and can end sooner at the upstream request deadline. Admission timeout returns HTTP 503 and a `response_memory` block receipt when recording is enabled. The upstream has already answered by then, so the retry hint is `transient` only for GET, HEAD, OPTIONS and TRACE, and `none` for other methods. The body stays charged during delivery. When only the start of a passthrough download is buffered, its charge ends once that start is sent. On listeners without a server write timeout, `forward_proxy.idle_timeout_seconds` bounds each blocked write of up to 8 KiB while the charge is held. The reverse proxy listener uses its own fixed limits instead: 30 seconds for each write of up to 1 MiB and 10 minutes per response. Response size limits and size exemptions are unchanged. Responses streamed without buffering and buffering for authenticated-artifact verification are outside this queue.
+
+We measured a Linux/amd64 development build on December 23, 2026 with Go 1.27.4 on a 12-thread Core i7-10750H, default detection, required receipts and swap off. The table shows the slowest of the concurrent 9 MiB text responses, in seconds. Every response matched the original.
+
+| Memory limit | Path | 1 request | 4 | 8 | 16 |
+|---|---|---:|---:|---:|---:|
+| 256 MiB | Fetch | 0.43 | 1.65 | 3.59 | 7.54 |
+| 256 MiB | Forward | 0.37 | 1.49 | 3.33 | 6.59 |
+| 512 MiB | Fetch | 0.44 | 0.87 | 1.72 | 3.61 |
+| 512 MiB | Forward | 0.35 | 0.80 | 1.61 | 3.51 |
+
+Before this change, four concurrent 9 MiB responses got the proxy killed at 256 MiB. While one 3 MiB response arrived over 15 seconds, twenty 100 KB pages each finished in under a second.
+
+These results cover this workload only. Memory peaked at 229 MiB under the 256 MiB limit and 466 MiB under 512 MiB. Go's memory limit is soft, and one very large scan can still exceed a small container. Give the proxy more memory if you raise the response size limits or run many agents through it.
+
+### CPU
+
+The rows below are older rules of thumb for CPU only; they predate receipt content scanning, which is now most of the per-request cost when receipts are required. With required receipts on two CPUs, the measured load above sustained about 3.5-5 requests per second, with 0.3 seconds median added latency for a single client.
 
 | Deployment | Expected load | CPU recommendation |
 |------------|--------------|-------------------|
 | Single developer (local proxy) | 1-10 req/sec | Any (negligible overhead) |
-| Team sidecar (per-agent) | 10-100 req/sec | 0.1 CPU, 64MB RAM |
-| Shared proxy (small org) | 100-1,000 req/sec | 0.5 CPU, 128MB RAM |
-| Platform deployment | 10,000+ req/sec | 2+ CPU, 256MB RAM |
-
-Memory usage is dominated by the DLP regex compilation (~40MB RSS at idle with default patterns) and scales linearly with concurrent connections, not pattern count.
+| Team sidecar (per-agent) | 10-100 req/sec | 0.1 CPU |
+| Shared proxy (small org) | 100-1,000 req/sec | 0.5 CPU |
+| Platform deployment | 10,000+ req/sec | 2+ CPU |
 
 ### Binary size
 
@@ -237,6 +280,28 @@ go version
 file pipelock
 wc -c < pipelock
 ```
+
+### Large request bodies
+
+Scanning a request body holds roughly 15 to 80 times its size while it runs, depending on the content. Under a memory limit, `pipelock run` therefore makes large request bodies take turns too. They have their own line, so an upload never holds up a response, and a quarter of the room is kept for ordinary requests.
+
+- Bodies up to 64 KiB never wait. Others wait until there is room or the client gives up.
+- When collecting garbage can no longer bring memory under the cgroup limit less the same room, the proxy stops the largest scan and refuses that request with a 403 and the reason `request body is too large to scan within the proxy's memory limit`. The body isn't forwarded, in audit mode either. Before this change the kernel could kill the whole proxy.
+- A lower `GOMEMLIMIT` makes bodies take turns sooner but never refuses one. Go treats it as a target and may use more.
+- Without a memory limit nothing changes.
+
+Measured December 24, 2026 on a build of this change, on a shared 12-thread workstation, one run per row unless noted. Without this change, the first, second and fourth of these rows ended with the proxy killed. One proxy with the balanced preset ran in a real cgroup, with random (incompressible) images and videos:
+
+| Upload | Memory limit | Result | Peak |
+|---|---|---|---|
+| Eight 380 KB images at once | 256 MiB | delivered | 193 MiB |
+| Four 1 MB JSON bodies at once | 256 MiB | delivered | 190 MiB |
+| One 2 MB video, six runs | 256 MiB | delivered | 196 MiB |
+| One 4.9 MB video | 256 MiB | refused | 207 MiB |
+| Three 4.9 MB videos at once, twelve runs | 256 MiB | refused | 243 MiB |
+| One 4.9 MB video | 512 MiB | delivered | 446 MiB |
+
+While uploads were in progress, 100 KB requests kept being answered, the slowest in 1.4 seconds. This is a safety net and not a guarantee: Go's limit is soft, and a stopped scan can still grow for a moment. Bodies are also read into memory before they wait for a turn: twenty 4.9 MB videos at once left the proxy running at 256 MiB, but 45 at once, about 220 MB of uploads, got it killed with or without this change. To scan bodies near the default 5 MB `request_body_scanning.max_body_bytes`, give the proxy at least 512 MiB. Large scans are also slow: a 2 MB video took 15 to 20 seconds on the test machine, so several at once can outlast a client's timeout.
 
 ## Design Decisions That Affect Performance
 

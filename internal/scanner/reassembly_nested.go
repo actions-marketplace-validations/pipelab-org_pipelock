@@ -3,13 +3,6 @@
 
 package scanner
 
-import (
-	"html"
-	"strings"
-
-	"github.com/luckyPipewrench/pipelock/internal/normalize"
-)
-
 func assembledMerge(result *reassemblyResult, more reassemblyResult) {
 	result.findings = append(result.findings, more.findings...)
 	result.incomplete = result.incomplete || more.incomplete
@@ -22,12 +15,42 @@ func assembledMerge(result *reassemblyResult, more reassemblyResult) {
 func assembledHexViews(text string, budget *assembledBudget) (views [2]string) {
 	charges := budget.chargesFor(text)
 	var data [2][]byte
+	var stackBuf [2][256]byte
 	capacity := min(len(text)/2, (maxDecodeTotalBytes-budget.used)/2)
 	for phase := range data {
-		data[phase] = make([]byte, 0, capacity)
+		if capacity <= len(stackBuf[phase]) {
+			data[phase] = stackBuf[phase][:0]
+		} else {
+			data[phase] = make([]byte, 0, capacity)
+		}
 	}
 	previous := byte(0)
 	symbols := 0
+	// Fast path when text is below one cancel stride and the remaining decode
+	// allowance comfortably fits all possible emitted bytes across both phases.
+	if len(text) < responseBodyContextCheckBytes && budget.used+len(text) <= maxDecodeTotalBytes {
+		hexValues := &reassemblyCodecs[0].values
+		for i := range len(text) {
+			v := hexValues[text[i]]
+			if v < 0 {
+				continue
+			}
+			nibble := byte(v & 15)
+			if symbols > 0 {
+				phase := (symbols - 1) & 1
+				data[phase] = append(data[phase], previous<<4|nibble)
+			}
+			previous = nibble
+			symbols++
+		}
+		if symbols > 1 && !budget.chargeHexPhases(charges, len(data[0]), len(data[1])) {
+			return views
+		}
+		for phase := range views {
+			views[phase] = string(data[phase])
+		}
+		return views
+	}
 	nextCancel := responseBodyContextCheckBytes
 	for i := range len(text) {
 		if i >= nextCancel {
@@ -65,100 +88,34 @@ func assembledNestedHexAdmitted(p *reassemblyPlan, text string, budget *assemble
 	previousPolicy := budget.decoderOnly
 	budget.decoderOnly = true
 	defer func() { budget.decoderOnly = previousPolicy }()
-	views := assembledHexViews(text, budget)
-	if budget.incomplete {
-		result.incomplete = true
-		return result
+	if len(text) >= assembledDeltaMinBytes {
+		return assembledNestedHexIncremental(p, text, budget)
 	}
-	if budget.stopped {
-		result.stopped = true
-		return result
-	}
-	for phase, view := range views {
-		if view == "" {
-			continue
-		}
-		if budget.memo.keywordsActive() {
-			budget.memo.registerReassemblyKeywordView(text, view, 0, phase)
-		}
-		more := assembledLayer(p, view, budget, 0)
-		assembledMerge(&result, more)
-		if budget.stopped || result.stopped {
-			break
-		}
-		if budget.incomplete {
-			break
-		}
-		var prior string
-		for escape := 1; escape <= 2; escape++ {
-			decoded := view
-			if escape == 1 && strings.Contains(view, "&") {
-				decoded = html.UnescapeString(view)
-			}
-			if escape == 2 && strings.Contains(view, `\u`) {
-				decoded = normalize.DecodeJSONUnicodeEscapes(view)
-			}
-			if decoded == view || decoded == prior {
-				continue
-			}
-			prior = decoded
-			if budget.memo.keywordsActive() {
-				encoding := encodingHTML
-				if escape == 2 {
-					encoding = encodingJSONUnicode
-				}
-				budget.memo.registerKeywordTransform(view, decoded, encoding)
-			}
-			remaining := maxDecodeTotalBytes - budget.used
-			if len(decoded) > remaining {
-				budget.used = maxDecodeTotalBytes
-				budget.incomplete = true
-				break
-			}
-			budget.used += len(decoded)
-			encoding := encodingHTML
-			if escape == 2 {
-				encoding = encodingJSONUnicode
-			}
-			plain := assembledScan{p: p, text: decoded, budget: budget, encoding: encoding, viewLabel: spanViewLabel("reassembly", encodingHex, encoding)}
-			for id, pattern := range p.patterns {
-				pattern = p.assembled.terminalPattern(id, pattern)
-				if pattern == nil {
-					continue
-				}
-				if !p.assembled.decoderAllowed[id] || !budget.patterns.includes(pattern.genericCard) {
-					continue
-				}
-				if pattern.keywords != nil && budget.memo != nil {
-					copyPattern := *pattern
-					copyPattern.keywordContext = &keywordCandidateContext{exactDecoded: true, sourceUnavailable: len(budget.memo.keywordSources[decoded]) == 0 && budget.memo.keywordBudget != nil && budget.memo.keywordBudget.incomplete, memo: budget.memo, source: budget.memo.keywordUnit, alternatives: budget.memo.keywordSources[decoded]}
-					pattern = &copyPattern
-				}
-				start, end, ok := pattern.matchSpanInView(decoded, decoded)
-				if !ok && pattern.keywords != nil && budget.memo != nil && (budget.memo.inspectionIncomplete() || budget.memo.keywordBudget != nil && budget.memo.keywordBudget.incomplete) {
-					plain.keywordIncomplete()
-				}
-				if ok {
-					plain.produce(id, decoded, start, end)
-				}
-			}
-			assembledMerge(&result, plain.result)
-			more = assembledLayer(p, decoded, budget, 0)
-			assembledMerge(&result, more)
-			if budget.stopped || result.stopped || budget.incomplete {
-				break
-			}
-		}
-		if budget.stopped || result.stopped || budget.incomplete {
-			break
+	return assembledNestedHexFull(p, text, "", budget, false)
+}
+
+func assembledCountHexSymbols(text string) int {
+	c := &reassemblyCodecs[0]
+	n := 0
+	for i := range len(text) {
+		if c.values[text[i]] >= 0 {
+			n++
 		}
 	}
-	if budget.stopped {
-		result.stopped = true
-		return result
+	return n
+}
+
+// assembledChargeOuterHexOnly replays the exact outer-hex byte charges of
+// assembledHexViews for a short (< assembledDeltaMinBytes) view whose inner
+// nested-hex layers have already been proven to admit zero lanes.
+func assembledChargeOuterHexOnly(text string, hexSyms int, budget *assembledBudget) reassemblyResult {
+	charges := budget.chargesFor(text)
+	for s := 1; s < hexSyms; s++ {
+		if !budget.charge(charges, 0, (s-1)&1, (s-1)/2) {
+			return reassemblyResult{incomplete: budget.incomplete, stopped: budget.stopped}
+		}
 	}
-	result.incomplete = budget.incomplete
-	return result
+	return reassemblyResult{incomplete: budget.incomplete, stopped: budget.stopped}
 }
 
 // RFC 4648 packs symbols most-significant-bit first. These overlapping raw
@@ -166,12 +123,12 @@ func assembledNestedHexAdmitted(p *reassemblyPlan, text string, budget *assemble
 // streams. A true inner encoding needs nestedMinimum alphabet bytes. Any escape
 // transform that changes a view needs '&' or '\\', so those bytes always admit.
 // Separators never advance the outer symbol index or the inner-byte count.
-func assembledOuterAdmits(p *reassemblyPlan, text string, codec int) bool {
+func assembledOuterAdmits(p *reassemblyPlan, text string) bool {
 	minimum := p.assembled.nestedMinimum
 	if minimum == 0 {
 		return true
 	}
-	c := &reassemblyCodecs[codec]
+	c := &reassemblyCodecs[0]
 	var counts [8]int
 	var window uint32
 	symbols := 0
@@ -193,7 +150,7 @@ func assembledOuterAdmits(p *reassemblyPlan, text string, codec int) bool {
 				return true
 			}
 			// All five RFC alphabets are subsets of this exact byte union.
-			if reassemblyAlphabet[b] {
+			if decoderAlphabetClasses[b] != 0 {
 				counts[phase]++
 				if counts[phase] >= minimum {
 					return true

@@ -26,7 +26,7 @@
 
 ```bash
 # 1. Install pipelock (requires Go 1.26+)
-git clone --branch v3.8.0 --depth 1 https://github.com/pipelab-org/pipelock.git
+git clone --branch v3.9.0 --depth 1 https://github.com/pipelab-org/pipelock.git
 make -C pipelock install
 # or (macOS): brew install luckyPipewrench/tap/pipelock
 
@@ -39,6 +39,8 @@ pipelock hermes install --mode mcp-only --pipelock-config ~/.config/pipelock/pip
 # 3. Confirm what was wired
 pipelock hermes verify
 ```
+
+For MCP-only setup, run the install as the account that runs Hermes. Pass the path saved by `pipelock init` to `--pipelock-config` if it differs from the example. On Unix, `--home` selects the Hermes files. It does not change which account Pipelock trusts as the owner of your config. If the Hermes user owns the config, running the installer as root can cause an ownership refusal.
 
 Both modes are idempotent — re-running wraps only new entries and never duplicates work — and back up `~/.hermes/config.yaml` to a timestamped `.bak` before any change.
 
@@ -74,17 +76,53 @@ The original headers are retained in the `_pipelock` metadata so `rollback` rest
 
 | Direction | full | mcp-only | Scanning |
 |---|---|---|---|
-| Any tool call args (`terminal`, `write_file`, `web_extract`, …) | ✅ | — | DLP, input injection, tool-policy rules |
-| Any tool result | ✅ | — | Response injection (6-pass normalisation), redaction |
-| Hermes → MCP server | ✅ | ✅ | DLP + injection on `tools/call` arguments |
-| MCP server → Hermes | ✅ | ✅ | Response injection, tool-poisoning, chain detection |
+| Any tool call args (`terminal`, `write_file`, `web_extract`, …) | ✅ | — | DLP, wording rules that are on, tool-policy rules |
+| Any tool result | ✅ | — | DLP, wording rules that are on; eligible AWS spans masked, other blocking findings block |
+| Hermes → MCP server | ✅ | ✅ | DLP and any enabled wording rules on `tools/call` arguments |
+| MCP server → Hermes | ✅ | ✅ | DLP and wording rules that are on. The MCP wrapper (**mcp-only**) also checks for changed and lookalike tools by default. Chain detection in the wrapper requires `tool_chain_detection.enabled: true` |
 | Gateway dispatch | ✅ | — | `pre_gateway_dispatch` skip/rewrite/allow |
 
-The **full** column reflects what the plugin scans once enabled; the plugin path is proven end-to-end against a live Hermes by `make hermes-e2e`. The **mcp-only** column is the lighter opt-in path for MCP traffic only.
+The **full** column reflects what the plugin scans once enabled; the plugin path is proven end-to-end against a live Hermes by `make hermes-e2e`. The **mcp-only** column is the lighter opt-in path for MCP traffic only. Built-in [wording rules](upgrading-wording-rules.md) are off unless your config asks for them.
 
 ### Direction-aware DLP
 
-The exfil-class DLP checks — environment-variable and file-secret **value** matching, which detect a secret the proxy holds appearing in text — run only on **outbound** surfaces, where a secret could actually leave: a tool call's arguments (`pre_tool_call`). On **inbound** surfaces — an operator→agent message (`pre_gateway_dispatch`) and a tool result flowing back to the agent (`transform_tool_result`) — those checks are skipped, because a value the agent is *receiving* is not exfiltration. Inbound surfaces still get full prompt-injection scanning plus the generic DLP detectors (regex patterns, seed phrases, canary tokens, hostname exfiltration); only the agent's-own-secret value match is direction-scoped. The Hermes hook also applies a narrow inbound-only precision filter for AWS Access ID matches that exist only because whitespace collapse joined lowercase OCR/prose into a key-shaped string. Raw, decoded, credential-context, and outbound AWS findings still block. This prevents an operator message or a local file read that happens to contain an env value (a path, a config setting) from false-positively blocking the agent, without weakening exfiltration protection on the outbound path. Outbound exfil detection is unchanged.
+The exfil-class DLP checks — environment-variable and file-secret **value** matching, which detect a secret the proxy holds appearing in text — run only on **outbound** surfaces, where a secret could actually leave: a tool call's arguments (`pre_tool_call`). On **inbound** surfaces — an operator→agent message (`pre_gateway_dispatch`) and a tool result flowing back to the agent (`transform_tool_result`) — those checks are skipped, because a value the agent is *receiving* is not exfiltration. Inbound surfaces still get any wording rules that are on, plus the generic DLP detectors (regex patterns, seed phrases, canary tokens). A hostname that looks encoded, such as an ad frame's, is only logged as a `Hostname Exfiltration` warning on both inbound surfaces and doesn't block, because the data would leave when the name is looked up, not when it's read. `pre_tool_call` still blocks it. A Google OAuth client ID is logged the same way. The Hermes hook also applies a narrow inbound-only precision filter for AWS Access ID matches that exist only because whitespace collapse joined lowercase OCR/prose into a key-shaped string. Other findings still enforce. The inbound masking rules below can remove eligible plaintext AWS spans; outbound findings always block. This prevents an operator message or a local file read that happens to contain an env value (a path, a config setting) from false-positively blocking the agent, without weakening exfiltration protection on the outbound path. Outbound exfil detection is unchanged.
+
+The hook runs any wording rules that are on even when DLP has already found a credential or card. A block reason lists every distinct enforceable finding returned by the scans, including DLP and injection findings together. Scan failures still block, and informational findings still produce warnings.
+
+### Masking inbound AWS findings
+
+The bundled plugin advertises `capabilities: ["transform"]` when it can replace
+an inbound string. On `transform_tool_result` and gateway message text, the hook
+can replace an `AWS Access ID` match with `[pipelock:masked:aws-access-id]` while
+preserving the rest of the string. This applies to ordinary IDs that match the
+AWS pattern and to real plaintext keys: the matched key bytes aren't delivered.
+`pre_tool_call` keeps blocking credentials in tool arguments. Gateway sender
+metadata is scanned separately and remains block-only.
+
+Masking applies when the finding comes from the plain `dlp_normalized` view of
+the exact delivered string. The hook masks every AWS-pattern match it finds in
+that raw string, line breaks included, then scans the masked string again and
+refuses the whole result if a blocking finding remains, so a key that only appears
+after normalization is never masked into delivery. Structured hook values have no
+proven string replacement contract and remain block-only. Strings containing
+JSON text can be masked in place; the hook doesn't decode and re-encode that
+JSON. Encoded keys, zero-width or other normalization changes, cards, other
+credential patterns, seeds and canaries still block.
+Whitespace/subdomain siblings of a plain AWS match must disappear after masking.
+
+The hook re-scans the entire replacement using inbound DLP enforcement and
+any wording rules that are on. Any remaining enforceable finding, scan error, or incomplete
+inspection blocks the whole result. A transform reason and an operator record on
+stderr name the masked findings without including their matched bytes. Block
+reasons retain DLP and injection findings together.
+
+Re-run `pipelock hermes install --mode full` with your existing config options to
+upgrade the bundled plugin, then restart Hermes to load it. The installer backs
+up changed plugin files. Older plugins and direct shell-hook consumers that
+don't advertise replacement support keep receiving block decisions. A consumer
+that advertises `transform` must replace the original with the returned string
+or refuse delivery; treating a transform as allow would deliver the original.
 
 ### Environment lookups in tool commands
 

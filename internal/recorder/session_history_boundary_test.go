@@ -7,13 +7,15 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
-	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/luckyPipewrench/pipelock/internal/testwalk"
 )
 
 // Boundary between authoritative history and bounded display reads.
@@ -57,6 +59,7 @@ var displayBudgetNames = map[string]bool{
 // to read complete history. Nothing they reach may name a display budget.
 var authoritativeRoots = []string{
 	"WithSessionHistorySnapshot",
+	"WithSessionHistories",
 	"WalkHistorySessions",
 	"WalkSessionHistory",
 	"WalkSessionHistoryResolved",
@@ -189,6 +192,7 @@ type displayBudgetCaller struct {
 // budget, a stopped offline ceremony, ingress of one artifact with its own
 // size contract, or the writer's rotation size.
 var allowedDisplayBudgetCallers = map[displayBudgetCaller]string{
+	{"internal/evidence/receiptinput/input.go", "legacyTreeLimits", "recorder.MaxEvidenceReadDirectoryEntries"}: "fail-closed preflight tree limit",
 	// Dashboard and operator displays: a bounded page, refusing past the budget.
 	{"enterprise/dashboard/readmodel.go", "ReceiptActionDetail", "receipt.ExtractReceiptsFromSessionDirWithLimits"}:    "dashboard read model",
 	{"enterprise/dashboard/readmodel.go", "Session", "receipt.ExtractReceiptsFromSessionDirWithLimits"}:                "dashboard read model",
@@ -202,7 +206,7 @@ var allowedDisplayBudgetCallers = map[displayBudgetCaller]string{
 	{"internal/cli/evidence/evidence.go", "renderSessionHTML", "receipt.ExtractReceiptsFromResolvedSessionDirBounded"}: "evidence view page",
 	{"internal/cli/evidence/evidence.go", "resolveServeSessionResolved", "recorder.ListSessionsBoundedResultResolved"}: "evidence serve session list",
 	{"internal/cli/evidence/evidence.go", "resolveSession", "recorder.ListSessionsBoundedResultResolved"}:              "evidence view session list",
-	{"internal/cli/evidence/doctor.go", "<package scope>", "recorder.MaxEvidenceReadDirectoryEntries"}:                 "evidence doctor diagnostic with its own documented budget",
+	{"internal/evidence/receiptinput/input.go", "<package scope>", "recorder.MaxEvidenceReadDirectoryEntries"}:         "evidence doctor diagnostic with its own documented budget",
 	{"internal/cli/evidence/doctor.go", "scanJSONL", "recorder.MaxEvidenceReadFileBytes"}:                              "evidence doctor diagnostic with its own documented budget",
 	{"internal/cli/evidence/doctor.go", "scanJSONL", "recorder.ReadEntriesFromReader"}:                                 "evidence doctor diagnostic with its own documented budget",
 	{"internal/cli/evidence/doctor_snapshot.go", "doctorCorpusInventory", "recorder.MaxEvidenceReadFileBytes"}:         "evidence doctor append proof bounded by its scan budget",
@@ -288,30 +292,17 @@ func findDisplayBudgetCallers(t *testing.T, root string) map[displayBudgetCaller
 	t.Helper()
 	found := make(map[displayBudgetCaller]bool)
 	fset := token.NewFileSet()
-	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if d.IsDir() {
-			switch d.Name() {
-			case ".git", "vendor", "testdata", "node_modules", ".design-inputs":
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
-			return nil
-		}
-		rel, err := filepath.Rel(root, path)
-		if err != nil {
-			return err
-		}
-		rel = filepath.ToSlash(rel)
-		pkgDir := filepath.ToSlash(filepath.Dir(rel))
+	err := testwalk.WalkGoFiles(root, testwalk.Options{}, func(goFile testwalk.GoFile) error {
+		rel := goFile.Rel
+		pkgDir := path.Dir(rel)
 		if pkgDir == recorderPkgDir {
 			return nil // the recorder's own call graph is checked above
 		}
-		file, err := parser.ParseFile(fset, path, nil, parser.SkipObjectResolution)
+		src, err := goFile.Read()
+		if err != nil {
+			return err
+		}
+		file, err := parser.ParseFile(fset, goFile.Path, src, parser.SkipObjectResolution)
 		if err != nil {
 			return err
 		}

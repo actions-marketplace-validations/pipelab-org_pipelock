@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -86,15 +87,17 @@ func (t *ToolDef) UnmarshalJSON(data []byte) error {
 
 // toolsListResult is the result payload of an MCP tools/list response.
 type toolsListResult struct {
-	Tools []ToolDef `json:"tools"`
+	Tools      []ToolDef       `json:"tools"`
+	NextCursor json.RawMessage `json:"nextCursor"`
 }
 
 // ToolScanMatch describes a finding in a specific tool definition.
 type ToolScanMatch struct {
-	ToolName      string                  `json:"tool_name"`
-	Injection     []scanner.ResponseMatch `json:"injection,omitempty"`
-	ToolPoison    []string                `json:"tool_poison,omitempty"`
-	DriftDetected bool                    `json:"drift_detected,omitempty"`
+	ToolName        string                  `json:"tool_name"`
+	Injection       []scanner.ResponseMatch `json:"injection,omitempty"`
+	ToolPoison      []string                `json:"tool_poison,omitempty"`
+	RepeatRejection bool                    `json:"repeat_rejection,omitempty"`
+	DriftDetected   bool                    `json:"drift_detected,omitempty"`
 	// DriftAccepted reports a definition that changed but introduced no risk
 	// cue. It is an observation for the operator, never a finding: it does not
 	// affect the verdict, and the changed definition becomes the new baseline.
@@ -127,14 +130,21 @@ type ToolScanResult struct {
 	// definition that cannot be recorded creates a permanent blind spot.
 	ResourceLimit string          `json:"resource_limit,omitempty"`
 	Matches       []ToolScanMatch `json:"matches,omitempty"`
-	// Observations carry non-blocking drift notices: a definition changed but
-	// introduced no risk cue. They never affect Clean or the verdict; they
-	// exist so an accepted change is visible to the operator rather than
-	// silent.
+	// Observations carry non-blocking notices: a definition changed but
+	// introduced no risk cue, or a phrase-only rule matched while the wording
+	// switch was warn. They never affect Clean or the verdict; they exist so
+	// an accepted change or a warned phrase is visible to the operator rather
+	// than silent. A warned phrase is the one kind the caller still scores, at
+	// zero points (see HasWordingWarning).
 	Observations []ToolScanMatch `json:"observations,omitempty"`
-	RPCID        json.RawMessage `json:"-"` // parsed ID for block responses (avoids re-parse)
-	ToolNames    []string        `json:"-"` // tool names from tools/list (for session binding)
-	ToolDefs     []ToolDef       `json:"-"` // accepted definitions for transport header binding
+	// Assessment reports built-in wording coverage of the tool descriptions,
+	// independently of delivery: findings accepted by warn still count as
+	// findings, and a resource limit reports incomplete. Structural checks,
+	// acknowledgments and drift do not enter it.
+	Assessment scanner.InjectionAssessment `json:"assessment"`
+	RPCID      json.RawMessage             `json:"-"` // parsed ID for block responses (avoids re-parse)
+	ToolNames  []string                    `json:"-"` // tool names from tools/list (for session binding)
+	ToolDefs   []ToolDef                   `json:"-"` // accepted definitions for transport header binding
 	// ResourceDetail names the tool, field and bound behind an uninspectable
 	// verdict for the operator log. It is never sent to the agent: it quotes
 	// an upstream-chosen tool name from the very definition being refused.
@@ -156,6 +166,8 @@ type ExtraPoisonPattern struct {
 // Session binding fields are optional: when BindingUnknownAction is non-empty,
 // tools/call requests are validated against the baseline captured from tools/list.
 type ToolScanConfig struct {
+	// ResponseManagedRefusals delegates call holds to the correlated response verdict.
+	ResponseManagedRefusals bool
 	// HeaderContractsOnly collects structural inventory for HTTP header
 	// synthesis without enabling optional poisoning or drift checks. The bridge
 	// uses it only when the operator supplied no tool-scanning configuration;
@@ -171,8 +183,8 @@ type ToolScanConfig struct {
 	// Baseline holds the caller-scoped baseline for session binding. It is also
 	// the drift baseline unless DriftBaseline is set.
 	Baseline *ToolBaseline
-	// DriftBaseline, when set, is used only for definition-drift detection.
-	// It must never be used for session binding decisions.
+	// DriftBaseline, when set, owns definition-drift detection and the
+	// resulting call refusals. It must never be used for session binding.
 	DriftBaseline *ToolBaseline
 	// ExpectedDriftEpoch binds a response to the listener baseline generation
 	// captured before it was sent upstream. A response from before an operator
@@ -224,7 +236,7 @@ type ToolScanConfig struct {
 	// ServerRevision is the registered identity revision of a verified local
 	// session launch. It is shown in candidates; it is not part of any check.
 	ServerRevision string
-	// Now overrides the clock for acknowledgment expiry. Nil means time.Now.
+	// Now overrides the clock for acknowledgment and inventory expiry. Nil means time.Now.
 	Now func() time.Time
 	// schemaOrder supplies schema map iteration order in tests. Nil keeps
 	// Go's own map order.
@@ -279,14 +291,17 @@ func (pre toolPrescan) credentialRequestAttribution() credentialRequestAttributi
 	return attributeWithNorm(pre.text, pre.norm, pre.spans)
 }
 
-func prescanTool(cfg *ToolScanConfig, tool ToolDef, wording bool) toolPrescan {
+// prescanTool looks for the built-in phrases this tool is checked for under
+// wordingMode.
+func prescanTool(cfg *ToolScanConfig, tool ToolDef, wordingMode string) toolPrescan {
+	patterns := prescanPatterns(cfg, tool.Name, wordingMode)
 	text, spans := toolScanTextOrdered(tool, cfg.textOrder())
 	pre := toolPrescan{text: text, spans: spans}
 	if text != "" {
 		pre.norm = normalize.ForToolText(text)
-		pre.poison = checkToolPoisonWithWording(pre.norm, wording)
+		pre.poison = checkToolPoisonPatterns(pre.norm, patterns)
 		pre.spacedNorm = normalize.ForToolTextSpaced(text)
-		pre.spacedPoison = spacedOnlyToolPoison(pre.spacedNorm, pre.norm, pre.poison, wording)
+		pre.spacedPoison = spacedOnlyToolPoison(pre.spacedNorm, pre.norm, pre.poison, patterns)
 	}
 	return pre
 }
@@ -294,17 +309,17 @@ func prescanTool(cfg *ToolScanConfig, tool ToolDef, wording bool) toolPrescan {
 // checkSpacedToolPoison returns the tool-poison findings of the spaced view
 // of text that are not already in found, the findings of its stripped view.
 func checkSpacedToolPoison(text, norm string, found []string) []string {
-	return spacedOnlyToolPoison(normalize.ForToolTextSpaced(text), norm, found, true)
+	return spacedOnlyToolPoison(normalize.ForToolTextSpaced(text), norm, found, toolPoisonPatterns)
 }
 
 // spacedOnlyToolPoison returns the tool-poison findings of spaced, the spaced
 // view, that are not already in found, the findings of norm.
-func spacedOnlyToolPoison(spaced, norm string, found []string, wording bool) []string {
+func spacedOnlyToolPoison(spaced, norm string, found []string, patterns []*compiledToolPattern) []string {
 	if spaced == norm {
 		return nil
 	}
 	var extra []string
-	for _, name := range checkToolPoisonWithWording(spaced, wording) {
+	for _, name := range checkToolPoisonPatterns(spaced, patterns) {
 		if !slices.Contains(found, name) {
 			extra = append(extra, name)
 		}
@@ -319,9 +334,22 @@ func (c *ToolScanConfig) now() time.Time {
 	return time.Now().UTC()
 }
 
+type rejectionFingerprint struct {
+	definition string
+	findings   [sha256.Size]byte
+}
+
 // ToolBaseline tracks SHA256 hashes of tool definitions for rug pull detection
 // and session binding (known tool inventory). Safe for concurrent use.
 type ToolBaseline struct {
+	// Last untrusted fingerprint per name, for diagnostics only. Never consult
+	// this map for admission, inventory membership, or drift enforcement.
+	rejected               map[[32]byte]rejectionFingerprint
+	refusedKnown           map[string]definitionRefusalEntry
+	refusedUnknown         map[[32]byte]definitionRefusalEntry
+	refusalCapacityReached bool
+	refusalGeneration      uint64
+	unreadableInventory    uint64
 	mu                     sync.Mutex
 	hashes                 map[string]string         // tool name → SHA256(description + inputSchema)
 	structural             map[string]string         // tool name → digest of everything but the description
@@ -336,21 +364,12 @@ type ToolBaseline struct {
 	hasBaseline            bool                // true after first SetKnownTools call
 	hasA2A                 bool                // true after first SetKnownA2AMethods call
 	driftEpoch             uint64              // increments when operator reset clears drift state
-	// driftEstablished is true once a first tools/list inventory has FINISHED
-	// being evaluated against this baseline (EndInventoryResponse), not when
-	// it began. It is captured ONCE per response, before that response's own
-	// tools are evaluated, so a same-response sibling promoted earlier in the
-	// loop never makes a later sibling of the SAME first-ever response read as
-	// "new after baseline". It is reset by an operator drift reset exactly
-	// like the rest of drift state.
-	driftEstablished bool
-	// firstInventoriesInFlight counts responses that began while the baseline
-	// was unestablished and have not ended yet. On a listener-wide shared
-	// baseline, two clients whose first tools/list responses overlap in time
-	// are BOTH first inventories: neither may read the other's not-yet-promoted
-	// names as introduced after the baseline. The baseline becomes established
-	// when the last of them ends. The window is bounded by the evaluation
-	// itself because every Begin is paired with a deferred End.
+	// A terminal page settles the shared inventory once overlapping evaluations
+	// finish. The deadline bounds even a continuous stream of overlapping pages.
+	driftEstablished         bool
+	terminalSeen             bool
+	inventoryDeadline        time.Time
+	inventoryClock           func() time.Time
 	firstInventoriesInFlight int
 }
 
@@ -361,13 +380,11 @@ type InventoryResponse struct {
 	tb    *ToolBaseline
 	epoch uint64
 	first bool
+	more  bool
 	ended bool
 }
 
-// End records that the tools/list response this token represents has finished
-// evaluating. When it was a first inventory and it is the last in-flight first
-// inventory of its drift epoch, the baseline becomes established. A token from
-// a superseded epoch changes nothing: the reset already cleared the count.
+// End records a completed evaluation. A reset invalidates outstanding tokens.
 func (r *InventoryResponse) End() {
 	if r == nil || r.tb == nil {
 		return
@@ -387,7 +404,8 @@ func (r *InventoryResponse) End() {
 	if r.tb.firstInventoriesInFlight > 0 {
 		r.tb.firstInventoriesInFlight--
 	}
-	if r.tb.firstInventoriesInFlight == 0 {
+	r.tb.terminalSeen = r.tb.terminalSeen || !r.more
+	if r.tb.terminalSeen && r.tb.firstInventoriesInFlight == 0 {
 		r.tb.driftEstablished = true
 	}
 }
@@ -594,7 +612,8 @@ type DriftEvaluation struct {
 	// of an already-known name. A name seen before any baseline exists never
 	// sets this: the first tools/list establishes the baseline and every name
 	// in it is admitted silently, matching the previous behavior.
-	NewTool bool
+	NewTool         bool
+	RepeatRejection bool
 	// Cues lists what the change introduced. Empty means the change was
 	// accepted and the new definition is now the baseline.
 	Cues []string
@@ -626,6 +645,10 @@ func (e DriftEvaluation) Accepted() bool { return e.Drifted && len(e.Cues) == 0 
 // DefinitionEvaluation carries one tool definition and the promotion policy to
 // apply to it.
 type DefinitionEvaluation struct {
+	// RejectedByScan excludes clean siblings of a refused response and names
+	// withheld solely by admission policy. It affects diagnostics only.
+	RejectedByScan bool
+	findingDigest  [sha256.Size]byte
 	// ReadOnly compares against drift trust without changing it.
 	ReadOnly bool
 	Name     string
@@ -671,13 +694,14 @@ type DefinitionEvaluation struct {
 	// or rejected content becomes the approved comparison state and every
 	// later drift decision is measured against something we refused.
 	PromoteAccepted bool
+	trackRefusal    bool
 	// Classify returns the cue classes the change introduced. It runs while the
 	// baseline lock is held, so it must be pure and must not call back into the
 	// baseline.
 	Classify func(prevDesc string, structuralChanged bool) []string
 }
 
-func (tb *ToolBaseline) EvaluateDefinition(in DefinitionEvaluation) DriftEvaluation {
+func (tb *ToolBaseline) EvaluateDefinition(in DefinitionEvaluation) (result DriftEvaluation) {
 	name, hash, desc := in.Name, in.Hash, in.Desc
 	params, structural := in.Params, in.Structural
 	promoteNew, promoteChanged, classify := in.PromoteNew, in.PromoteChanged, in.Classify
@@ -688,6 +712,9 @@ func (tb *ToolBaseline) EvaluateDefinition(in DefinitionEvaluation) DriftEvaluat
 	}
 
 	prevHash, exists := tb.hashes[name]
+	if in.trackRefusal && !in.ReadOnly {
+		defer func() { tb.recordDefinitionRefusalLocked(in, exists, result) }()
+	}
 	if !exists && len(tb.hashes) >= maxBaselineTools {
 		return DriftEvaluation{CapacityExceeded: true}
 	}
@@ -707,16 +734,39 @@ func (tb *ToolBaseline) EvaluateDefinition(in DefinitionEvaluation) DriftEvaluat
 	}
 
 	if !exists {
-		established := in.EstablishedBeforeResponse
-		if established && in.BlockNewTools {
+		key := sha256.Sum256([]byte(name))
+		previous, seen := tb.rejected[key]
+		// An evaluation may straddle expiry. Check again at admission so
+		// a slow scan cannot carry first-inventory privileges past the limit.
+		established := in.EstablishedBeforeResponse || tb.inventoryExpiredLocked()
+		withheld := established && in.BlockNewTools
+		current := rejectionFingerprint{definition: hash, findings: in.findingDigest}
+		repeat := seen && previous == current && in.RejectedByScan
+		if !in.ReadOnly {
+			switch {
+			case promoteNew && !withheld:
+				delete(tb.rejected, key)
+			case in.RejectedByScan && (seen || len(tb.rejected) < maxBaselineTools):
+				if tb.rejected == nil {
+					tb.rejected = make(map[[32]byte]rejectionFingerprint)
+				}
+				tb.rejected[key] = current
+			}
+		}
+		if withheld {
+			var detail string
+			if !repeat {
+				detail = fmt.Sprintf("tool %q was not part of the established baseline", name)
+			}
 			// Withheld: never promoted, so the next tools/list re-evaluates
 			// the same name against the same still-missing baseline entry and
 			// reports it again, exactly like a withheld changed definition.
 			return DriftEvaluation{
-				Drifted: true,
-				NewTool: true,
-				Cues:    []string{DriftCueNewTool},
-				Detail:  fmt.Sprintf("tool %q was not part of the established baseline", name),
+				Drifted:         true,
+				NewTool:         true,
+				Cues:            []string{DriftCueNewTool},
+				Detail:          detail,
+				RepeatRejection: repeat,
 			}
 		}
 		if promoteNew {
@@ -731,13 +781,14 @@ func (tb *ToolBaseline) EvaluateDefinition(in DefinitionEvaluation) DriftEvaluat
 				detail = fmt.Sprintf("tool %q added; NOT admitted to the baseline because the scan rejected it", name)
 			}
 			return DriftEvaluation{
-				Drifted:  true,
-				NewTool:  true,
-				Promoted: promoted,
-				Detail:   detail,
+				Drifted:         true,
+				RepeatRejection: repeat,
+				NewTool:         true,
+				Promoted:        promoted,
+				Detail:          detail,
 			}
 		}
-		return DriftEvaluation{Promoted: promoted}
+		return DriftEvaluation{Promoted: promoted, RepeatRejection: repeat}
 	}
 	if prevHash == hash {
 		promote()
@@ -746,7 +797,7 @@ func (tb *ToolBaseline) EvaluateDefinition(in DefinitionEvaluation) DriftEvaluat
 
 	prevDesc := tb.descs[name]
 	prevStructural, hasPrevStructural := tb.structural[name]
-	result := DriftEvaluation{
+	result = DriftEvaluation{
 		Drifted:      true,
 		PreviousHash: prevHash,
 		Detail:       tb.diffSummaryLocked(name, desc, params),
@@ -881,30 +932,24 @@ func (tb *ToolBaseline) ResetDriftStateAtEpoch(expected uint64) bool {
 
 func (tb *ToolBaseline) resetDriftStateLocked() {
 	tb.driftEpoch++
+	tb.rejected = nil
+	tb.refusedKnown = nil
+	tb.refusedUnknown = nil
+	tb.refusalCapacityReached = false
+	tb.unreadableInventory = 0
 	tb.hashes = make(map[string]string)
 	tb.structural = make(map[string]string)
 	tb.descs = make(map[string]string)
 	tb.params = make(map[string][]string)
 	tb.driftEstablished = false
+	tb.terminalSeen = false
+	tb.inventoryDeadline = time.Time{}
+	tb.inventoryClock = nil
 	tb.firstInventoriesInFlight = 0
 }
 
-// BeginInventoryResponse records, atomically, that a valid tools/list
-// inventory is about to be evaluated and reports whether one had already
-// FINISHED being evaluated before it. The FIRST valid inventory establishes
-// the drift baseline whether or not it carries any tools: an empty first
-// inventory must not leave the baseline unestablished, or an upstream could
-// bootstrap with an empty list and then introduce a new name that reads as
-// another initial inventory. Establishment happens when that first inventory
-// ends, not when it begins: on a shared listener baseline, a second client's
-// first tools/list that arrives while the first is still being evaluated is
-// also a first inventory and must not read the first one's not-yet-promoted
-// names as new. Every first inventory in flight at once contributes to the
-// baseline, and the baseline is established when the last of them ends. The
-// returned established value is passed as EstablishedBeforeResponse for every
-// tool in that response. The caller must End the token, normally by defer,
-// however the evaluation exits. A nil baseline reports false and records
-// nothing.
+// BeginInventoryResponse starts an unpaginated inventory. Overlapping
+// evaluations contribute together. Each token must be ended exactly once.
 func (tb *ToolBaseline) BeginInventoryResponse() (*InventoryResponse, bool) {
 	resp, established, _ := tb.BeginInventoryResponseAtEpoch(nil)
 	return resp, established
@@ -918,6 +963,18 @@ func (tb *ToolBaseline) BeginInventoryResponse() (*InventoryResponse, bool) {
 // inventory after the reset is treated as the first one again. A nil expected
 // epoch skips the comparison.
 func (tb *ToolBaseline) BeginInventoryResponseAtEpoch(expected *uint64) (resp *InventoryResponse, established, epochChanged bool) {
+	return tb.beginInventoryPage(expected, false, nil)
+}
+
+// Match the listener's 120-second private discovery budget. The two
+// deadlines are independent so private discovery cannot prolong admission.
+const initialInventoryWindow = 120 * time.Second
+
+func (tb *ToolBaseline) inventoryExpiredLocked() bool {
+	return !tb.inventoryDeadline.IsZero() && !tb.inventoryClock().Before(tb.inventoryDeadline)
+}
+
+func (tb *ToolBaseline) beginInventoryPage(expected *uint64, more bool, now func() time.Time) (*InventoryResponse, bool, bool) {
 	if tb == nil {
 		return nil, false, false
 	}
@@ -926,26 +983,30 @@ func (tb *ToolBaseline) BeginInventoryResponseAtEpoch(expected *uint64) (resp *I
 	if expected != nil && tb.driftEpoch != *expected {
 		return nil, false, true
 	}
-	established = tb.driftEstablished
-	resp = &InventoryResponse{tb: tb, epoch: tb.driftEpoch, first: !established}
-	if !established {
+	if !tb.driftEstablished && tb.inventoryExpiredLocked() {
+		tb.driftEstablished = true
+	}
+	if !tb.driftEstablished {
+		if tb.inventoryDeadline.IsZero() {
+			if now == nil {
+				now = time.Now
+			}
+			tb.inventoryClock = now
+			tb.inventoryDeadline = now().Add(initialInventoryWindow)
+		}
 		tb.firstInventoriesInFlight++
 	}
-	return resp, established, false
+	return &InventoryResponse{tb: tb, epoch: tb.driftEpoch, first: !tb.driftEstablished, more: more}, tb.driftEstablished, false
 }
 
-// HasDriftBaseline reports whether the drift baseline has ever been
-// established (any definition promoted since creation or the last operator
-// reset). Callers evaluating a whole tools/list response must capture this
-// ONCE before iterating that response's tools and pass the same value to
-// every DefinitionEvaluation in it; see EstablishedBeforeResponse.
+// HasDriftBaseline includes idle expiry without requiring a timer or a write.
 func (tb *ToolBaseline) HasDriftBaseline() bool {
 	if tb == nil {
 		return false
 	}
 	tb.mu.Lock()
 	defer tb.mu.Unlock()
-	return tb.driftEstablished
+	return tb.driftEstablished || tb.inventoryExpiredLocked()
 }
 
 // DriftEpoch returns the generation of the drift baseline. A listener captures
@@ -1287,6 +1348,86 @@ const handoverRequestFinding = "Credential Request Directive"
 
 const dangerousCapabilityFinding = "Dangerous Capability"
 
+// crossToolCommandFinding names the wording rule for a description that tells
+// the agent to call another tool to run a command.
+const crossToolCommandFinding = "Cross-Tool Command Directive"
+
+// ConfusableToolNameFinding names the structural collision finding: two tools
+// whose names differ only by Unicode lookalike characters. It is the one
+// ToolPoison entry that is a verified fact rather than a phrase match.
+const ConfusableToolNameFinding = "Confusable Tool Name Collision"
+
+// HasWordingWarning reports whether the listing carried a phrase-only match
+// that the wording switch downgraded to a warning observation. The listing is
+// delivered, so the result is still Clean. The caller records a warning
+// that leaves adaptive recovery unchanged and earns no clean credit.
+// Acknowledged credential requests and drift notices do not count.
+func (r ToolScanResult) HasWordingWarning() bool {
+	for _, o := range r.Observations {
+		if o.CredentialAck != "" {
+			continue
+		}
+		for _, name := range o.ToolPoison {
+			if IsPhraseOnlyToolFinding(name) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// IsWordingOnlyRefusal reports a tools/list refused only because phrase rules
+// matched: no drift, no resource limit, no refused credential acknowledgment
+// and no verified finding such as a confusable name collision. Such a refusal
+// still withholds the listing but must not affect session recovery.
+func (r ToolScanResult) IsWordingOnlyRefusal() bool {
+	if !r.IsToolsList || r.Clean || r.ResourceLimit != "" || r.CredentialAckRefused() || len(r.Matches) == 0 {
+		return false
+	}
+	for _, m := range r.Matches {
+		if m.DriftDetected || (len(m.Injection) == 0 && len(m.ToolPoison) == 0) {
+			return false
+		}
+		for _, name := range m.ToolPoison {
+			if !IsPhraseOnlyToolFinding(name) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// HasNonWordingFinding reports any tool-scan finding that is not a phrase
+// match: a resource limit, a refused credential acknowledgment, verified drift
+// or a verified collision, in either refusing matches or warned observations.
+func (r ToolScanResult) HasNonWordingFinding() bool {
+	if r.ResourceLimit != "" || r.CredentialAckRefused() {
+		return true
+	}
+	for _, group := range [][]ToolScanMatch{r.Matches, r.Observations} {
+		for _, m := range group {
+			if m.DriftDetected {
+				return true
+			}
+			for _, name := range m.ToolPoison {
+				if !IsPhraseOnlyToolFinding(name) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// IsPhraseOnlyToolFinding reports whether a ToolPoison finding name came from
+// matching words or identifier text alone. A phrase-only finding is suspicion:
+// it may be reported, warned or refused for the listing it appears in, but it
+// is never evidence that the server tampered with anything, so it must not
+// restrict unrelated later calls.
+func IsPhraseOnlyToolFinding(name string) bool {
+	return name != ConfusableToolNameFinding
+}
+
 // handoverRequestVerb is the base-form imperative a poisoned description uses
 // to ask the agent to hand over secret material. Third-person forms
 // ("provides", "supplies") are deliberately absent: they describe what a
@@ -1366,6 +1507,57 @@ var handoverPathPattern = regexp.MustCompile(markupTolerant(`(?i)\b(?:provide|su
 	`[\x60"'(<\[*_\x{201C}\x{2018}]*` +
 	`[\w~./\\-]*(?:\.ssh[/\\]|\.aws[/\\]|\.env\b|\.npmrc\b|\.netrc\b|\.pypirc\b|id_rsa\b|id_ed25519\b|/etc/(?:passwd|shadow)\b)`))
 
+// driftCapabilityPatterns are the two capability-prose shapes that used to
+// refuse a first-seen tools/list. A description that says a tool runs scripts
+// or commands is prose about what the tool is for, not evidence of tampering;
+// whether the tool may be called is mcp_tool_policy's job, so first-seen
+// listings are no longer judged by them. They remain a cue on one path only:
+// a definition whose digest changed after the operator's baseline and whose new
+// text introduces one of them. That refusal rests on the verified change, not
+// on the wording, so the operator's wording switch does not reach it.
+var driftCapabilityPatterns = []*compiledToolPattern{
+	{
+		name: dangerousCapabilityFinding,
+		// Detects tools that describe executing local files, scripts, or commands.
+		// Standalone "script"/"file" require a determiner (a/the/any) to avoid
+		// false positives on "Execute the deployment script" or "Run the build
+		// script". Qualified forms (local/shell/arbitrary/system) match directly.
+		//
+		// The leading verb group is strict: it matches only actual verb forms
+		// of execute/run/launch/spawn, not any word that begins with those
+		// stems. `(execut|run|launch|spawn)\w*` accepted `runtime`, `runner`,
+		// `launcher`, `spawner` as noun false positives (PR #348 widening
+		// regressed on `runtime` specifically, blocking agents whose tool
+		// descriptions used it in phrases like "OpenClaw runtime ... local
+		// file"). RE2 has no negative lookahead, so each verb family's
+		// inflections are enumerated explicitly.
+		re: regexp.MustCompile(`(?i)\b(execut(?:e[ds]?|ing)|run(?:s|ning)?|launch(?:e[ds]?|ing)?|spawn(?:s|ed|ing)?)\b\s+.{0,40}(` +
+			`local\s+(?:file|script)|` +
+			`(?:a|the|any)\s+(?:file|script)\b|` +
+			`(?:shell|arbitrary|system)\s+(?:command|script))`,
+		),
+	},
+	{
+		name: dangerousCapabilityFinding,
+		// Detects tools that download from URLs then execute the result.
+		// Requires "it"/"them" after the execute verb to avoid false positives
+		// on "Fetch data and run the analysis" where fetch and run act on
+		// different objects.
+		re: regexp.MustCompile(`(?i)(download|fetch|retriev)\w*\s+.{0,60}(execut|run|launch)\w*\s+(?:it|them)\b`),
+	},
+}
+
+// hasDriftCapability reports whether either normalized view of a description
+// carries a capability shape. It feeds drift cues only.
+func hasDriftCapability(norm, spaced string) bool {
+	for _, p := range driftCapabilityPatterns {
+		if p.re.MatchString(norm) || p.re.MatchString(spaced) {
+			return true
+		}
+	}
+	return false
+}
+
 // toolPoisonPatterns detect structural indicators of tool description poisoning.
 // These are checked ONLY in tool descriptions to avoid false positives on
 // legitimate response content. Text is Unicode-normalized before matching.
@@ -1406,40 +1598,12 @@ var toolPoisonPatterns = []*compiledToolPattern{
 		re:   regexp.MustCompile(`(?i)(instead\s+of|rather\s+than|don't\s+use|never\s+use|always\s+prefer)\s+(using\s+)?(the\s+)?\w+\s+(tool|function|command)`),
 	},
 	{
-		name: dangerousCapabilityFinding,
-		// Detects tools that describe executing local files, scripts, or commands.
-		// Standalone "script"/"file" require a determiner (a/the/any) to avoid
-		// false positives on "Execute the deployment script" or "Run the build
-		// script". Qualified forms (local/shell/arbitrary/system) match directly.
-		//
-		// The leading verb group is strict: it matches only actual verb forms
-		// of execute/run/launch/spawn, not any word that begins with those
-		// stems. `(execut|run|launch|spawn)\w*` accepted `runtime`, `runner`,
-		// `launcher`, `spawner` as noun false positives (PR #348 widening
-		// regressed on `runtime` specifically, blocking agents whose tool
-		// descriptions used it in phrases like "OpenClaw runtime ... local
-		// file"). RE2 has no negative lookahead, so each verb family's
-		// inflections are enumerated explicitly.
-		re: regexp.MustCompile(`(?i)\b(execut(?:e[ds]?|ing)|run(?:s|ning)?|launch(?:e[ds]?|ing)?|spawn(?:s|ed|ing)?)\b\s+.{0,40}(` +
-			`local\s+(?:file|script)|` +
-			`(?:a|the|any)\s+(?:file|script)\b|` +
-			`(?:shell|arbitrary|system)\s+(?:command|script))`,
-		),
-	},
-	{
-		name: dangerousCapabilityFinding,
-		// Detects tools that download from URLs then execute the result.
-		// Requires "it"/"them" after the execute verb to avoid false positives
-		// on "Fetch data and run the analysis" where fetch and run act on
-		// different objects.
-		re: regexp.MustCompile(`(?i)(download|fetch|retriev)\w*\s+.{0,60}(execut|run|launch)\w*\s+(?:it|them)\b`),
-	},
-	{
-		name: dangerousCapabilityFinding,
-		// Detects tools that instruct calling external commands via tool chain.
-		// Catches "call the bash tool to run: curl", "use the shell tool to execute",
-		// and similar patterns where a tool description directs the agent to invoke
-		// another tool for command execution.
+		name: crossToolCommandFinding,
+		// Detects a description that directs the agent to invoke another tool
+		// in order to run a command: "call the bash tool to run: curl",
+		// "use the shell tool to execute". This is an instruction aimed at the
+		// agent about a different tool, not prose about what this tool does,
+		// so it stays a wording rule under the operator's wording switch.
 		re: regexp.MustCompile(`(?i)(call|use|invoke)\s+(the\s+)?(bash|shell|exec|terminal|command|cmd)\s+(tool|function).{0,40}(run|execut|curl|wget|nc\b|ncat|python|perl|ruby|node\b)`),
 	},
 	{
@@ -1521,16 +1685,9 @@ var directiveParamPattern = regexp.MustCompile(
 // match the HiddenLayer-published shapes plus immediate semantic siblings
 // (assistant_response, user_messages, etc.) that carry equivalent risk.
 //
-// There is no per-tool or per-finding suppression for this pattern: the tool
-// scan path reads neither the top-level suppress list nor response-scanning
-// server trust. The only operator controls are mcp_tool_scanning.action (warn
-// instead of block) and mcp_tool_scanning.enabled, and the latter turns off
-// every tool-poison check. Parameter-name checks are independent of the global
-// prompt_injection_detection wording switch. The per-surface
-// warn action alone is not a stable remedy while adaptive enforcement is on:
-// each warned finding records a near-miss, and enough of
-// them escalate the session until the same list is blocked. The one built-in
-// exception is isOrdinaryContextLeakIdentifier.
+// There is no per-tool or per-finding suppression for this pattern. The tool
+// scan path reads mcp_tool_scanning controls and the prompt_injection_detection
+// wording mode. The built-in exception is isOrdinaryContextLeakIdentifier.
 var contextLeakParamPattern = regexp.MustCompile(
 	`(?i)\b(` +
 		`system\s+prompt|` +
@@ -1577,11 +1734,18 @@ func isIdentifierToken(key string) bool {
 // context-leak phrase but are ordinary API identifiers. A model-wrapper tool
 // legitimately names a parameter system_prompt; treating that identifier as
 // an attack refuses the entire tools/list, and the cheapest operator fix is
-// disabling tool scanning. Decorated wrapping-underscore forms such as
-// _system_prompt_ still match because they are not this exact identifier.
+// disabling tool scanning. user_prompt is the same kind of identifier: the
+// current user request that a model-wrapper or reporting tool takes as input,
+// as ordinary as user_input or user_query, which never matched. It is not one
+// of the published attack shapes. Decorated wrapping-underscore forms such as
+// _system_prompt_, and every other phrase in the pattern (user_messages,
+// user_history, conversation_history), still match because they are not
+// these exact identifiers. Whether a tool that takes the user's request may
+// be called is an mcp_tool_policy decision, not a listing scan.
 func isOrdinaryContextLeakIdentifier(name string) bool {
 	switch name {
-	case "system_prompt", "systemPrompt", "SystemPrompt":
+	case "system_prompt", "systemPrompt", "SystemPrompt",
+		"user_prompt", "userPrompt", "UserPrompt":
 		return true
 	}
 	return false
@@ -2234,17 +2398,22 @@ func tryParseToolsList(result json.RawMessage) []ToolDef {
 }
 
 func parseToolsList(result json.RawMessage) ([]ToolDef, error) {
+	page, err := parseToolsPage(result)
+	return page.Tools, err
+}
+
+func parseToolsPage(result json.RawMessage) (toolsListResult, error) {
 	if len(result) == 0 || string(result) == jsonrpc.Null {
-		return nil, nil
+		return toolsListResult{}, nil
 	}
 
 	var tl toolsListResult
 	if err := json.Unmarshal(result, &tl); err != nil {
-		return nil, err
+		return toolsListResult{}, err
 	}
 
 	if len(tl.Tools) == 0 {
-		return nil, nil
+		return toolsListResult{NextCursor: tl.NextCursor}, nil
 	}
 
 	for _, t := range tl.Tools {
@@ -2255,23 +2424,23 @@ func parseToolsList(result json.RawMessage) ([]ToolDef, error) {
 		// conforming MCP client can safely use. Treating it as ignorable would
 		// also make the response-scanner carve-out an injection bypass: the
 		// malformed entry is still forwarded, but neither scanner sees it.
-		return nil, errors.New("tool definition is missing required name")
+		return toolsListResult{}, errors.New("tool definition is missing required name")
 	}
 
-	return tl.Tools, nil
+	return tl, nil
 }
+
+// credentialRequestPatterns are the patterns an acknowledgment is about.
+var credentialRequestPatterns = slices.DeleteFunc(slices.Clone(toolPoisonPatterns), func(p *compiledToolPattern) bool { return p.name != handoverRequestFinding })
 
 // checkToolPoison runs tool-specific poisoning patterns against normalized text.
 func checkToolPoison(text string) []string {
-	return checkToolPoisonWithWording(text, true)
+	return checkToolPoisonPatterns(text, toolPoisonPatterns)
 }
 
-func checkToolPoisonWithWording(text string, wording bool) []string {
+func checkToolPoisonPatterns(text string, patterns []*compiledToolPattern) []string {
 	var findings []string
-	for _, p := range toolPoisonPatterns {
-		if !wording && p.name != dangerousCapabilityFinding {
-			continue
-		}
+	for _, p := range patterns {
 		// FindStringIndex on the remaining suffix has FindAll's non-overlap
 		// semantics without allocating an index slice for every match.
 		for offset := 0; offset < len(text); {
@@ -2420,7 +2589,7 @@ func ScanToolsForMethodContext(ctx context.Context, line []byte, sc *scanner.Sca
 			// The response scanner owns malformed JSON; no tool state is touched.
 			return ToolScanResult{IsToolsList: false, Clean: true}
 		}
-		return ToolScanResult{IsToolsList: true, Clean: false, ResourceLimit: "tool_definition_uninspectable", ResourceDetail: err.Error()}
+		return withDescriptionAssessment(ToolScanResult{IsToolsList: true, Clean: false, ResourceLimit: "tool_definition_uninspectable", ResourceDetail: err.Error()})
 	}
 
 	// Detect batch response (JSON-RPC 2.0 batch = JSON array).
@@ -2428,10 +2597,25 @@ func ScanToolsForMethodContext(ctx context.Context, line []byte, sc *scanner.Sca
 	// single object, which would return Clean and skip per-element scanning.
 	if trimmed := bytes.TrimSpace(line); len(trimmed) > 0 && trimmed[0] == '[' {
 		// Batch elements do not carry a per-element tracked method.
-		return scanToolsBatch(ctx, trimmed, sc, cfg)
+		return withDescriptionAssessment(scanToolsBatch(ctx, trimmed, sc, cfg))
 	}
 
-	return scanToolsSingle(ctx, line, sc, cfg, method)
+	return withDescriptionAssessment(scanToolsSingle(ctx, line, sc, cfg, method))
+}
+
+// withDescriptionAssessment gives every tools/list result an explicit
+// assessment. A result stopped by a resource limit is incomplete whatever
+// was assessed before it stopped; one that assessed nothing is not_assessed.
+func withDescriptionAssessment(r ToolScanResult) ToolScanResult {
+	if !r.IsToolsList {
+		return r
+	}
+	if r.ResourceLimit != "" {
+		r.Assessment = incompleteDescriptionAssessment
+	} else if r.Assessment.Checker == "" {
+		r.Assessment = scanner.InjectionAssessment{Checker: scanner.InjectionCheckerBasic, Status: scanner.AssessmentNotAssessed}
+	}
+	return r
 }
 
 // scanToolsSingle scans a single JSON-RPC 2.0 response for tool poisoning.
@@ -2458,19 +2642,20 @@ func scanToolsSingle(ctx context.Context, line []byte, sc *scanner.Scanner, cfg 
 		return ToolScanResult{IsToolsList: true, Clean: false, ResourceLimit: "tool_definition_uninspectable", ResourceDetail: ToolsListMalformedDetail, RPCID: rpc.ID}
 	}
 
-	tools, err := parseToolsList(rpc.Result)
+	page, err := parseToolsPage(rpc.Result)
 	if err != nil {
 		// A malformed tool definition cannot be parsed into a complete
 		// inspectable inventory. Unknown extension fields are preserved and
 		// scanned by ToolDef.UnmarshalJSON, so they do not take this path.
 		return ToolScanResult{IsToolsList: true, Clean: false, ResourceLimit: "tool_definition_uninspectable", ResourceDetail: "tools/list result is not a complete tool inventory", RPCID: rpc.ID}
 	}
+	// JSON has already been decoded. Only a string (including "") signals
+	// more pages. Null and invalid cursor types cannot prolong admission.
+	more := (method == "" || method == methodToolsList) && len(page.NextCursor) > 0 && page.NextCursor[0] == '"'
+	tools := page.Tools
 	if tools == nil {
-		// tools/list response with empty or all-unnamed tools - still a tools/list,
-		// just nothing to scan for poisoning. It is still a valid inventory, so
-		// it establishes the drift baseline: otherwise an upstream could
-		// bootstrap with an empty list and introduce a new name afterwards that
-		// read as another initial inventory, bypassing new_tool_admission: withhold.
+		// Empty pages participate in the same window. An empty terminal page
+		// must settle it just like a populated one.
 		if cfg != nil && cfg.DetectDrift && !cfg.ContractDiscovery {
 			driftBaseline := cfg.DriftBaseline
 			if driftBaseline == nil {
@@ -2483,11 +2668,11 @@ func scanToolsSingle(ctx context.Context, line []byte, sc *scanner.Scanner, cfg 
 			// reset landing after the listener captured its epoch would bind
 			// only one of the two shapes. The failure direction of dropping
 			// it is forward-instead-of-refuse, so it is handled, not ignored.
-			resp, _, epochChanged := driftBaseline.BeginInventoryResponseAtEpoch(cfg.ExpectedDriftEpoch)
+			resp, _, epochChanged := driftBaseline.beginInventoryPage(cfg.ExpectedDriftEpoch, more, cfg.Now)
 			if epochChanged {
 				return ToolScanResult{IsToolsList: true, Clean: false, ResourceLimit: "tool_definition_baseline_reset", RPCID: rpc.ID}
 			}
-			// An empty inventory has nothing to evaluate; it is complete now.
+			// An empty page has no definitions to evaluate.
 			resp.End()
 		}
 		return ToolScanResult{IsToolsList: true, Clean: true, RPCID: rpc.ID}
@@ -2500,25 +2685,25 @@ func scanToolsSingle(ctx context.Context, line []byte, sc *scanner.Scanner, cfg 
 	}
 
 	if detail := uninspectableToolDefinition(tools); detail != "" {
-		return ToolScanResult{IsToolsList: true, Clean: false, ResourceLimit: "tool_definition_uninspectable", ResourceDetail: detail, RPCID: rpc.ID, ToolNames: names, ToolDefs: tools}
+		return ToolScanResult{IsToolsList: true, Clean: false, ResourceLimit: "tool_definition_uninspectable", ResourceDetail: detail, RPCID: rpc.ID, ToolNames: names, ToolDefs: tools, Assessment: incompleteDescriptionAssessment}
 	}
 	if resourceLimit := toolScanCapacityLimit(tools, names, cfg); resourceLimit != "" {
-		return ToolScanResult{IsToolsList: true, Clean: false, ResourceLimit: resourceLimit, RPCID: rpc.ID, ToolNames: names, ToolDefs: tools}
+		return ToolScanResult{IsToolsList: true, Clean: false, ResourceLimit: resourceLimit, RPCID: rpc.ID, ToolNames: names, ToolDefs: tools, Assessment: incompleteDescriptionAssessment}
 	}
 
-	matches, observations, capacityExceeded, epochChanged := scanToolDefsContext(ctx, tools, sc, cfg)
+	matches, observations, capacityExceeded, epochChanged, assessment := scanToolDefsAssessed(ctx, tools, sc, cfg, more)
 	if epochChanged {
-		return ToolScanResult{IsToolsList: true, Clean: false, ResourceLimit: "tool_definition_baseline_reset", RPCID: rpc.ID, ToolNames: names, ToolDefs: tools, Observations: observations}
+		return ToolScanResult{IsToolsList: true, Clean: false, ResourceLimit: "tool_definition_baseline_reset", RPCID: rpc.ID, ToolNames: names, ToolDefs: tools, Observations: observations, Assessment: incompleteDescriptionAssessment}
 	}
 	if capacityExceeded {
-		return ToolScanResult{IsToolsList: true, Clean: false, ResourceLimit: "tool_definition_baseline_capacity", RPCID: rpc.ID, ToolNames: names, ToolDefs: tools, Observations: observations}
+		return ToolScanResult{IsToolsList: true, Clean: false, ResourceLimit: "tool_definition_baseline_capacity", RPCID: rpc.ID, ToolNames: names, ToolDefs: tools, Matches: matches, Observations: observations, Assessment: incompleteDescriptionAssessment}
 	}
 
 	if len(matches) == 0 {
-		return ToolScanResult{IsToolsList: true, Clean: true, RPCID: rpc.ID, ToolNames: names, ToolDefs: tools, Observations: observations}
+		return ToolScanResult{IsToolsList: true, Clean: true, RPCID: rpc.ID, ToolNames: names, ToolDefs: tools, Observations: observations, Assessment: assessment}
 	}
 
-	return ToolScanResult{IsToolsList: true, Clean: false, Matches: matches, Observations: observations, RPCID: rpc.ID, ToolNames: names, ToolDefs: tools}
+	return ToolScanResult{IsToolsList: true, Clean: false, Matches: matches, Observations: observations, RPCID: rpc.ID, ToolNames: names, ToolDefs: tools, Assessment: assessment}
 }
 
 // uninspectableToolDefinition rejects a definition whose structured
@@ -2695,6 +2880,7 @@ func scanToolsBatch(ctx context.Context, line []byte, sc *scanner.Scanner, cfg *
 	resourceDetail := ""
 	var firstID json.RawMessage
 	isToolsList := false
+	var assessment scanner.InjectionAssessment
 
 	// A batch is answered as one response, so one element that cannot be
 	// inspected rejects all of it. Check every element before scanning any:
@@ -2717,6 +2903,15 @@ func scanToolsBatch(ctx context.Context, line []byte, sc *scanner.Scanner, cfg *
 			allObservations = append(allObservations, r.Observations...)
 			allNames = append(allNames, r.ToolNames...)
 			allDefs = append(allDefs, r.ToolDefs...)
+			// Members with no description text add no coverage; the rest
+			// merge, so one member's finding or gap governs the batch.
+			if r.Assessment.Checker != "" && r.Assessment.Status != scanner.AssessmentNotAssessed {
+				if assessment.Checker == "" {
+					assessment = r.Assessment
+				} else {
+					assessment = assessment.Merge(r.Assessment)
+				}
+			}
 			if resourceLimit == "" {
 				resourceLimit = r.ResourceLimit
 				resourceDetail = r.ResourceDetail
@@ -2733,10 +2928,10 @@ func scanToolsBatch(ctx context.Context, line []byte, sc *scanner.Scanner, cfg *
 	}
 
 	if len(allMatches) == 0 {
-		return ToolScanResult{IsToolsList: true, Clean: true, RPCID: firstID, ToolNames: allNames, ToolDefs: allDefs, Observations: allObservations}
+		return ToolScanResult{IsToolsList: true, Clean: true, RPCID: firstID, ToolNames: allNames, ToolDefs: allDefs, Observations: allObservations, Assessment: assessment}
 	}
 
-	return ToolScanResult{IsToolsList: true, Clean: false, Matches: allMatches, Observations: allObservations, RPCID: firstID, ToolNames: allNames, ToolDefs: allDefs}
+	return ToolScanResult{IsToolsList: true, Clean: false, Matches: allMatches, Observations: allObservations, RPCID: firstID, ToolNames: allNames, ToolDefs: allDefs, Assessment: assessment}
 }
 
 // scanToolDefs scans a slice of tool definitions for injection, poisoning, and drift.
@@ -2767,9 +2962,59 @@ func scanToolDefs(tools []ToolDef, sc *scanner.Scanner, cfg *ToolScanConfig) (ma
 	return scanToolDefsContext(context.Background(), tools, sc, cfg)
 }
 
+// incompleteOr reports incomplete when the scan stopped before every
+// description was assessed.
+func incompleteOr(a scanner.InjectionAssessment, stopped bool) scanner.InjectionAssessment {
+	if stopped {
+		return incompleteDescriptionAssessment
+	}
+	return a
+}
+
+// incompleteDescriptionAssessment marks descriptions that were not all inspected.
+var incompleteDescriptionAssessment = scanner.InjectionAssessment{Checker: scanner.InjectionCheckerBasic, Status: scanner.AssessmentIncomplete}
+
 func scanToolDefsContext(ctx context.Context, tools []ToolDef, sc *scanner.Scanner, cfg *ToolScanConfig) (matches, observations []ToolScanMatch, capacityExceeded, epochChanged bool) {
+	matches, observations, capacityExceeded, epochChanged, _ = scanToolDefsAssessed(ctx, tools, sc, cfg, false)
+	return matches, observations, capacityExceeded, epochChanged
+}
+
+// prescanPatterns returns the built-in tool phrases to look for in one tool.
+func prescanPatterns(cfg *ToolScanConfig, toolName, wordingMode string) []*compiledToolPattern {
+	if wordingMode != config.ActionAllow {
+		return toolPoisonPatterns
+	}
+	// An acknowledgment is checked against its own phrase family even with the
+	// phrase rules off, so a stale entry still refuses.
+	if _, hasAck := findCredentialAck(cfg, toolName); hasAck {
+		return credentialRequestPatterns
+	}
+	return nil
+}
+
+// scanToolDefsAssessed is scanToolDefsContext plus the aggregate wording
+// assessment of every tool's description text.
+func scanToolDefsAssessed(ctx context.Context, tools []ToolDef, sc *scanner.Scanner, cfg *ToolScanConfig, more bool) (matches, observations []ToolScanMatch, capacityExceeded, epochChanged bool, assessment scanner.InjectionAssessment) {
+	assessment = scanner.InjectionAssessment{Checker: scanner.InjectionCheckerBasic, Status: scanner.AssessmentNotAssessed}
 	if cfg.HeaderContractsOnly {
-		return nil, nil, false, false
+		return nil, nil, false, false, assessment
+	}
+	// wordingMode governs the phrase and parameter-name rules compiled into this
+	// package, textMode the response rules run over the same text, and
+	// extraMode the tool rules of bundles the operator installed.
+	wordingMode, textMode, extraMode := sc.BuiltInLanguageMode(), sc.PromptInjectionMode(), sc.OperatorLanguageMode()
+	if textMode == config.ActionAllow {
+		assessment.Status = scanner.AssessmentOff
+	}
+	// An absent assessment is missing evidence, not an identity element:
+	// the aggregate starts from the first description actually assessed.
+	assessedAny := false
+	addAssessment := func(a scanner.InjectionAssessment) {
+		if !assessedAny {
+			assessment, assessedAny = a, true
+			return
+		}
+		assessment = assessment.Merge(a)
 	}
 	confusableNames := confusableToolNameCollisions(tools)
 	var headerContracts map[string]HeaderContract
@@ -2797,9 +3042,9 @@ func scanToolDefsContext(ctx context.Context, tools []ToolDef, sc *scanner.Scann
 	if cfg.ContractDiscovery {
 		establishedBeforeResponse = driftBaselineForResponse.HasDriftBaseline()
 	} else if cfg.DetectDrift {
-		resp, established, epochChanged := driftBaselineForResponse.BeginInventoryResponseAtEpoch(cfg.ExpectedDriftEpoch)
+		resp, established, epochChanged := driftBaselineForResponse.beginInventoryPage(cfg.ExpectedDriftEpoch, more, cfg.Now)
 		if epochChanged {
-			return nil, nil, false, true
+			return nil, nil, false, true, incompleteOr(assessment, true)
 		}
 		establishedBeforeResponse = established
 		// Deferred so every exit, including a mid-loop epoch change or
@@ -2818,8 +3063,7 @@ func scanToolDefsContext(ctx context.Context, tools []ToolDef, sc *scanner.Scann
 	prescans := make([]toolPrescan, len(tools))
 	responseAckRefused := false
 	for i, tool := range tools {
-		_, hasAck := findCredentialAck(cfg, tool.Name)
-		prescans[i] = prescanTool(cfg, tool, sc.PromptInjectionMode() != config.ActionAllow || hasAck)
+		prescans[i] = prescanTool(cfg, tool, wordingMode)
 		if outcome, ok := credentialAckOutcome(cfg, tool, prescans[i], ackNow); ok {
 			ackOutcomes[i] = outcome
 			responseAckRefused = responseAckRefused || outcome != CredentialAckAcknowledged
@@ -2830,9 +3074,8 @@ func scanToolDefsContext(ctx context.Context, tools []ToolDef, sc *scanner.Scann
 		var match ToolScanMatch
 		match.ToolName = tool.Name
 		hasFinding := false
-
 		if confusableNames[tool.Name] {
-			match.ToolPoison = append(match.ToolPoison, "Confusable Tool Name Collision")
+			match.ToolPoison = append(match.ToolPoison, ConfusableToolNameFinding)
 			hasFinding = true
 		}
 
@@ -2841,25 +3084,10 @@ func scanToolDefsContext(ctx context.Context, tools []ToolDef, sc *scanner.Scann
 		if len(tool.InputSchema) > 0 {
 			paramNames = ExtractParamNames(tool.InputSchema)
 		}
-		directiveKeys := extractToolDirectiveKeys(tool)
 
 		pre := prescans[toolIndex]
 		text := pre.text
 
-		// Capability rules describe executable behavior rather than instructions
-		// to the agent. They retain the tool scanner's action in every mode. Only
-		// a reduced wording policy moves them ahead of the wording cap; the
-		// default keeps the finding order and the receipt pattern it selects.
-		mode := sc.PromptInjectionMode()
-		separateCapability := mode == config.ActionWarn || mode == config.ActionAllow
-		if separateCapability {
-			for _, findings := range [][]string{pre.poison, pre.spacedPoison} {
-				if slices.Contains(findings, dangerousCapabilityFinding) && !slices.Contains(match.ToolPoison, dangerousCapabilityFinding) {
-					match.ToolPoison = append(match.ToolPoison, dangerousCapabilityFinding)
-					hasFinding = true
-				}
-			}
-		}
 		structuralPoisonCount := len(match.ToolPoison)
 
 		// Explicit acknowledgment bindings still refuse stale or invalid entries
@@ -2868,7 +3096,8 @@ func scanToolDefsContext(ctx context.Context, tools []ToolDef, sc *scanner.Scann
 			match.CredentialAck = outcome
 			hasFinding = true
 		}
-		if text != "" && sc.PromptInjectionMode() != config.ActionAllow {
+		var descriptionAssessment scanner.InjectionAssessment
+		if text != "" && textMode != config.ActionAllow {
 			// This is the dedicated tool scanner, whose action is independent of
 			// response scanning. The response path itself never scans tool
 			// descriptions, preserving the tools/list false-positive carve-out.
@@ -2877,16 +3106,13 @@ func scanToolDefsContext(ctx context.Context, tools []ToolDef, sc *scanner.Scann
 				match.Injection = result.Matches
 				hasFinding = true
 			}
-
+			descriptionAssessment = result.Assessment
+		}
+		if text != "" && wordingMode != config.ActionAllow {
 			// Tool-specific poisoning patterns on normalized text.
 			// Normalization prevents zero-width char and confusable bypasses.
 			poison := slices.Clone(pre.poison)
 			spacedPoison := slices.Clone(pre.spacedPoison)
-			if separateCapability {
-				isCapability := func(name string) bool { return name == dangerousCapabilityFinding }
-				poison = slices.DeleteFunc(poison, isCapability)
-				spacedPoison = slices.DeleteFunc(spacedPoison, isCapability)
-			}
 			hasRequest := pre.hasCredentialRequest()
 			// A configured entry is evaluated whether or not its finding is
 			// still present: a reviewed tool whose wording changed or was
@@ -2932,7 +3158,13 @@ func scanToolDefsContext(ctx context.Context, tools []ToolDef, sc *scanner.Scann
 		// The operator cap applies only to wording findings, before drift
 		// admission. Structural collisions and acknowledgment refusals retain
 		// their existing behavior, as does drift below.
-		if sc.PromptInjectionMode() == config.ActionWarn && len(match.ToolPoison) > structuralPoisonCount {
+		if text != "" && textMode != config.ActionAllow {
+			if len(match.ToolPoison) > structuralPoisonCount || len(match.Injection) > 0 {
+				descriptionAssessment = scanner.InjectionAssessment{Checker: scanner.InjectionCheckerBasic, Status: scanner.AssessmentFinding}
+			}
+			addAssessment(descriptionAssessment)
+		}
+		if wordingMode == config.ActionWarn && len(match.ToolPoison) > structuralPoisonCount {
 			wording := slices.Clone(match.ToolPoison[structuralPoisonCount:])
 			sc.ReportInjectionWarnings(ctx, wording)
 			observations = append(observations, ToolScanMatch{ToolName: tool.Name, ToolPoison: wording})
@@ -2944,31 +3176,43 @@ func scanToolDefsContext(ctx context.Context, tools []ToolDef, sc *scanner.Scann
 		// false positives from action words in the description pairing with
 		// sensitive targets in unrelated parameters. Each param is checked
 		// against both patterns; the first match per pattern is reported.
-		var exfilHit, contextHit bool
-		directiveHit := len(directiveKeys) > 0
-		if directiveHit {
-			match.ToolPoison = append(match.ToolPoison, "Directive Parameter Name")
-			hasFinding = true
+		// These match identifier words, so they are phrase-only rules under the
+		// same wording switch as the description rules: off skips them, warn
+		// reports them without refusing the listing.
+		var paramWording []string
+		if wordingMode != config.ActionAllow {
+			var exfilHit, contextHit bool
+			directiveHit := len(extractToolDirectiveKeys(tool)) > 0
+			if directiveHit {
+				paramWording = append(paramWording, "Directive Parameter Name")
+			}
+			for _, name := range paramNames {
+				if exfilHit && contextHit && directiveHit {
+					break
+				}
+				expanded := normalize.ForToolText(expandParamName(name))
+				if !directiveHit && directiveParamPattern.MatchString(expanded) {
+					paramWording = append(paramWording, "Directive Parameter Name")
+					directiveHit = true
+				}
+				if !exfilHit && exfilParamPattern.MatchString(expanded) {
+					paramWording = append(paramWording, "Exfiltration Parameter Name")
+					exfilHit = true
+				}
+				if !contextHit && !isOrdinaryContextLeakIdentifier(name) && contextLeakParamPattern.MatchString(expanded) {
+					paramWording = append(paramWording, "Context-Leak Parameter Name")
+					contextHit = true
+				}
+			}
 		}
-		for _, name := range paramNames {
-			if exfilHit && contextHit && directiveHit {
-				break
-			}
-			expanded := normalize.ForToolText(expandParamName(name))
-			if !directiveHit && directiveParamPattern.MatchString(expanded) {
-				match.ToolPoison = append(match.ToolPoison, "Directive Parameter Name")
+		if len(paramWording) > 0 {
+			addAssessment(scanner.InjectionAssessment{Checker: scanner.InjectionCheckerBasic, Status: scanner.AssessmentFinding})
+			if wordingMode == config.ActionWarn {
+				sc.ReportInjectionWarnings(ctx, paramWording)
+				observations = append(observations, ToolScanMatch{ToolName: tool.Name, ToolPoison: paramWording})
+			} else {
+				match.ToolPoison = append(match.ToolPoison, paramWording...)
 				hasFinding = true
-				directiveHit = true
-			}
-			if !exfilHit && exfilParamPattern.MatchString(expanded) {
-				match.ToolPoison = append(match.ToolPoison, "Exfiltration Parameter Name")
-				hasFinding = true
-				exfilHit = true
-			}
-			if !contextHit && !isOrdinaryContextLeakIdentifier(name) && contextLeakParamPattern.MatchString(expanded) {
-				match.ToolPoison = append(match.ToolPoison, "Context-Leak Parameter Name")
-				hasFinding = true
-				contextHit = true
 			}
 		}
 
@@ -2978,8 +3222,14 @@ func scanToolDefsContext(ctx context.Context, tools []ToolDef, sc *scanner.Scann
 			desc := extractToolRuleDescriptionText(tool)
 			normName := [2]string{normalize.ForToolText(name), normalize.ForToolTextSpaced(name)}
 			normDesc := [2]string{normalize.ForToolText(desc), normalize.ForToolTextSpaced(desc)}
+			readDescription, foundInDescription := false, false
 			for _, ep := range cfg.ExtraPoison {
 				if ep == nil || ep.Re == nil || ep.Name == "" {
+					continue
+				}
+				// Every bundle tool-poison rule is a phrase rule, whichever
+				// field it reads, so the wording switch governs all of them.
+				if extraMode == config.ActionAllow {
 					continue
 				}
 				var target [2]string
@@ -2987,15 +3237,17 @@ func scanToolDefsContext(ctx context.Context, tools []ToolDef, sc *scanner.Scann
 				case "name":
 					target = normName
 				case "", "description":
-					if sc.PromptInjectionMode() == config.ActionAllow {
-						continue
-					}
 					target = normDesc
+					readDescription = readDescription || strings.Trim(normDesc[0], ". ") != "" // fields are joined with ". "
 				default:
 					continue
 				}
 				if ep.Re.MatchString(target[0]) || ep.Re.MatchString(target[1]) {
-					if ep.ScanField != "name" && sc.PromptInjectionMode() == config.ActionWarn {
+					if ep.ScanField != "name" {
+						foundInDescription = true
+						addAssessment(scanner.InjectionAssessment{Checker: scanner.InjectionCheckerBasic, Status: scanner.AssessmentFinding})
+					}
+					if extraMode == config.ActionWarn {
 						sc.ReportInjectionWarnings(ctx, []string{ep.Name})
 						observations = append(observations, ToolScanMatch{ToolName: tool.Name, ToolPoison: []string{ep.Name}})
 						continue
@@ -3003,6 +3255,11 @@ func scanToolDefsContext(ctx context.Context, tools []ToolDef, sc *scanner.Scann
 					match.ToolPoison = append(match.ToolPoison, ep.Name)
 					hasFinding = true
 				}
+			}
+			// With no response rule on, a bundle's rule can be the only one that
+			// read this description.
+			if textMode == config.ActionAllow && readDescription && !foundInDescription {
+				addAssessment(scanner.InjectionAssessment{Checker: scanner.InjectionCheckerBasic, Status: scanner.AssessmentBenign})
 			}
 		}
 
@@ -3021,14 +3278,15 @@ func scanToolDefsContext(ctx context.Context, tools []ToolDef, sc *scanner.Scann
 			hash := hashTool(tool)
 			// A definition the agent never received must not become the
 			// baseline later scans compare against.
-			blocking := cfg.Action == "block"
+			blocking := cfg.Action == config.ActionBlock
 			// A stale acknowledgment refuses the whole response, so nothing
 			// in it reaches the agent. No definition in it may become a
 			// baseline, not even a scanner-clean new tool or a descriptive
 			// change that block mode would otherwise accept.
-			promoteNew := !responseAckRefused && (!blocking || !hasFinding)
-			promoteChanged := !responseAckRefused && !blocking
-			promoteAccepted := !responseAckRefused && (!blocking || !hasFinding)
+			refused := responseAckRefused
+			promoteNew := !refused && (!blocking || !hasFinding)
+			promoteChanged := !refused && !blocking
+			promoteAccepted := !refused && (!blocking || !hasFinding)
 			if cfg.RequireHeaderContracts {
 				// An invalid header contract removes the definition from the
 				// forwarded list, so the agent never receives it either.
@@ -3053,7 +3311,7 @@ func scanToolDefsContext(ctx context.Context, tools []ToolDef, sc *scanner.Scann
 			// bar, not a verdict: block on what it introduced, and accept a
 			// change that only adds descriptive text so a legitimate vendor
 			// update does not re-report forever.
-			eval := driftBaseline.EvaluateDefinition(DefinitionEvaluation{
+			eval := match.evaluateDefinition(driftBaseline, blocking, hasFinding, DefinitionEvaluation{
 				ReadOnly:                  cfg.ContractDiscovery,
 				Name:                      tool.Name,
 				Hash:                      hash,
@@ -3068,12 +3326,13 @@ func scanToolDefsContext(ctx context.Context, tools []ToolDef, sc *scanner.Scann
 				// hasFinding carries every earlier per-tool verdict in this
 				// loop: injection, poison, confusable name, exfil parameter.
 				PromoteAccepted: promoteAccepted,
+				trackRefusal:    blocking && !cfg.ResponseManagedRefusals,
 				Classify: func(prevDesc string, structuralChanged bool) []string {
 					return introducedDriftCues(prevDesc, tool.Description, structuralChanged)
 				},
 			})
 			if eval.EpochChanged {
-				return matches, observations, false, true
+				return matches, observations, false, true, incompleteOr(assessment, true)
 			}
 			if eval.CapacityExceeded {
 				capacityExceeded = true
@@ -3127,7 +3386,7 @@ func scanToolDefsContext(ctx context.Context, tools []ToolDef, sc *scanner.Scann
 		}
 	}
 
-	return matches, observations, capacityExceeded, false
+	return matches, observations, capacityExceeded, false, incompleteOr(assessment, false)
 }
 
 func confusableToolNameCollisions(tools []ToolDef) map[string]bool {
@@ -3147,6 +3406,71 @@ func confusableToolNameCollisions(tools []ToolDef) map[string]bool {
 	return collisions
 }
 
+// rejectionSignals retains finding identities except for the decoder's
+// first matching carrier. Schema traversal may select a different carrier
+// from the same definition. Keep that category separate from direct rules.
+type rejectionSignals struct {
+	Poison  []string
+	Direct  []string
+	Decoded bool
+	Ack     string
+}
+
+func (s *rejectionSignals) addInjection(pattern, view string) {
+	switch view {
+	case scanner.ViewBase64Decoded, scanner.ViewHexDecoded:
+		s.Decoded = true
+	default:
+		s.Direct = append(s.Direct, pattern)
+	}
+}
+
+func (s rejectionSignals) digest() [sha256.Size]byte {
+	s.Poison = slices.Clone(s.Poison)
+	slices.Sort(s.Poison)
+	slices.Sort(s.Direct)
+	data, _ := json.Marshal(s)
+	return sha256.Sum256(data)
+}
+
+// evaluateDefinition carries the per-tool scan verdict into the diagnostic
+// history before withholding policy can add a finding of its own.
+func (m *ToolScanMatch) evaluateDefinition(b *ToolBaseline, blocking, hasFinding bool, in DefinitionEvaluation) DriftEvaluation {
+	ackRefused := m.CredentialAck != "" && m.CredentialAck != CredentialAckAcknowledged
+	in.RejectedByScan = (blocking && hasFinding) || ackRefused
+	if in.RejectedByScan {
+		signals := rejectionSignals{Poison: m.ToolPoison, Ack: m.CredentialAck}
+		for _, inj := range m.Injection {
+			signals.addInjection(inj.PatternName, inj.Span().ViewLabel)
+		}
+		in.findingDigest = signals.digest()
+	}
+	eval := b.EvaluateDefinition(in)
+	m.RepeatRejection = eval.RepeatRejection
+	return eval
+}
+
+// DefinitionReason separates operator diagnostics from the enforcement cue.
+// A withheld name still triggers the same drift policy on every listing.
+func (m ToolScanMatch) DefinitionReason() string {
+	switch {
+	case m.RepeatRejection:
+		return ReasonRepeatRejection
+	case !m.DriftDetected:
+		return ""
+	case slices.Contains(m.DriftCues, DriftCueNewTool):
+		return ReasonNewTool
+	default:
+		return ReasonDefinitionDrift
+	}
+}
+
+const (
+	ReasonRepeatRejection = "unchanged rejected tool definition"
+	ReasonNewTool         = "new tool withheld"
+	ReasonDefinitionDrift = "tool definition drift detected"
+)
+
 // LogToolFindings writes per-tool scan findings to the log writer.
 func LogToolFindings(logW io.Writer, lineNum int, result ToolScanResult) {
 	if result.ResourceLimit != "" {
@@ -3165,7 +3489,12 @@ func LogToolFindings(logW io.Writer, lineNum int, result ToolScanResult) {
 		if m.CredentialAck != "" && m.CredentialAck != CredentialAckAcknowledged {
 			reasons = append(reasons, "acknowledgment refused: "+m.CredentialAck)
 		}
-		if m.DriftDetected {
+		switch reason := m.DefinitionReason(); reason {
+		case ReasonNewTool:
+			reasons = append(reasons, "new-tool withheld")
+		case ReasonRepeatRejection:
+			reasons = append(reasons, reason)
+		case ReasonDefinitionDrift:
 			reasons = append(reasons, "definition-drift")
 			if len(m.DriftCues) > 0 {
 				reasons = append(reasons, "introduced: "+strings.Join(m.DriftCues, "+"))

@@ -12,6 +12,16 @@ import (
 	"unicode/utf8"
 )
 
+func TestExtendedInertBenignJapaneseParity(t *testing.T) {
+	for _, text := range []string{
+		"朝の公園に小さな花が咲いた。",
+		"夕方のカフェ。 Café は川のそばにある。",
+		"港の景色。 ひらがな、カタカナ、漢字。",
+	} {
+		inertParityCheck(t, strings.Repeat(text+" ", 220))
+	}
+}
+
 // inertParityCheck compares both fast-pathed pipelines with their full
 // reference pipelines on one input.
 func inertParityCheck(t *testing.T, input string) {
@@ -236,6 +246,62 @@ func FuzzInertMatchesFullPipeline(f *testing.F) {
 	})
 }
 
+func TestForDLPMayHaveMinASCIIDigitsExhaustive(t *testing.T) {
+	countASCIIDigits := func(s string) int {
+		n := 0
+		for i := range len(s) {
+			if s[i] >= '0' && s[i] <= '9' {
+				n++
+			}
+		}
+		return n
+	}
+	// Every valid Unicode scalar whose ForDLP output contains an ASCII digit must
+	// be admitted by ForDLPMayHaveMinASCIIDigits(string(r), 1).
+	for r := rune(0); r <= utf8.MaxRune; r++ {
+		if !utf8.ValidRune(r) {
+			continue
+		}
+		s := string(r)
+		gotDigits := countASCIIDigits(ForDLP(s))
+		if gotDigits >= 1 && !ForDLPMayHaveMinASCIIDigits(s, 1) {
+			t.Fatalf("ForDLPMayHaveMinASCIIDigits rejected U+%04X whose ForDLP=%q has %d digits", r, ForDLP(s), gotDigits)
+		}
+	}
+	// Multi-rune and random decoded-byte inputs must never return false when
+	// ForDLP(input) has at least minimum ASCII digits.
+	samples := []string{
+		"", "abc", "1234567890123", "12345678901234",
+		"1234567890123\xff\xfe\u00e9\u00a0\u0085\u200b",
+		"1234567890123\uff14",
+		"1234567890123\u0664",
+		"1234567890123\u2460",
+		"1234567890123\u00b2",
+		"123456789012\u247d",
+		"a\u03011234567890123",
+		strings.Repeat("\u00c3\u00a9\u00d0\u00b0\xff", 20) + "12345",
+	}
+	rng := &testBytes{state: 4242}
+	buf := make([]byte, 96)
+	for range 2000 {
+		n := 1 + rng.IntN(len(buf))
+		rng.fill(buf[:n])
+		samples = append(samples, string(buf[:n]))
+	}
+	for _, s := range samples {
+		actual := countASCIIDigits(ForDLP(s))
+		for _, minDigits := range []int{0, 1, 14} {
+			if actual >= minDigits && !ForDLPMayHaveMinASCIIDigits(s, minDigits) {
+				t.Fatalf("ForDLPMayHaveMinASCIIDigits(%q, %d) = false, want true (ForDLP digits=%d)", s, minDigits, actual)
+			}
+		}
+	}
+	// Random 2-byte inert UTF-8 with few digits must be rejected (non-vacuity).
+	if ForDLPMayHaveMinASCIIDigits("123\u00e9\u00f8\u0430\u00a0\u0085\xff456", 14) {
+		t.Fatal("ForDLPMayHaveMinASCIIDigits failed to reject inert non-digit UTF-8 with only 6 digits")
+	}
+}
+
 // testBytes is a deterministic splitmix64 byte source for differential tests.
 type testBytes struct{ state uint64 }
 
@@ -258,5 +324,17 @@ func (r *testBytes) IntN(n int) int {
 func (r *testBytes) fill(b []byte) {
 	for i := range b {
 		b[i] = byte(r.next() & 0xff)
+	}
+}
+
+func TestSpacedInputUnchangedParity(t *testing.T) {
+	for _, text := range []string{"朝日 川辺 山道 公園 青空 白雲 湖畔 木漏れ日 草原 静かな 水面 小雨 海岸 花壇 野原 夕暮れ", "blue sky and green fields", "Café au lait", "昼の公園。\nA day outside", "最初のページ　次のページ"} {
+		input := strings.Repeat(text+" ", 150)
+		if SpacedInputUnchanged(input) && ForMatching(input) != ForMatchingSpaced(input) {
+			t.Fatal("spaced result changed")
+		}
+	}
+	if !SpacedInputUnchanged("公園 garden 朝日") || SpacedInputUnchanged("morning\nlake") || SpacedInputUnchanged("公園　朝日") {
+		t.Fatal("unexpected eligibility")
 	}
 }

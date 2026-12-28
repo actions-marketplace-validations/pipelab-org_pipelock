@@ -4,12 +4,14 @@
 package recorder
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 
 	"github.com/luckyPipewrench/pipelock/internal/receiptcontent"
+	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
 
 // ContentScan is a clean receipt content scan performed by one recorder with
@@ -17,10 +19,14 @@ import (
 // manufacture one; BindReceiptContent turns it into a ReceiptScan for the
 // exact final detail bytes.
 type ContentScan struct {
-	recorder *Recorder
-	kind     string
-	digest   [32]byte
-	off      bool
+	producer  *receiptcontent.Producer
+	detail    []byte
+	mirror    receiptcontent.Outer
+	hasMirror bool
+	recorder  *Recorder
+	kind      string
+	digest    [32]byte
+	off       bool
 }
 
 // ReceiptDetector returns the detector this recorder applies to receipt
@@ -33,7 +39,13 @@ func (r *Recorder) ReceiptDetector() receiptcontent.Detector {
 	if r == nil || r.nop || !r.cfg.Redact {
 		return nil
 	}
-	return r.contentDetector
+	if r.contentDetector != nil {
+		return r.contentDetector
+	}
+	if r.contentCache != nil {
+		return r.contentCache.Detect
+	}
+	return nil
 }
 
 // ScanReceiptContent projects detail with the producer's registered schema
@@ -51,15 +63,68 @@ func (r *Recorder) ScanReceiptContent(ctx context.Context, p *receiptcontent.Pro
 	if det == nil {
 		return receiptcontent.Report{}, &ContentScan{recorder: r, kind: p.Kind(), off: true}, nil
 	}
+	if slots := r.contentScanSlots; slots != nil {
+		// Receipt projections can spend very different amounts of CPU on
+		// fragment views. Admit only as many active projections per recorder
+		// as the process has CPUs, so a burst of short scans cannot keep a
+		// longer scan sharing a CPU with the whole burst. The slot covers inspection
+		// only and is returned before signing, appending or confirming.
+		acquired := false
+		select {
+		case slots <- struct{}{}:
+			acquired = true
+		default:
+			if wait := r.contentScanWait.Load(); wait != nil {
+				(*wait)()
+			}
+			select {
+			case slots <- struct{}{}:
+				acquired = true
+			case <-ctx.Done():
+			}
+		}
+		if acquired {
+			defer func() { <-slots }()
+			if hold := r.contentScanHold.Load(); hold != nil {
+				(*hold)()
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			return receiptcontent.Report{}, nil, errors.Join(scanner.ErrTextDLPIncomplete, err)
+		}
+		// Different fragments can contain the same encoded segments. Reuse
+		// their exact decoder results within this projection. Every candidate
+		// still runs the detector with its own inspection budget.
+		var release func()
+		ctx, release = scanner.WithSharedDecodes(ctx)
+		defer release()
+	}
 	proj, err := p.Project(detail)
 	if err != nil {
 		return receiptcontent.Report{}, nil, err
 	}
-	rep, err := receiptcontent.Scan(ctx, det, proj)
+	var rep receiptcontent.Report
+	if r.contentDetector == nil && r.contentCache != nil {
+		rep, err = r.contentCache.Scan(ctx, proj)
+	} else {
+		rep, err = receiptcontent.Scan(ctx, det, proj)
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		switch {
+		case errors.Is(err, scanner.ErrTextDLPIncomplete):
+			err = errors.Join(err, ctxErr)
+		case err == nil && rep.Clean():
+			err = errors.Join(scanner.ErrTextDLPIncomplete, ctxErr)
+		}
+	}
 	if err != nil || !rep.Clean() {
 		return rep, nil, err
 	}
-	return rep, &ContentScan{recorder: r, kind: p.Kind(), digest: proj.Digest()}, nil
+	mirror, ok := proj.Mirror()
+	return rep, &ContentScan{
+		recorder: r, kind: p.Kind(), digest: proj.Digest(),
+		producer: p, detail: bytes.Clone(detail), mirror: mirror, hasMirror: ok,
+	}, nil
 }
 
 // recorderSessionProducer classifies a recorder session handle on its own.
@@ -101,7 +166,7 @@ func (r *Recorder) checkSessionContent(session string) error {
 var ErrContentChanged = errors.New("receipt content changed after scan")
 
 // BindReceiptContent binds a clean ContentScan to the exact final detail
-// bytes. It recomputes the content projection from those bytes and refuses a
+// bytes. When bytes or producer differ it reprojects and refuses a
 // different digest, so generated fields stamped under a chain lock need no
 // rescan while any content change does. The result is the ReceiptScan the
 // write boundary checks byte for byte.
@@ -109,7 +174,19 @@ func (r *Recorder) BindReceiptContent(cs *ContentScan, p *receiptcontent.Produce
 	if cs == nil || cs.recorder != r || p == nil || cs.kind != p.Kind() {
 		return ReceiptScan{}, errors.New("recorder: receipt content scan attestation is invalid")
 	}
-	if !cs.off {
+	// A scan owns its bytes. Producer identity matters because fixed-value
+	// classifications can differ even for the same registered kind.
+	if cs.producer == p && cs.hasMirror && bytes.Equal(cs.detail, detail) {
+		mirror := cs.mirror
+		return ReceiptScan{recorder: r, detail: cs.detail, outer: &mirror}, nil
+	}
+	var outer receiptcontent.Outer
+	var ok bool
+	if cs.off {
+		var err error
+		outer, err = p.Outer(detail)
+		ok = err == nil
+	} else {
 		proj, err := p.Project(detail)
 		if err != nil {
 			return ReceiptScan{}, err
@@ -117,12 +194,10 @@ func (r *Recorder) BindReceiptContent(cs *ContentScan, p *receiptcontent.Produce
 		if proj.Digest() != cs.digest {
 			return ReceiptScan{}, fmt.Errorf("recorder: %s: %w", p.Kind(), ErrContentChanged)
 		}
+		outer, ok = proj.Mirror()
 	}
-	// The mirror is derived from the exact bytes; the write boundary refuses
-	// an entry whose unencrypted mirror differs from it.
-	outer, err := p.Outer(detail)
-	if err != nil {
+	if !ok {
 		return ReceiptScan{}, &receiptcontent.RejectionError{Kind: p.Kind(), View: receiptcontent.ViewMalformed, Reason: "outer fields cannot be derived"}
 	}
-	return ReceiptScan{recorder: r, detail: append([]byte(nil), detail...), outer: &outer}, nil
+	return ReceiptScan{recorder: r, detail: bytes.Clone(detail), outer: &outer}, nil
 }

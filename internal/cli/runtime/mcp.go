@@ -17,6 +17,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -38,10 +39,11 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/edition"
 	"github.com/luckyPipewrench/pipelock/internal/envelope"
 	"github.com/luckyPipewrench/pipelock/internal/filesentry"
-	"github.com/luckyPipewrench/pipelock/internal/hitl"
+	"github.com/luckyPipewrench/pipelock/internal/httpstream"
 	"github.com/luckyPipewrench/pipelock/internal/killswitch"
 	"github.com/luckyPipewrench/pipelock/internal/mcp"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/chains"
+	"github.com/luckyPipewrench/pipelock/internal/mcp/door"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/identity"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/policy"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/tools"
@@ -49,6 +51,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/posturebinding"
 	"github.com/luckyPipewrench/pipelock/internal/proxy"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
+	"github.com/luckyPipewrench/pipelock/internal/receipt/v3"
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
 	"github.com/luckyPipewrench/pipelock/internal/redact"
 	"github.com/luckyPipewrench/pipelock/internal/rules"
@@ -58,6 +61,7 @@ import (
 	plsentry "github.com/luckyPipewrench/pipelock/internal/sentry"
 	session "github.com/luckyPipewrench/pipelock/internal/session"
 	"github.com/luckyPipewrench/pipelock/internal/signing"
+	"github.com/luckyPipewrench/pipelock/internal/verification"
 )
 
 // reservedTransportHeaders are header names operators must not override via
@@ -290,6 +294,7 @@ func applyMCPResponseSuppressOpts(opts *mcp.MCPProxyOpts, cfg *config.Config, re
 			trust = configuredTrust
 		}
 		taintTrusted = cfg.TaintTrustsMCPServer(res.ArmingName)
+		opts.TaintExternalSource = opts.TaintExternalSource || cfg.TaintDeclaresExternalMCPServer(res.ArmingName)
 	}
 	opts.ResponseTrustClass = trust
 	opts.ResponseActionOverride = cfg.MCPResponseActionForServer(res.ArmingName)
@@ -312,6 +317,25 @@ func mcpResponseLogFields(opts mcp.MCPProxyOpts) (action, trust, server string) 
 	return action, trust, server
 }
 
+func formatMCPResponseLogFields(opts mcp.MCPProxyOpts) string {
+	action, trust, server := mcpResponseLogFields(opts)
+	// The startup line reports the wording setting for text, with allow shown as
+	// off. A bundle's tool rules, or the check an acknowledgment asks for, can be
+	// on by themselves. What they find follows other settings, so the line says
+	// on, not block.
+	wording := opts.Scanner.PromptInjectionMode()
+	if wording == config.ActionAllow {
+		wording = "off"
+		toolCfg := opts.ToolCfg
+		bundleRule := func(p *tools.ExtraPoisonPattern) bool { return p != nil && p.Re != nil && p.Name != "" }
+		if toolCfg != nil && (opts.Scanner.OperatorLanguageMode() != config.ActionAllow && slices.ContainsFunc(toolCfg.ExtraPoison, bundleRule) ||
+			toolCfg.CredentialAcks.CoversServer(opts.ServerName)) {
+			wording = "on (tool definitions only)"
+		}
+	}
+	return fmt.Sprintf("response=%s (dlp/trust), wording=%s, trust=%s, server=%s", action, wording, trust, server)
+}
+
 func mcpReceiptParityOpts(
 	opts mcp.MCPProxyOpts,
 	receiptEmitter *receipt.Emitter,
@@ -327,6 +351,10 @@ func mcpReceiptParityOpts(
 }
 
 func buildDeferManager(cfg *config.Config, warningWriter io.Writer) *deferred.Manager {
+	return buildDeferManagerWithJournal(cfg, warningWriter, deferJournalPath(cfg))
+}
+
+func buildDeferManagerWithJournal(cfg *config.Config, warningWriter io.Writer, journalPath string) *deferred.Manager {
 	if cfg == nil || !cfg.Defer.Enabled {
 		return nil
 	}
@@ -343,7 +371,7 @@ func buildDeferManager(cfg *config.Config, warningWriter io.Writer) *deferred.Ma
 		MaxPendingPerSession: cfg.Defer.MaxPendingPerSession,
 		MaxPendingBytes:      cfg.Defer.MaxPendingBytes,
 		MaxCascadeDepth:      cfg.Defer.MaxCascadeDepth,
-		JournalPath:          deferJournalPath(cfg),
+		JournalPath:          journalPath,
 		JournalWriteGuard: func(write func() error) error {
 			return recorder.WithEvidenceWriterCeremonyLock(cfg.FlightRecorder.Dir, write)
 		},
@@ -358,22 +386,75 @@ func deferJournalPath(cfg *config.Config) string {
 	return filepath.Join(cfg.FlightRecorder.Dir, "deferred-actions.jsonl")
 }
 
-// startDeferredOperatorAPI starts the operator-only admin listener that exposes
-// the deferred (held-action) control surface for `pipelock mcp proxy`. It binds
-// kill_switch.api_listen on a dedicated port and serves ONLY the deferred
-// routes, wired to the live deferManager that admitted the holds, so an
-// operator can list, approve, and deny held actions out of band.
-//
-// This dedicated listener IS the confused-deputy boundary: the deferred routes
-// are reachable ONLY here, never on the MCP data listener (--listen) nor the
-// child's stdio, so a proxied agent cannot approve its own held actions. When
-// api_listen is unset (or defer is disabled / no live manager) the surface is
-// simply not exposed - deferred control is unavailable, NOT silently mounted on
-// an agent-facing port - and the returned stop is a no-op.
-//
-// A bind failure is fatal to the proxy: an operator who configured api_listen
-// but cannot reach the steering wheel should fail closed, matching the
-// api_listen fail-fast in `pipelock run`.
+// startMCPOperatorAPI serves authenticated task and deferred-action controls on
+// a dedicated listener, separate from the MCP data listener and stdio.
+func startMCPOperatorAPI(
+	ctx context.Context,
+	cfg *config.Config,
+	deferManager *deferred.Manager,
+	logger *audit.Logger,
+	stderr io.Writer,
+	sessions *atomic.Pointer[proxy.SessionManager],
+) (func(), error) {
+	stop, _, err := startMCPOperatorAPIWithListener(ctx, cfg, deferManager, logger, stderr, sessions)
+	return stop, err
+}
+
+func startMCPOperatorAPIWithListener(
+	ctx context.Context,
+	cfg *config.Config,
+	deferManager *deferred.Manager,
+	logger *audit.Logger,
+	stderr io.Writer,
+	sessions *atomic.Pointer[proxy.SessionManager],
+) (func(), net.Listener, error) {
+	deferredAvailable := deferManager != nil && deferManager.Enabled()
+	taskAvailable := sessions != nil && sessions.Load() != nil
+	if cfg == nil || cfg.KillSwitch.APIListen == "" || (!deferredAvailable && !taskAvailable) {
+		return func() {}, nil, nil
+	}
+	apiToken := cfg.EffectiveKillSwitchAPIToken()
+	if apiToken == "" {
+		return func() {}, nil, fmt.Errorf("kill_switch.api_listen requires kill_switch.api_token, api_token_file or %s to be set", killswitch.EnvAPIToken)
+	}
+	sessionAPI := proxy.NewSessionAPIHandler(proxy.SessionAPIOptions{
+		Logger:        logger,
+		Deferred:      deferManager,
+		APIToken:      apiToken,
+		SessionMgrPtr: sessions,
+	})
+	mux := http.NewServeMux()
+	if deferredAvailable {
+		mux.HandleFunc("/api/v1/deferred", sessionAPI.HandleDeferredList)
+		mux.HandleFunc("/api/v1/deferred/", sessionAPI.HandleDeferredAction)
+	}
+	if taskAvailable {
+		mux.HandleFunc("/api/v1/sessions", sessionAPI.HandleList)
+		mux.HandleFunc("/api/v1/sessions/{key}/task", sessionAPI.HandleTask)
+	}
+
+	ln, lnErr := (&net.ListenConfig{}).Listen(ctx, "tcp", cfg.KillSwitch.APIListen)
+	if lnErr != nil {
+		return func() {}, nil, wrapBindError("kill_switch.api_listen", cfg.KillSwitch.APIListen, lnErr)
+	}
+	if cfg.EgressProxy.URL != "" {
+		ln = proxy.TrackEgressProxyListener(ln)
+	}
+	srv := newHTTPServer(mux)
+	go func() {
+		if serveErr := srv.Serve(ln); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+			_, _ = fmt.Fprintf(stderr, "pipelock: MCP operator API stopped: %v\n", serveErr)
+		}
+	}()
+	_, _ = fmt.Fprintf(stderr, "pipelock: MCP operator API on %s (task=%t, deferred=%t)\n", ln.Addr(), taskAvailable, deferredAvailable)
+	stop := func() {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), serverShutdownTimeout)
+		defer cancel()
+		_ = srv.Shutdown(shutdownCtx)
+	}
+	return stop, ln, nil
+}
+
 func startDeferredOperatorAPI(
 	ctx context.Context,
 	cfg *config.Config,
@@ -381,58 +462,7 @@ func startDeferredOperatorAPI(
 	logger *audit.Logger,
 	stderr io.Writer,
 ) (func(), error) {
-	if cfg == nil || cfg.KillSwitch.APIListen == "" || deferManager == nil || !deferManager.Enabled() {
-		return func() {}, nil
-	}
-	apiToken := cfg.EffectiveKillSwitchAPIToken()
-	if apiToken == "" {
-		return func() {}, fmt.Errorf("kill_switch.api_listen requires kill_switch.api_token, api_token_file or %s to be set", killswitch.EnvAPIToken)
-	}
-	sessionAPI := proxy.NewSessionAPIHandler(proxy.SessionAPIOptions{
-		Logger:   logger,
-		Deferred: deferManager,
-		APIToken: apiToken,
-	})
-	mux := http.NewServeMux()
-	mux.HandleFunc("/api/v1/deferred", sessionAPI.HandleDeferredList)
-	mux.HandleFunc("/api/v1/deferred/", sessionAPI.HandleDeferredAction)
-
-	ln, lnErr := (&net.ListenConfig{}).Listen(ctx, "tcp", cfg.KillSwitch.APIListen)
-	if lnErr != nil {
-		return func() {}, wrapBindError("kill_switch.api_listen", cfg.KillSwitch.APIListen, lnErr)
-	}
-	srv := newHTTPServer(mux)
-	go func() {
-		if serveErr := srv.Serve(ln); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
-			_, _ = fmt.Fprintf(stderr, "pipelock: deferred operator API stopped: %v\n", serveErr)
-		}
-	}()
-	_, _ = fmt.Fprintf(stderr, "pipelock: deferred operator API on %s (routes: /api/v1/deferred, /api/v1/deferred/{id}/{approve,deny})\n",
-		cfg.KillSwitch.APIListen)
-	stop := func() {
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), serverShutdownTimeout)
-		defer cancel()
-		_ = srv.Shutdown(shutdownCtx)
-	}
-	return stop, nil
-}
-
-func startDeferredOperatorAPIOrReport(
-	ctx context.Context,
-	cfg *config.Config,
-	deferManager *deferred.Manager,
-	logger *audit.Logger,
-	stderr io.Writer,
-	sentryClient *plsentry.Client,
-) (func(), error) {
-	stop, err := startDeferredOperatorAPI(ctx, cfg, deferManager, logger, stderr)
-	if err != nil {
-		if sentryClient != nil {
-			sentryClient.CaptureError(err)
-		}
-		return nil, err
-	}
-	return stop, nil
+	return startMCPOperatorAPI(ctx, cfg, deferManager, logger, stderr, nil)
 }
 
 func resolvedMCPDoWAgentName(requested, resolved string, found bool) string {
@@ -442,22 +472,119 @@ func resolvedMCPDoWAgentName(requested, resolved string, found bool) string {
 	return resolved
 }
 
-func recoverDeferredActions(
-	manager *deferred.Manager,
-	journalPath string,
-	opts mcp.MCPProxyOpts,
-	logW io.Writer,
-) error {
-	if journalPath == "" && manager != nil {
-		journalPath = manager.JournalPath()
+// A legacy directory has one deferred-action journal. Only a policy that
+// can hold calls needs lifetime ownership. Other launches still have to
+// recover abandoned calls before serving, even when recording is now off.
+type legacyDeferJournal struct {
+	path    string
+	file    *os.File
+	manager *deferred.Manager
+	pending []deferred.HeldAction
+	existed bool
+}
+
+func lockLegacyDeferJournal(cfg *config.Config, manager *deferred.Manager) (*legacyDeferJournal, error) {
+	path := deferJournalPath(cfg)
+	if path == "" {
+		return &legacyDeferJournal{}, nil
 	}
-	if journalPath == "" {
+	owner := manager != nil && cfg.HasMCPDeferPolicy() && cfg.FlightRecorder.Enabled
+	file, readOnly, err := recorder.LockDeferredJournal(path, owner)
+	if err != nil {
+		return nil, err
+	}
+	journal := &legacyDeferJournal{path: path, existed: file != nil}
+	if owner {
+		// Reject damage before opening a signed session. The lifetime lock
+		// keeps this snapshot current until replay, before any calls arrive.
+		journal.pending, err = deferred.ReadPendingJournal(file)
+		if err != nil {
+			_ = file.Close()
+			return nil, deferJournalReadError(path, err)
+		}
+		manager.UseLockedJournal(file)
+		journal.file, journal.manager = file, manager
+		return journal, nil
+	}
+	// Only the lifetime owner may journal live holds. In particular, legacy
+	// defer requires a receipt even when require_receipts is off. Without
+	// recording, refuse holds rather than leave an unlocked writer. Startup
+	// recovery uses its own locked handle below.
+	if manager != nil {
+		manager.CloseJournal()
+	}
+	if file == nil {
+		return journal, nil
+	}
+	// Opening a signed session can outlast the lock wait. A launch that cannot
+	// hold calls must not make its siblings wait, so it locks again to replay.
+	state, readErr := deferred.InspectJournalCutover(file)
+	closeErr := file.Close()
+	if state.Torn {
+		readErr = errors.New("incomplete entry at end of file")
+	}
+	if readErr != nil {
+		return nil, deferJournalReadError(path, readErr)
+	}
+	if state.Pending != 0 && readOnly {
+		return nil, readOnlyDeferJournalError(path)
+	}
+	return journal, closeErr
+}
+
+func deferJournalReadError(path string, err error) error {
+	return fmt.Errorf("reading deferred action journal %q: %w. Stop proxies using this directory and preserve the journal and its signed receipts for the operator. Do not trim or delete the journal", path, err)
+}
+
+// Never emit a recovery receipt we already know we cannot journal.
+func readOnlyDeferJournalError(path string) error {
+	return fmt.Errorf("pending deferred calls need recovery: restore write access to journal %q and restart with signed recording enabled", path)
+}
+
+func (j *legacyDeferJournal) recover(opts mcp.MCPProxyOpts, logW io.Writer) error {
+	if j.path == "" {
 		return nil
 	}
-	pending, err := deferred.PendingJournal(journalPath)
-	if err != nil {
-		return fmt.Errorf("reading deferred action journal: %w", err)
+	if j.file != nil {
+		pending := j.pending
+		j.pending = nil
+		return recoverDeferredActions(j.file, pending, opts, logW)
 	}
+	// A sibling may have left a new hold or finished recovery during setup.
+	// Read the current state under the lock, even if there was no journal.
+	file, readOnly, err := recorder.LockDeferredJournal(j.path, false)
+	if err != nil {
+		return err
+	}
+	if file == nil {
+		if j.existed {
+			return fmt.Errorf("deferred action journal %q disappeared during startup", j.path)
+		}
+		return nil
+	}
+	defer func() { _ = file.Close() }()
+	pending, err := deferred.ReadPendingJournal(file)
+	if err != nil {
+		return deferJournalReadError(j.path, err)
+	}
+	if readOnly && len(pending) > 0 {
+		return readOnlyDeferJournalError(j.path)
+	}
+	return recoverDeferredActions(file, pending, opts, logW)
+}
+
+func (j *legacyDeferJournal) close() error {
+	if j.file == nil {
+		return nil
+	}
+	j.manager.CloseJournal()
+	file := j.file
+	j.file = nil
+	return file.Close()
+}
+
+func recoverDeferredActions(file *os.File, pending []deferred.HeldAction, opts mcp.MCPProxyOpts, logW io.Writer) error {
+	journalPath := file.Name()
 	// Validate every saved selection before closing any hold. A restart must
 	// not assign an unresolved action to a different receipt shard.
 	if opts.ReceiptGroup != nil && opts.ReceiptGroup.Shards != nil {
@@ -500,11 +627,9 @@ func recoverDeferredActions(
 		}); err != nil {
 			return fmt.Errorf("emitting deferred restart recovery receipt %q: %w", held.DeferID, err)
 		}
-		if manager != nil {
-			err = manager.RecordRestartRecovery(held)
-		} else {
-			err = deferred.RecordRestartRecoveryJournal(journalPath, held)
-		}
+		err := recorder.WithEvidenceWriterCeremonyLock(filepath.Dir(journalPath), func() error {
+			return deferred.RecordRestartRecoveryJournal(file, held)
+		})
 		if err != nil {
 			return fmt.Errorf("recording deferred restart recovery %q: %w", held.DeferID, err)
 		}
@@ -534,10 +659,6 @@ func validateMCPDeferSurface(surface string, cfg *config.Config) error {
 // ErrMCPResponseSecurityFinding is returned when pipelock mcp scan detects an
 // MCP response security finding.
 var ErrMCPResponseSecurityFinding = errors.New("MCP response security finding detected")
-
-// ErrInjectionDetected is kept for compatibility. Deprecated: use
-// ErrMCPResponseSecurityFinding.
-var ErrInjectionDetected = ErrMCPResponseSecurityFinding
 
 // ErrMCPScanMalformedInput is returned when pipelock mcp scan could not fully
 // inspect a line. It carries the exit code this binary reserves for bad input
@@ -601,7 +722,7 @@ func mcpCmdWithAuditLoggerFactory(newAuditLogger mcpAuditLoggerFactory) *cobra.C
 	cmd := &cobra.Command{
 		Use:   "mcp",
 		Short: "MCP (Model Context Protocol) security scanning",
-		Long: `Scan MCP JSON-RPC 2.0 responses for prompt injection and inbound generic credentials before they reach the agent.
+		Long: `Scan MCP JSON-RPC 2.0 responses for inbound generic credentials, and any wording rules that are on, before they reach the agent.
 
 Examples:
   mcp-server | pipelock mcp scan
@@ -621,18 +742,20 @@ func mcpScanCmd() *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:   "scan",
-		Short: "Scan MCP responses from stdin for prompt injection and inbound credentials",
+		Short: "Scan MCP responses from stdin for inbound credentials and wording rules that are on",
 		Long: `Reads newline-delimited MCP JSON-RPC 2.0 responses from stdin and scans
-text content blocks for response prompt-injection patterns and generic inbound
-credential findings.
+text content blocks for generic inbound credentials, and for any wording rules
+that are on. The built-in prompt-injection wording rules are off by default.
 
 Inbound DLP scanning intentionally skips agent-owned environment and file-secret
 values: receiving those values in an MCP response is not an exfiltration event.
 For bidirectional MCP protection, use pipelock mcp proxy: responses are scanned
-before forwarding, and requests are scanned for DLP leaks and injection in tool
-arguments.
+before forwarding, and requests are scanned for DLP leaks. Tool arguments are
+checked for injection phrases only when a phrase rule is on.
 
-Exit code 0 only if every response was scanned and all were clean, 1 if any
+Exit code 0 only if every response was scanned by the checks that are on and all
+were clean (the wording check is off with prompt_injection_detection.enabled:
+false), 1 if any
 response security finding (prompt injection, generic inbound credential, or
 tool-definition poisoning/drift) is detected, and 2 if any line could not be
 fully inspected and was therefore not verified clean - including a tools/list
@@ -640,8 +763,8 @@ response scanned while mcp_tool_scanning is explicitly disabled by config; a
 verdict never reports clean:true over content it did not inspect. A finding
 outranks an inspection failure. A strict-mode rule-bundle integrity refusal
 also exits with code 1 before stdin is read and produces no response verdict.
-Scanning covers response injection, inbound
-DLP, and (auto-enabled by default, like the proxy) tool-definition scanning
+Scanning covers inbound DLP, phrases when a
+wording rule is on, and (auto-enabled by default, like the proxy) tool-definition scanning
 for tools/list responses. It does not include tool call policy or request-side
 input scanning, because scan only ever sees one side of the conversation: the
 response stream on stdin, never the paired request. Numeric JSON leaves are
@@ -693,6 +816,13 @@ Examples:
 			defer sc.Close()
 			announcePromptInjectionPolicy(cfg, nil, cmd.ErrOrStderr())
 			wirePromptInjectionStderr(sc, cmd.ErrOrStderr())
+			if cfg.PromptInjectionNotice() == "" && sc.PromptInjectionMode() == config.ActionAllow {
+				if cfg.MCPToolScanning.Enabled && len(bundleResult.ToolPoison) > 0 {
+					_, _ = fmt.Fprintln(cmd.ErrOrStderr(), mcpScanToolWordingOnly)
+				} else {
+					_, _ = fmt.Fprintln(cmd.ErrOrStderr(), mcpScanNoWordingRules)
+				}
+			}
 
 			// A nil toolCfg tells ScanStreamResult the operator explicitly
 			// disabled mcp_tool_scanning (RuntimeMCPScan auto-enables it
@@ -741,6 +871,12 @@ Examples:
 	return cmd
 }
 
+// mcpScanNoWordingRules keeps a clean text verdict from implying a phrase check.
+const mcpScanNoWordingRules = "pipelock: no wording rule is on, so prompt-injection phrases weren't checked"
+
+// mcpScanToolWordingOnly covers an installed bundle with only tool rules.
+const mcpScanToolWordingOnly = "pipelock: only tool definitions are checked for phrases, by rules from installed bundles; no wording rule reads other text"
+
 const mcpRequestAuditModeWarning = "pipelock: some configured MCP request block and ask actions are observed; other checks, floors, limits, redirect, defer and responses still apply"
 
 func warnMCPRequestAuditMode(w io.Writer, cfg *config.Config) {
@@ -759,9 +895,14 @@ func mcpProxyCmdWithAuditLoggerFactory(newAuditLogger mcpAuditLoggerFactory) *co
 }
 
 func mcpProxyCmdWithListenerTimeout(newAuditLogger mcpAuditLoggerFactory, listenerShutdownTimeout time.Duration) *cobra.Command {
+	return mcpProxyCmdWithReceiptWriter(newAuditLogger, listenerShutdownTimeout, openRuntimeReceiptV3)
+}
+
+func mcpProxyCmdWithReceiptWriter(newAuditLogger mcpAuditLoggerFactory, listenerShutdownTimeout time.Duration, openReceipt runtimeReceiptV3Opener) *cobra.Command {
 	var configFile string
 	var upstreamURL string
 	var listenAddr string
+	var metricsListen string
 	var envVars []string
 	var envCarriers []string
 	var envUnset []string
@@ -775,6 +916,7 @@ func mcpProxyCmdWithListenerTimeout(newAuditLogger mcpAuditLoggerFactory, listen
 	var adaptiveResetAuthorityPublicKeyFile string
 	var adaptiveResetTarget string
 	var sandboxEnabled bool
+	var childProxy bool
 	var sandboxStrict bool
 	var sandboxBestEffort bool
 	var sandboxBestEffortReason string
@@ -788,14 +930,14 @@ func mcpProxyCmdWithListenerTimeout(newAuditLogger mcpAuditLoggerFactory, listen
 
 	cmd := &cobra.Command{
 		Use:   "proxy [flags] [-- COMMAND [ARGS...]]",
-		Short: "Proxy an MCP server, scanning responses for prompt injection",
+		Short: "Proxy an MCP server, scanning requests and responses",
 		Long: `Launches an MCP server subprocess and proxies its stdio transport with
 bidirectional scanning:
 
-  - Responses (server->client) are scanned for prompt injection before forwarding.
-  - Requests (client->server) are scanned for DLP leaks and injection in tool arguments.
+  - Responses (server->client) are scanned for credentials, and for any wording rules that are on.
+  - Requests (client->server) are scanned for secret leaks, and for any wording rules that are on.
 
-Response action is controlled by response_scanning.action (warn/block/strip/ask).
+Response action is controlled by response_scanning.action (warn/block/strip; legacy ask is deprecated and fails closed as block).
 Request action is controlled by mcp_input_scanning.action (warn/block).
 
 Input scanning is auto-enabled unless explicitly configured in your config file.
@@ -852,10 +994,15 @@ Key-free evidence capture:
   'pipelock run --capture-output'. Captured tool arguments are DLP-redacted
   unless flight_recorder.redact is set to false.`,
 		RunE: func(cmd *cobra.Command, args []string) (runErr error) {
+			// Background diagnostics and transport logs share this writer.
+			cmd.SetErr(&stderrSyncWriter{w: cmd.ErrOrStderr()})
 			dashIdx := cmd.ArgsLenAtDash()
 			hasSubprocess := dashIdx >= 0 && dashIdx < len(args)
 			hasUpstream := upstreamURL != ""
 			hasListen := listenAddr != ""
+			if childProxy && (!hasSubprocess || hasUpstream || hasListen) {
+				return errors.New("--child-proxy requires a local subprocess command after --")
+			}
 			if serverName != "" {
 				if err := config.ValidateMCPServerName(serverName, "--server-name"); err != nil {
 					return err
@@ -882,6 +1029,9 @@ Key-free evidence capture:
 			}
 			if !hasUpstream && !hasSubprocess {
 				return errors.New("specify --upstream URL or -- COMMAND [ARGS...]")
+			}
+			if !hasListen {
+				defer limitStdioProxyCPUs()()
 			}
 			// Headers and child-environment overrides are resolved once here and
 			// reused by the transport, so the server binding covers exactly
@@ -922,6 +1072,9 @@ Key-free evidence capture:
 			// --listen is refused instead of silently ignored.
 			sandboxIntent := sandboxEnabled || sandboxStrict || sandboxBestEffort ||
 				cmd.Flags().Changed("sandbox-best-effort-reason") || cmd.Flags().Changed("sandbox-best-effort-expiry")
+			if childProxy && (sandboxIntent || cmd.Flags().Changed("workspace")) {
+				return errors.New("--child-proxy cannot be combined with sandbox options")
+			}
 			if sandboxIntent && hasListen {
 				return errors.New("--sandbox cannot be used with --listen (cannot sandbox a remote server)")
 			}
@@ -941,9 +1094,6 @@ Key-free evidence capture:
 			if err != nil {
 				return err
 			}
-			if err := validateMCPListenerBoundary(listenAddr, listenerAuthToken, listenerAllowUnauthenticated); err != nil {
-				return err
-			}
 			// Reject sandbox CLI flag with remote modes.
 			if sandboxEnabled {
 				if hasUpstream {
@@ -955,12 +1105,13 @@ Key-free evidence capture:
 			}
 
 			// Validate upstream URL scheme.
-			var isWSUpstream bool
+			var isWSUpstream, upstreamHasUserinfo bool
 			if hasUpstream {
 				u, err := url.Parse(upstreamURL)
 				if err != nil || u.Host == "" {
 					return fmt.Errorf("invalid upstream URL %q: must include a scheme and host", RedactEndpoint(upstreamURL))
 				}
+				upstreamHasUserinfo = u.User != nil
 				switch u.Scheme {
 				case schemeHTTP, schemeHTTPS:
 					// HTTP transport.
@@ -973,6 +1124,35 @@ Key-free evidence capture:
 
 			cfg, err := cliutil.LoadConfigOrDefault(configFile)
 			if err != nil {
+				return err
+			}
+			if cmd.Flags().Changed("metrics-listen") {
+				if err := validateMCPMetricsListen(metricsListen, listenAddr, hasListen, cfg.KillSwitch.APIListen); err != nil {
+					return fmt.Errorf("validate --metrics-listen: %w", err)
+				}
+				// Store the trimmed value validation accepted; a blank flag disables the listener.
+				cfg.MetricsListen = strings.TrimSpace(metricsListen)
+			}
+			if cfg.UsesManagedMetrics() {
+				return errors.New("standalone MCP proxies cannot enforce containment.metrics_exposure. Keep the managed config unchanged. Use --metrics-listen= to run this proxy without a metrics listener or select a separate config without metrics_listen")
+			}
+			if cfg.MCPDoor.Enabled {
+				if !hasListen {
+					return errors.New("mcp_door requires mcp proxy --listen")
+				}
+				if listenerAuthTokenFile != "" || listenerAllowUnauthenticated {
+					return errors.New("mcp_door cannot be combined with listener auth token or unauthenticated flags")
+				}
+				for _, name := range []string{"Authorization", "Proxy-Authorization"} {
+					if len(upstreamHeaders.Values(name)) > 0 {
+						return fmt.Errorf("mcp_door cannot be combined with static upstream %s (remove it from --header, --header-file, or --header-carrier)", name)
+					}
+				}
+				// net/http turns upstream URL userinfo into Basic Authorization.
+				if upstreamHasUserinfo {
+					return errors.New("mcp_door cannot be combined with static upstream Authorization from URL credentials (remove user information from --upstream)")
+				}
+			} else if err := validateMCPListenerBoundary(listenAddr, listenerAuthToken, listenerAllowUnauthenticated); err != nil {
 				return err
 			}
 			if err := cfg.ResolveRuntimeCredentials(); err != nil {
@@ -991,7 +1171,11 @@ Key-free evidence capture:
 				bootSC.Close()
 				return fmt.Errorf("edition init: %w", edErr)
 			}
-			defer ed.Close()
+			defer func() {
+				if ed != nil {
+					ed.Close()
+				}
+			}()
 
 			// Resolve agent: known name -> that profile, unknown -> error, empty -> _default.
 			resolved, found := ed.LookupProfile(agentName)
@@ -1001,12 +1185,44 @@ Key-free evidence capture:
 					_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "WARNING: agent profile %q exists but license has expired; using default profile\n", agentName)
 				} else {
 					bootSC.Close()
+					switch disabledProfileReason(cfg, agentName, known) {
+					case profileLicenseUnavailable:
+						return fmt.Errorf("agent profile %q is configured but disabled by the license check: %s", agentName, config.LicenseDisabledProfileRefusal)
+					case profileBuildUnsupported:
+						return fmt.Errorf("agent profile %q is configured but this build does not support agent profiles", agentName)
+					}
 					return fmt.Errorf("unknown agent profile %q", agentName)
 				}
 			}
 			dowAgentName := resolvedMCPDoWAgentName(agentName, resolved.Name, found)
 			cfg = resolved.Config
 			bootSC.Close() // done with bootstrap scanner
+			if !childProxy {
+				// Only the child proxy uses the edition's scanners and budgets. Holding
+				// them would keep a second set of scanner tables for the whole run.
+				ed.Close()
+				ed = nil
+				resolved = &edition.ResolvedAgent{Name: resolved.Name, Config: resolved.Config}
+			}
+			// Refuse unsupported transports before opening or recovering evidence.
+			surface := deferred.SurfaceMCPStdio
+			switch {
+			case hasListen:
+				surface = deferred.SurfaceMCPHTTPListener
+			case isWSUpstream:
+				surface = deferred.SurfaceMCPWS
+			case hasUpstream:
+				surface = deferred.SurfaceMCPHTTPUpstream
+			}
+			if err := validateMCPDeferSurface(surface, cfg); err != nil {
+				return err
+			}
+			// Checked after resolution: only the resolved profile knows whether
+			// this launch is sandboxed (default_agent_identity, --agent, or a
+			// profile override of the global setting).
+			if childProxy && cfg.Sandbox.Enabled {
+				return errors.New("--child-proxy cannot be combined with a configured sandbox")
+			}
 			if err := ackKeyWithheldFromChild(cfg.MCPToolScanning.AcknowledgmentKey, extraEnv); err != nil {
 				return err
 			}
@@ -1096,7 +1312,6 @@ Key-free evidence capture:
 				return fmt.Errorf("create MCP audit logger: %w", err)
 			}
 			defer auditLogger.Close()
-			wirePromptInjectionAudit(sc, auditLogger)
 			announcePromptInjectionPolicy(cfg, auditLogger, cmd.ErrOrStderr())
 			upstreamDialContext := verifiedDialContext(
 				mcp.NewMetadataSafeDialContext(func() *scanner.Scanner { return sc }),
@@ -1105,12 +1320,6 @@ Key-free evidence capture:
 			)
 
 			ks := killswitch.New(cfg)
-
-			var approver *hitl.Approver
-			if needsHITLApprover(cfg) {
-				approver = newRuntimeApprover(cfg)
-				defer approver.Close()
-			}
 
 			inputCfg := &mcp.InputScanConfig{
 				Enabled:                cfg.MCPInputScanning.Enabled,
@@ -1202,6 +1411,12 @@ Key-free evidence capture:
 				return emitErr
 			}
 			defer func() { _ = mcpEmitter.Close() }()
+			// Derive the protocol logger after installing the audit sinks.
+			// The HTTP bridge uses the root logger and verifies its own
+			// credential independently of the MCP launch.
+			launch := edition.LaunchAttribution(agentName, resolved)
+			protocolLogger := auditLogger.WithAttribution(launch)
+			wirePromptInjectionAudit(sc, protocolLogger)
 
 			// Build CEE deps when cross-request detection is enabled.
 			var cee *mcp.CEEDeps
@@ -1209,14 +1424,15 @@ Key-free evidence capture:
 				cee = mcp.NewCEEDeps(cfg.CrossRequestDetection, mcpMetrics)
 			}
 
-			// The session store remains optional.
+			// Taint history needs a store even when behavioral profiling is off.
 			var store session.Store
+			var operatorSessions atomic.Pointer[proxy.SessionManager]
 			var baselineChecker session.BaselineChecker
 			var adaptiveCfg *config.AdaptiveEnforcement
 			if cfg.AdaptiveEnforcement.Enabled {
 				adaptiveCfg = &cfg.AdaptiveEnforcement
 			}
-			if cfg.SessionProfiling.Enabled {
+			if cfg.SessionProfiling.Enabled || cfg.Taint.Enabled {
 				// Reuse the registry created above rather than replacing it: the
 				// denial-of-wallet and transport counters are already wired to
 				// that instance, and a second registry here would drop them.
@@ -1229,6 +1445,11 @@ Key-free evidence capture:
 				}
 				defer sm.Close()
 				store = sm.AsStore()
+				// The operator task API remains opt-in through profiling. A
+				// taint-only store must not bind a shared operator address.
+				if cfg.SessionProfiling.Enabled {
+					operatorSessions.Store(sm)
+				}
 				baselineChecker = sm
 			}
 			// Denial-of-wallet tracking: _default budget is free tier (always
@@ -1240,9 +1461,53 @@ Key-free evidence capture:
 			// named agents are configured.
 			dowWiring := buildMCPDoWWiring(cfg, dowAgentName)
 
+			useV3 := false
+			if !cfg.FlightRecorder.Enabled || strings.TrimSpace(cfg.FlightRecorder.Dir) == "" {
+				var err error
+				useV3, err = receiptV3Selected(cfg)
+				if err != nil {
+					return err
+				}
+			}
+			heartbeatCtx, heartbeatCancel := context.WithCancel(cmd.Context())
+			defer heartbeatCancel()
+			startReturningIdleMemory(heartbeatCtx)
+			var heartbeatErrMu sync.Mutex
+			var heartbeatErr error
+			var groupFailureErr error
+			setRequiredHeartbeatErr := func(err error) {
+				if err == nil || !cfg.FlightRecorder.RequireReceipts {
+					return
+				}
+				heartbeatErrMu.Lock()
+				if heartbeatErr == nil {
+					heartbeatErr = err
+				}
+				heartbeatErrMu.Unlock()
+				heartbeatCancel()
+			}
+			requiredHeartbeatErr := func() error {
+				heartbeatErrMu.Lock()
+				defer heartbeatErrMu.Unlock()
+				if groupFailureErr != nil {
+					return fmt.Errorf("flight_recorder.require_receipts is enabled but receipt group emission failed: %w", groupFailureErr)
+				}
+				if heartbeatErr == nil {
+					return nil
+				}
+				if useV3 {
+					return fmt.Errorf("flight_recorder.require_receipts is enabled but receipt stream recovery failed: %w", heartbeatErr)
+				}
+				return fmt.Errorf("flight_recorder.require_receipts is enabled but receipt heartbeat emission failed: %w", heartbeatErr)
+			}
+			var receiptWriter *v3.StreamWriter
+			var evidence *mcpEgressEvidenceManager
+			evidenceFailed := false
 			var receiptEmitter *receipt.Emitter
 			var v2ReceiptEmitter *proxydecision.Emitter
 			var receiptGroup *mcp.MCPReceiptGroup
+			var rec *recorder.Recorder
+			var recPrivKey ed25519.PrivateKey
 			if cfg.FlightRecorder.Enabled {
 				recCfg := recorder.Config{
 					Enabled:            cfg.FlightRecorder.Enabled,
@@ -1257,7 +1522,6 @@ Key-free evidence capture:
 					EscrowPublicKey:    cfg.FlightRecorder.EscrowPublicKey,
 				}
 
-				var recPrivKey ed25519.PrivateKey
 				if cfg.FlightRecorder.SigningKeyPath != "" {
 					k, kErr := signing.LoadPrivateKeyFile(cfg.FlightRecorder.SigningKeyPath)
 					if kErr != nil {
@@ -1268,14 +1532,45 @@ Key-free evidence capture:
 
 				// The recorder owns this scanner generation as its receipt
 				// detector for its whole lifetime (see recorder.NewWithScanner).
-				rec, recErr := recorder.NewWithScanner(recCfg, sc, recPrivKey)
-				if recErr != nil {
-					return fmt.Errorf("creating flight recorder: %w", recErr)
+				var recErr error
+				if strings.TrimSpace(recCfg.Dir) != "" {
+					rec, useV3, recErr = openRuntimeRecorder(cfg, recCfg, sc, recPrivKey)
+				} else {
+					rec, recErr = recorder.NewWithScanner(recCfg, sc, recPrivKey)
+					if recErr != nil {
+						recErr = fmt.Errorf("creating flight recorder: %w", recErr)
+					}
 				}
-				runFlightRecorderExpiryOnce(rec, cmd.ErrOrStderr(), defaultExpire)
+				if recErr != nil {
+					return recErr
+				}
 				defer func() { _ = rec.Close() }()
+			}
+
+			// Check ownership after resolving the recorder format, before opening
+			// a signed session. Replay still needs the live receipt emitters below.
+			var deferManager *deferred.Manager
+			var journal *legacyDeferJournal
+			if cfg.FlightRecorder.Enabled && useV3 {
+				// Opening the stream recovers v3 holds.
+				deferManager = buildDeferManagerWithJournal(cfg, cmd.ErrOrStderr(), "")
+			} else {
+				deferManager = buildDeferManager(cfg, cmd.ErrOrStderr())
+				journal, err = lockLegacyDeferJournal(cfg, deferManager)
+				if err != nil {
+					return err
+				}
+				defer func() { _ = journal.close() }()
+			}
+			if cfg.FlightRecorder.Enabled {
+				runFlightRecorderExpiryOnce(rec, cmd.ErrOrStderr(), defaultStartupExpire)
 				var runSession string
-				if cfg.FlightRecorder.ReceiptChainCount() == 1 {
+				if !useV3 && cfg.FlightRecorder.ReceiptChainCount() == 1 {
+					if len(recPrivKey) != 0 {
+						if err := verifyPredecessorAEL(rec, verification.Options{Context: cmd.Context()}, cmd.ErrOrStderr()); err != nil {
+							return err
+						}
+					}
 					var sessErr error
 					runSession, sessErr = acquireRunSession(rec)
 					if sessErr != nil {
@@ -1284,7 +1579,7 @@ Key-free evidence capture:
 				}
 				retentionCtx, retentionCancel := context.WithCancel(cmd.Context())
 				var retentionWG sync.WaitGroup
-				startFlightRecorderRetention(retentionCtx, &retentionWG, rec, cmd.ErrOrStderr(), defaultFlightRecorderRetentionInterval, defaultExpire)
+				startFlightRecorderRetention(retentionCtx, &retentionWG, rec, cmd.ErrOrStderr(), defaultFlightRecorderRetentionInterval, nil)
 				defer func() {
 					retentionCancel()
 					retentionWG.Wait()
@@ -1323,18 +1618,44 @@ Key-free evidence capture:
 					Session:             runSession,
 				}
 				cmd.PrintErrf("  Recorder: %s (flight recorder enabled)\n", cfg.FlightRecorder.Dir)
-				printFlightRecorderEvidenceWarning(cmd.ErrOrStderr(), cfg.FlightRecorder.Dir, cfg.FlightRecorder.RetentionDays)
-				if cfg.FlightRecorder.ReceiptChainCount() > 1 {
+				printFlightRecorderEvidenceWarning(cmd.ErrOrStderr(), rec.Dir(), cfg.FlightRecorder.RetentionDays)
+				if useV3 {
+					surfaces := []string{surface}
+					if surface == deferred.SurfaceMCPStdio && (childProxy || (runtime.GOOS == "linux" && (sandboxIntent || cfg.Sandbox.Enabled))) {
+						surfaces = append(surfaces, "connect", "forward")
+						if cfg.TLSInterception.Enabled {
+							surfaces = append(surfaces, "intercept")
+						}
+					}
+					receiptWriter, err = openReceipt(heartbeatCtx, cfg, recPrivKey, rec, postureResult,
+						runtimeReceiptStreamOptions{
+							surfaces:           surfaces,
+							onFatalError:       setRequiredHeartbeatErr,
+							onDelayedSyncError: func(err error) { logDelayedReceiptSync(auditLogger, err) },
+						})
+					if err != nil {
+						return fmt.Errorf("open v3 receipt writer: %w", err)
+					}
+					if receiptWriter != nil {
+						defer func() {
+							heartbeatCancel()
+							if closeErr := finishReceiptV3(context.WithoutCancel(cmd.Context()), receiptWriter, errors.Is(runErr, httpstream.ErrShutdownIncomplete)); closeErr != nil {
+								runErr = errors.Join(runErr, fmt.Errorf("close v3 receipt writer: %w", closeErr))
+							}
+						}()
+						cmd.PrintErrln("  Receipts: v3 stream opened")
+					}
+				} else if cfg.FlightRecorder.ReceiptChainCount() > 1 {
 					var groupErr error
 					receiptGroup, groupErr = buildMCPReceiptGroup(template, cfg.FlightRecorder.ReceiptChainCount())
 					if groupErr != nil {
-						return groupErr
+						return withNativePredecessorRestartHint(groupErr)
 					}
 					opening, _ := receiptGroup.Shards.Opening()
 					receiptEmitter = receiptGroup.Shards.ProcessEmitter()
 					v2ReceiptEmitter = receiptGroup.V2[opening.ProcessShardIndex]
 					cmd.PrintErrf("  Receipts: %d signed chains enabled\n", opening.ShardCount)
-				} else {
+				} else if !rec.IsNop() {
 					receiptEmitter = receipt.NewEmitter(template)
 
 					// Loud, one-time startup signal when the chain could not be
@@ -1376,6 +1697,45 @@ Key-free evidence capture:
 						cmd.PrintErrf("  Receipts: disabled — set flight_recorder.signing_key_path to enable signed action receipts\n")
 					}
 				}
+				if len(recPrivKey) != 0 {
+					mode := mcpEvidenceMode(upstreamURL, hasListen, isWSUpstream)
+					mgr, initErr := newMCPEgressEvidenceManagerWithRecDir(cfg, recPrivKey, sc, mcpMetrics, mode, upstreamURL, useV3, rec.Dir())
+					if initErr != nil {
+						if cfg.FlightRecorder.RequireReceipts {
+							return fmt.Errorf("required MCP egress evidence: %w", initErr)
+						}
+						cmd.PrintErrf("  MCP egress evidence unavailable: %v\n", initErr)
+						evidenceFailed = true
+					} else {
+						evidence = mgr
+						evidence.faultW = cmd.ErrOrStderr()
+						// Standalone MCP has no server evidence-health monitor. Probe
+						// the primary recorder directly alongside the dedicated writer.
+						evidence.healthCheckFn = func() bool { return !rec.DurabilityFailed() && !mcpMetrics.RecorderFaultObserved() }
+					}
+				}
+			}
+			if evidence == nil {
+				mode := mcpEvidenceMode(upstreamURL, hasListen, isWSUpstream)
+				mcpMetrics.SetEgressEvidenceStatsFunc(func() (metrics.EgressEvidenceStats, bool) {
+					return metrics.EgressEvidenceStats{Scope: string(mode), CurrentRun: unrecordedEgressRun(evidenceFailed)}, true
+				})
+			}
+			if evidence != nil {
+				sampleCtx, stopSampling := context.WithCancel(heartbeatCtx)
+				var samples sync.WaitGroup
+				evidence.Start(sampleCtx, &samples)
+				defer func() {
+					stopSampling()
+					samples.Wait()
+					if closeErr := evidence.Close(runErr != nil); closeErr != nil {
+						if cfg.FlightRecorder.RequireReceipts {
+							runErr = errors.Join(runErr, closeErr)
+						} else {
+							cmd.PrintErrf("  MCP egress evidence close: %v\n", closeErr)
+						}
+					}
+				}()
 			}
 			// require_receipts escalates a missing receipt to a block. With no
 			// live signed emitter (recorder disabled, no dir, or no signing
@@ -1383,11 +1743,19 @@ Key-free evidence capture:
 			// receipt_emission_failed - a silent, total block. Refuse to start
 			// so the misconfiguration surfaces here, not as an all-blocked
 			// proxy at runtime.
-			if cfg.FlightRecorder.RequireReceipts && !receiptEmitterReady(receiptEmitter) {
+			if cfg.FlightRecorder.RequireReceipts && useV3 && receiptWriter == nil {
+				return errors.New("flight_recorder.require_receipts is enabled but no v3 receipt writer is active")
+			}
+			if cfg.FlightRecorder.RequireReceipts && !useV3 && !receiptEmitterReady(receiptEmitter) {
 				return fmt.Errorf("flight_recorder.require_receipts is enabled but no healthy signed receipt emitter is active: set flight_recorder.enabled, flight_recorder.dir, and flight_recorder.signing_key_path (run 'pipelock init'), fix any receipt-chain resume error, or disable require_receipts")
 			}
-			heartbeatCtx, heartbeatCancel := context.WithCancel(cmd.Context())
-			defer heartbeatCancel()
+			capacity := receiptEmitter.NativeCapacity()
+			var capacityWG sync.WaitGroup
+			watchNativeCapacity(heartbeatCtx, &capacityWG, capacity, heartbeatCancel, cmd.ErrOrStderr())
+			defer func() {
+				heartbeatCancel()
+				capacityWG.Wait()
+			}()
 			var mcpLn net.Listener
 			if hasListen {
 				mcpLn, err = (&net.ListenConfig{}).Listen(heartbeatCtx, "tcp", listenAddr)
@@ -1408,31 +1776,6 @@ Key-free evidence capture:
 				return metricsErr
 			}
 			defer stopMetrics()
-			var heartbeatErrMu sync.Mutex
-			var heartbeatErr error
-			var groupFailureErr error
-			setRequiredHeartbeatErr := func(err error) {
-				if err == nil {
-					return
-				}
-				heartbeatErrMu.Lock()
-				if heartbeatErr == nil {
-					heartbeatErr = err
-				}
-				heartbeatErrMu.Unlock()
-				heartbeatCancel()
-			}
-			requiredHeartbeatErr := func() error {
-				heartbeatErrMu.Lock()
-				defer heartbeatErrMu.Unlock()
-				if groupFailureErr != nil {
-					return fmt.Errorf("flight_recorder.require_receipts is enabled but receipt group emission failed: %w", groupFailureErr)
-				}
-				if heartbeatErr == nil {
-					return nil
-				}
-				return fmt.Errorf("flight_recorder.require_receipts is enabled but receipt heartbeat emission failed: %w", heartbeatErr)
-			}
 			if receiptGroup != nil {
 				receiptGroup.OnRequiredFailure = func(err error) {
 					heartbeatErrMu.Lock()
@@ -1463,13 +1806,18 @@ Key-free evidence capture:
 				)
 			}
 			defer func() {
+				select {
+				case <-capacity.Stopped():
+					runErr = errors.Join(runErr, capacity.StopError())
+				default:
+				}
 				stopReceiptLifecycle(runErr)
 				if failure := requiredHeartbeatErr(); failure != nil {
 					runErr = errors.Join(runErr, failure)
 				}
 			}()
 			sc.SetDLPWarnHook(func(ctx context.Context, patternName, severity string) {
-				emitDLPWarn(auditLogger, nil, receiptEmitter, ctx, patternName, severity)
+				emitDLPWarn(protocolLogger, nil, receiptEmitter, ctx, patternName, severity)
 			})
 
 			// Envelope emitter: create when mediation_envelope.enabled=true.
@@ -1540,14 +1888,25 @@ Key-free evidence capture:
 				policyAction = policyCfg.Action
 			}
 			a2aCardBaseline := mcp.NewCardBaseline(1000)
-			deferManager := buildDeferManager(cfg, cmd.ErrOrStderr())
-			if err := recoverDeferredActions(deferManager, deferJournalPath(cfg), mcp.MCPProxyOpts{
-				Scanner: sc, ReceiptEmitter: receiptEmitter, V2ReceiptEmitter: v2ReceiptEmitter,
-				ReceiptGroup: receiptGroup, PolicyHash: captureConfigHash,
-				AuditMode: !cfg.EnforceEnabled(),
-			}, cmd.ErrOrStderr()); err != nil {
+			if journal != nil {
+				if err := journal.recover(mcp.MCPProxyOpts{
+					Scanner: sc, ReceiptEmitter: receiptEmitter, V2ReceiptEmitter: v2ReceiptEmitter,
+					ReceiptGroup: receiptGroup, PolicyHash: captureConfigHash,
+					AuditMode: !cfg.EnforceEnabled(),
+				}, cmd.ErrOrStderr()); err != nil {
+					return err
+				}
+			}
+			stopOperatorAPI, operatorLn, err := startMCPOperatorAPIWithListener(heartbeatCtx, cfg, deferManager, auditLogger, cmd.ErrOrStderr(), &operatorSessions)
+			if err != nil {
+				if sentryClient != nil {
+					sentryClient.CaptureError(err)
+				}
 				return err
 			}
+			defer stopOperatorAPI()
+			taskOperatorAPI := cfg.KillSwitch.APIListen != "" && operatorSessions.Load() != nil
+			deferOperatorAPI := cfg.KillSwitch.APIListen != "" && deferManager != nil && deferManager.Enabled()
 			if hasUpstream {
 				if len(envVars) > 0 {
 					_, _ = fmt.Fprintln(cmd.ErrOrStderr(), "warning: --env is ignored in HTTP transport mode (no child process)")
@@ -1570,15 +1929,24 @@ Key-free evidence capture:
 					return err
 				}
 				if hasListen {
-					if err := validateMCPDeferSurface(deferred.SurfaceMCPHTTPListener, cfg); err != nil {
-						return err
-					}
 					// Wrap static adaptiveCfg in a function to satisfy the
 					// AdaptiveConfigFunc signature. Short-lived: no hot-reload concern.
 					adaptiveFn := mcp.AdaptiveConfigFunc(func() *config.AdaptiveEnforcement {
 						return adaptiveCfg
 					})
+					doorVerifier, doorErr := door.New(door.Options{
+						Config:      cfg.MCPDoor,
+						DialContext: mcp.NewMetadataSafeDialContext(func() *scanner.Scanner { return sc }),
+					})
+					if doorErr != nil {
+						return doorErr
+					}
+					if doorVerifier != nil {
+						defer doorVerifier.Close()
+					}
 					listenerOpts := mcp.MCPProxyOpts{
+						TaskOperatorAPI:              taskOperatorAPI,
+						ListenerDoor:                 doorVerifier,
 						ListenerBearerToken:          listenerAuthToken,
 						ListenerAllowedOrigins:       listenerAllowedOrigins,
 						ListenerAllowUnauthenticated: listenerAllowUnauthenticated,
@@ -1586,8 +1954,8 @@ Key-free evidence capture:
 							return cfg.MCPSessionBinding.ListenerRequireStateToken
 						},
 						UpstreamHeaders: extraHeaders,
-						Scanner:         sc, Approver: approver, AuditMode: !cfg.EnforceEnabled(),
-						AuditLogger: auditLogger, CorrelationHeader: cfg.Emit.CorrelationHeader,
+						Scanner:         sc, AuditMode: !cfg.EnforceEnabled(),
+						AuditLogger: protocolLogger, CorrelationHeader: cfg.Emit.CorrelationHeader,
 						InputCfg: inputCfg, RequestBodyCfg: &cfg.RequestBodyScanning,
 						ToolCfg: toolCfg, PolicyCfg: policyCfg,
 						KillSwitch: ks, ChainMatcher: chainMatcher,
@@ -1620,10 +1988,18 @@ Key-free evidence capture:
 						return mcp.ServerIdentity{Name: launchIdentity.Name, PolicyName: launchIdentity.ArmingName, Binding: serverBinding, BindingMode: launchIdentity.BindingMode, Revision: launchIdentity.Revision}
 					})
 					listenerOpts = mcpReceiptParityOpts(listenerOpts, receiptEmitter, v2ReceiptEmitter, captureConfigHash, cfg.FlightRecorder.RequireReceipts)
+					evidence.attach(&listenerOpts)
+					listenerOpts = listenerOpts.WithV3ReceiptWriter(receiptWriter)
 					listenerOpts.ReceiptGroup = receiptGroup
-					respAction, respTrust, respServer := mcpResponseLogFields(listenerOpts)
-					_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "pipelock: MCP reverse proxy %s -> %s (response=%s, trust=%s, server=%s, input=%s, tools=%s, policy=%s)\n",
-						listenAddr, RedactEndpoint(upstreamURL), respAction, respTrust, respServer, inputAction, toolAction, policyAction)
+					_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "pipelock: MCP reverse proxy %s -> %s (%s, input=%s, tools=%s, policy=%s)\n",
+						listenAddr, RedactEndpoint(upstreamURL), formatMCPResponseLogFields(listenerOpts), inputAction, toolAction, policyAction)
+					listenerAuthConfigured := (doorVerifier != nil && len(cfg.MCPDoor.Enrollments) > 0) || listenerAuthToken != ""
+					emitApprovalReachabilityNotices(cmd.ErrOrStderr(), "pipelock: approvals: ", cfg, config.ApprovalReachabilityContext{
+						RuntimeSurface:            "mcp_http_listener",
+						MCPTaskAPIConfigured:      &taskOperatorAPI,
+						MCPDeferAPIConfigured:     &deferOperatorAPI,
+						MCPListenerAuthConfigured: &listenerAuthConfigured,
+					})
 					listenerOpts.ListenerShutdownTimeout = listenerShutdownTimeout
 					if err := mcp.RunHTTPListenerProxy(ctx, mcpLn, upstreamURL, cmd.ErrOrStderr(), listenerOpts); err != nil {
 						if heartbeatErr := requiredHeartbeatErr(); heartbeatErr != nil {
@@ -1642,12 +2018,10 @@ Key-free evidence capture:
 
 				// Stdio-to-WebSocket mode: --upstream ws:// or wss://.
 				if isWSUpstream {
-					if err := validateMCPDeferSurface(deferred.SurfaceMCPWS, cfg); err != nil {
-						return err
-					}
 					wsOpts := mcp.MCPProxyOpts{
-						Scanner: sc, Approver: approver, AuditMode: !cfg.EnforceEnabled(),
-						AuditLogger: auditLogger,
+						TaskOperatorAPI: taskOperatorAPI,
+						Scanner:         sc, AuditMode: !cfg.EnforceEnabled(),
+						AuditLogger: protocolLogger,
 						InputCfg:    inputCfg, ToolCfg: toolCfg, PolicyCfg: policyCfg,
 						KillSwitch: ks, ChainMatcher: chainMatcher,
 						CEE: cee, Store: store, Baseline: baselineChecker,
@@ -1674,10 +2048,16 @@ Key-free evidence capture:
 					applyMCPResponseSuppressOpts(&wsOpts, cfg, launchIdentity)
 					wsOpts.ServerBinding = serverBinding
 					wsOpts = mcpReceiptParityOpts(wsOpts, receiptEmitter, v2ReceiptEmitter, captureConfigHash, cfg.FlightRecorder.RequireReceipts)
+					evidence.attach(&wsOpts)
+					wsOpts = wsOpts.WithV3ReceiptWriter(receiptWriter)
 					wsOpts.ReceiptGroup = receiptGroup
-					respAction, respTrust, respServer := mcpResponseLogFields(wsOpts)
-					_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "pipelock: proxying WS upstream %s (response=%s, trust=%s, server=%s, input=%s, tools=%s, policy=%s)\n",
-						RedactEndpoint(upstreamURL), respAction, respTrust, respServer, inputAction, toolAction, policyAction)
+					_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "pipelock: proxying WS upstream %s (%s, input=%s, tools=%s, policy=%s)\n",
+						RedactEndpoint(upstreamURL), formatMCPResponseLogFields(wsOpts), inputAction, toolAction, policyAction)
+					emitApprovalReachabilityNotices(cmd.ErrOrStderr(), "pipelock: approvals: ", cfg, config.ApprovalReachabilityContext{
+						RuntimeSurface:        "mcp_ws",
+						MCPTaskAPIConfigured:  &taskOperatorAPI,
+						MCPDeferAPIConfigured: &deferOperatorAPI,
+					})
 					if err := mcp.RunWSProxy(ctx, cmd.InOrStdin(), cmd.OutOrStdout(), cmd.ErrOrStderr(), upstreamURL, wsOpts); err != nil {
 						if heartbeatErr := requiredHeartbeatErr(); heartbeatErr != nil {
 							return heartbeatErr
@@ -1694,17 +2074,10 @@ Key-free evidence capture:
 				}
 
 				// Stdio-to-HTTP mode: --upstream only.
-				if err := validateMCPDeferSurface(deferred.SurfaceMCPHTTPUpstream, cfg); err != nil {
-					return err
-				}
-				stopDeferAPI, deferAPIErr := startDeferredOperatorAPIOrReport(ctx, cfg, deferManager, auditLogger, cmd.ErrOrStderr(), sentryClient)
-				if deferAPIErr != nil {
-					return deferAPIErr
-				}
-				defer stopDeferAPI()
 				httpOpts := mcp.MCPProxyOpts{
-					Scanner: sc, Approver: approver, AuditMode: !cfg.EnforceEnabled(),
-					AuditLogger: auditLogger,
+					TaskOperatorAPI: taskOperatorAPI,
+					Scanner:         sc, AuditMode: !cfg.EnforceEnabled(),
+					AuditLogger: protocolLogger,
 					InputCfg:    inputCfg, ToolCfg: toolCfg, PolicyCfg: policyCfg,
 					KillSwitch: ks, ChainMatcher: chainMatcher,
 					CEE: cee, Store: store, Baseline: baselineChecker,
@@ -1731,10 +2104,16 @@ Key-free evidence capture:
 				applyMCPResponseSuppressOpts(&httpOpts, cfg, launchIdentity)
 				httpOpts.ServerBinding = serverBinding
 				httpOpts = mcpReceiptParityOpts(httpOpts, receiptEmitter, v2ReceiptEmitter, captureConfigHash, cfg.FlightRecorder.RequireReceipts)
+				evidence.attach(&httpOpts)
+				httpOpts = httpOpts.WithV3ReceiptWriter(receiptWriter)
 				httpOpts.ReceiptGroup = receiptGroup
-				respAction, respTrust, respServer := mcpResponseLogFields(httpOpts)
-				_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "pipelock: proxying upstream %s (response=%s, trust=%s, server=%s, input=%s, tools=%s, policy=%s)\n",
-					RedactEndpoint(upstreamURL), respAction, respTrust, respServer, inputAction, toolAction, policyAction)
+				_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "pipelock: proxying upstream %s (%s, input=%s, tools=%s, policy=%s)\n",
+					RedactEndpoint(upstreamURL), formatMCPResponseLogFields(httpOpts), inputAction, toolAction, policyAction)
+				emitApprovalReachabilityNotices(cmd.ErrOrStderr(), "pipelock: approvals: ", cfg, config.ApprovalReachabilityContext{
+					RuntimeSurface:        "mcp_http_upstream",
+					MCPTaskAPIConfigured:  &taskOperatorAPI,
+					MCPDeferAPIConfigured: &deferOperatorAPI,
+				})
 				if err := mcp.RunHTTPProxy(ctx, cmd.InOrStdin(), cmd.OutOrStdout(), cmd.ErrOrStderr(), upstreamURL, extraHeaders, httpOpts); err != nil {
 					if heartbeatErr := requiredHeartbeatErr(); heartbeatErr != nil {
 						return heartbeatErr
@@ -1776,9 +2155,6 @@ Key-free evidence capture:
 
 			// Sandboxed MCP proxy: child in isolated namespace.
 			if useSandbox {
-				if err := validateMCPDeferSurface(deferred.SurfaceMCPStdio, cfg); err != nil {
-					return err
-				}
 				// File sentry is not yet integrated with sandbox mode.
 				// Warn explicitly so users don't lose coverage silently.
 				if cfg.FileSentry.Enabled {
@@ -1799,12 +2175,6 @@ Key-free evidence capture:
 
 				ctx, cancel := signal.NotifyContext(heartbeatCtx, syscall.SIGINT, syscall.SIGTERM)
 				defer cancel()
-
-				stopDeferAPI, deferAPIErr := startDeferredOperatorAPIOrReport(ctx, cfg, deferManager, auditLogger, cmd.ErrOrStderr(), sentryClient)
-				if deferAPIErr != nil {
-					return deferAPIErr
-				}
-				defer stopDeferAPI()
 
 				mcpStrict := sandboxStrict || cfg.Sandbox.Strict
 				if mcpStrict && (sandboxBestEffort || cfg.Sandbox.BestEffort) {
@@ -1866,37 +2236,10 @@ Key-free evidence capture:
 					reportBestEffortAdmission(cmd.ErrOrStderr())
 				}
 
-				closeBridge, bridgeErr := setupMCPSandboxBridge(mcpSandboxBridgeSetupOptions{
-					Context:          ctx,
-					Cancel:           cancel,
-					GOOS:             runtime.GOOS,
-					Config:           cfg,
-					KillSwitch:       ks,
-					AuditLogger:      auditLogger,
-					Metrics:          mcpMetrics,
-					MetricsBoundAddr: metricsBoundAddr,
-					ReceiptEmitter:   receiptEmitter,
-					V2ReceiptEmitter: v2ReceiptEmitter,
-					ReceiptGroup:     receiptGroup,
-					EnvelopeEmitter:  envEmitter,
-					Stderr:           cmd.ErrOrStderr(),
-					LaunchConfig:     &launchCfg,
-					StartBridge:      startMCPSandboxBridge,
-				})
-				if bridgeErr != nil {
-					return bridgeErr
-				}
-				defer closeBridge()
-
-				sandboxLaunch, sErr := sandbox.PrepareSandboxLaunch(launchCfg)
-				if sErr != nil {
-					return fmt.Errorf("sandbox prepare: %w", sErr)
-				}
-				sandboxLaunch.Cmd.Stderr = cmd.ErrOrStderr()
-
 				proxyOpts := mcp.MCPProxyOpts{
-					Scanner: sc, Approver: approver, AuditMode: !cfg.EnforceEnabled(),
-					AuditLogger: auditLogger,
+					TaskOperatorAPI: taskOperatorAPI,
+					Scanner:         sc, AuditMode: !cfg.EnforceEnabled(),
+					AuditLogger: protocolLogger,
 					InputCfg:    inputCfg, ToolCfg: toolCfg, PolicyCfg: policyCfg,
 					KillSwitch: ks, ChainMatcher: chainMatcher,
 					CEE: cee, Store: store, Baseline: baselineChecker,
@@ -1925,11 +2268,55 @@ Key-free evidence capture:
 				applyMCPResponseSuppressOpts(&proxyOpts, cfg, launchIdentity)
 				proxyOpts.ServerBinding = serverBinding
 				proxyOpts = mcpReceiptParityOpts(proxyOpts, receiptEmitter, v2ReceiptEmitter, captureConfigHash, cfg.FlightRecorder.RequireReceipts)
+				evidence.attach(&proxyOpts)
+				proxyOpts = proxyOpts.WithV3ReceiptWriter(receiptWriter)
 				proxyOpts.ReceiptGroup = receiptGroup
-				respAction, respTrust, respServer := mcpResponseLogFields(proxyOpts)
+				// Acquire the invocation before starting its egress bridge. Both
+				// transports retain this exact state until the child and bridge stop.
+				proxyOpts, releaseRecorder, acquireErr := mcp.AcquireSandboxRecorder(proxyOpts)
+				if acquireErr != nil {
+					return acquireErr
+				}
+				defer releaseRecorder()
+				closeBridge, bridgeErr := setupMCPSandboxBridge(mcpSandboxBridgeSetupOptions{
+					Rec:              proxyOpts.Rec,
+					Context:          ctx,
+					Cancel:           cancel,
+					GOOS:             runtime.GOOS,
+					Config:           cfg,
+					KillSwitch:       ks,
+					AuditLogger:      auditLogger,
+					Metrics:          mcpMetrics,
+					MetricsBoundAddr: metricsBoundAddr,
+					OperatorListener: operatorLn,
+					ReceiptWriter:    receiptWriter,
+					ReceiptEmitter:   receiptEmitter,
+					V2ReceiptEmitter: v2ReceiptEmitter,
+					ReceiptGroup:     receiptGroup,
+					EnvelopeEmitter:  envEmitter,
+					Stderr:           cmd.ErrOrStderr(),
+					LaunchConfig:     &launchCfg,
+					StartBridge:      startMCPSandboxBridge,
+				})
+				if bridgeErr != nil {
+					return bridgeErr
+				}
+				defer func() { runErr = errors.Join(runErr, closeBridge()) }()
+
+				sandboxLaunch, sErr := sandbox.PrepareSandboxLaunch(launchCfg)
+				if sErr != nil {
+					return fmt.Errorf("sandbox prepare: %w", sErr)
+				}
+				sandboxLaunch.Cmd.Stderr = cmd.ErrOrStderr()
+
 				_, _ = fmt.Fprintf(cmd.ErrOrStderr(),
-					"pipelock: proxying MCP server %v [SANDBOXED] (response=%s, trust=%s, server=%s, input=%s, tools=%s, policy=%s, workspace=%s)\n",
-					serverCmd, respAction, respTrust, respServer, inputAction, toolAction, policyAction, workspace)
+					"pipelock: proxying MCP server %v [SANDBOXED] (%s, input=%s, tools=%s, policy=%s, workspace=%s)\n",
+					serverCmd, formatMCPResponseLogFields(proxyOpts), inputAction, toolAction, policyAction, workspace)
+				emitApprovalReachabilityNotices(cmd.ErrOrStderr(), "pipelock: approvals: ", cfg, config.ApprovalReachabilityContext{
+					RuntimeSurface:        "mcp_stdio",
+					MCPTaskAPIConfigured:  &taskOperatorAPI,
+					MCPDeferAPIConfigured: &deferOperatorAPI,
+				})
 				// Report orphan-cleanup availability once, before the server
 				// launches, so the operator learns it up front. The proxy path
 				// still runs the authoritative strict refusal against the same
@@ -1949,17 +2336,8 @@ Key-free evidence capture:
 			}
 
 			// Normal (unsandboxed) subprocess mode.
-			if err := validateMCPDeferSurface(deferred.SurfaceMCPStdio, cfg); err != nil {
-				return err
-			}
 			ctx, cancel := signal.NotifyContext(heartbeatCtx, syscall.SIGINT, syscall.SIGTERM)
 			defer cancel()
-
-			stopDeferAPI, deferAPIErr := startDeferredOperatorAPIOrReport(ctx, cfg, deferManager, auditLogger, cmd.ErrOrStderr(), sentryClient)
-			if deferAPIErr != nil {
-				return deferAPIErr
-			}
-			defer stopDeferAPI()
 
 			// Wrap stderr in a mutex so file sentry goroutines and RunProxy
 			// (which wraps logW in its own syncWriter) don't interleave.
@@ -2052,8 +2430,9 @@ Key-free evidence capture:
 			}
 
 			proxyOpts := mcp.MCPProxyOpts{
-				Scanner: sc, Approver: approver, AuditMode: !cfg.EnforceEnabled(),
-				AuditLogger: auditLogger,
+				TaskOperatorAPI: taskOperatorAPI,
+				Scanner:         sc, AuditMode: !cfg.EnforceEnabled(),
+				AuditLogger: protocolLogger,
 				InputCfg:    inputCfg, ToolCfg: toolCfg, PolicyCfg: policyCfg,
 				KillSwitch: ks, ChainMatcher: chainMatcher,
 				CEE: cee, Store: store, Baseline: baselineChecker,
@@ -2083,15 +2462,53 @@ Key-free evidence capture:
 			applyMCPResponseSuppressOpts(&proxyOpts, cfg, launchIdentity)
 			proxyOpts.ServerBinding = serverBinding
 			proxyOpts = mcpReceiptParityOpts(proxyOpts, receiptEmitter, v2ReceiptEmitter, captureConfigHash, cfg.FlightRecorder.RequireReceipts)
+			evidence.attach(&proxyOpts)
+			proxyOpts = proxyOpts.WithV3ReceiptWriter(receiptWriter)
 			proxyOpts.ReceiptGroup = receiptGroup
 			// The unsandboxed path has no UID/GID map setup. Harden before
 			// RunProxy can start its wrapped command.
 			if err := mcp.HardenProxyProcess(); err != nil {
 				return fmt.Errorf("harden MCP proxy process: %w", err)
 			}
-			respAction, respTrust, respServer := mcpResponseLogFields(proxyOpts)
-			_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "pipelock: proxying MCP server %v (response=%s, trust=%s, server=%s, input=%s, tools=%s, policy=%s)\n",
-				serverCmd, respAction, respTrust, respServer, inputAction, toolAction, policyAction)
+			if childProxy {
+				var releaseRecorder func()
+				proxyOpts, releaseRecorder, err = mcp.AcquireSandboxRecorder(proxyOpts)
+				if err != nil {
+					return err
+				}
+				defer releaseRecorder()
+				method, _, _ := launch.Fields()
+				bridge, bridgeErr := startMCPSandboxBridge(mcpSandboxBridgeStartOptions{
+					Rec:              proxyOpts.Rec,
+					Context:          ctx,
+					Cancel:           cancel,
+					Config:           cfg,
+					KillSwitch:       ks,
+					AuditLogger:      auditLogger,
+					Metrics:          mcpMetrics,
+					MetricsBoundAddr: metricsBoundAddr,
+					ReceiptWriter:    receiptWriter,
+					ReceiptEmitter:   receiptEmitter,
+					V2ReceiptEmitter: v2ReceiptEmitter,
+					ReceiptGroup:     receiptGroup,
+					EnvelopeEmitter:  envEmitter,
+					ChildIdentity:    &edition.AgentIdentity{Name: captureProfile, Profile: captureProfile, Auth: envelope.ActorAuthBound, SelectionMethod: method},
+					ChildAgent:       resolved,
+					OperatorListener: operatorLn,
+				})
+				if bridgeErr != nil {
+					return bridgeErr
+				}
+				defer func() { runErr = errors.Join(runErr, bridge.Close()) }()
+				proxyOpts.LaunchEnvironment = bridge.childEnv
+			}
+			_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "pipelock: proxying MCP server %v (%s, input=%s, tools=%s, policy=%s)\n",
+				serverCmd, formatMCPResponseLogFields(proxyOpts), inputAction, toolAction, policyAction)
+			emitApprovalReachabilityNotices(cmd.ErrOrStderr(), "pipelock: approvals: ", cfg, config.ApprovalReachabilityContext{
+				RuntimeSurface:        "mcp_stdio",
+				MCPTaskAPIConfigured:  &taskOperatorAPI,
+				MCPDeferAPIConfigured: &deferOperatorAPI,
+			})
 			// Report orphan-cleanup availability once, before the server
 			// launches. The plain stdio path has no strict mode, so this is
 			// informational, with no strict-mode remedy hint.
@@ -2125,6 +2542,7 @@ Key-free evidence capture:
 
 	cmd.Flags().StringVarP(&configFile, "config", "c", "", "config file path")
 	cmd.Flags().StringVar(&upstreamURL, "upstream", "", "upstream MCP server URL (Streamable HTTP transport)")
+	cmd.Flags().StringVar(&metricsListen, "metrics-listen", "", "override metrics_listen for the dedicated /metrics and /stats listener")
 	cmd.Flags().StringVar(&listenAddr, "listen", "", "listen address for HTTP reverse proxy mode (e.g. 0.0.0.0:8889)")
 	cmd.Flags().StringVar(&listenerAuthTokenFile, "listener-auth-token-file", "", "secure file containing the HTTP listener bearer token")
 	cmd.Flags().StringArrayVar(&listenerAllowedOrigins, "listener-allowed-origin", nil, "browser Origin allowed to call the HTTP listener (repeatable, exact serialized origin)")
@@ -2144,6 +2562,7 @@ Key-free evidence capture:
 	cmd.Flags().StringVar(&captureOutput, "capture-output", "", "directory for key-free evidence capture (evidence-*.jsonl); mirrors 'pipelock run --capture-output'")
 	cmd.Flags().StringVar(&captureEscrowKey, "capture-escrow-public-key", "", "X25519 public key (64 hex chars) to encrypt captured payload sidecars; requires --capture-output")
 	cmd.Flags().BoolVar(&sandboxEnabled, "sandbox", false, "run child in sandbox (Landlock + network namespace on Linux, plus seccomp on linux/amd64)")
+	cmd.Flags().BoolVar(&childProxy, "child-proxy", false, "give a local unsandboxed child an authenticated Pipelock HTTP(S) proxy")
 	cmd.Flags().BoolVar(&sandboxStrict, "sandbox-strict", false, "strict sandbox: error on missing layers, private /dev/shm, block clone3 (implies --sandbox)")
 	cmd.Flags().BoolVar(&sandboxBestEffort, "sandbox-best-effort", false, "degrade gracefully when namespace isolation is unavailable (implies --sandbox)")
 	cmd.Flags().StringVar(&sandboxBestEffortReason, "sandbox-best-effort-reason", "", "reason for a command-line best-effort override (must be supplied with --sandbox-best-effort)")

@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 )
 
 // One character glued to a boundary-anchored credential must be a finding.
@@ -151,7 +151,7 @@ func gluedAnthropicKey() string {
 
 func gluedBoundaryScanner(t *testing.T) *Scanner {
 	t.Helper()
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	cfg.APIAllowlist = nil
 	cfg.FetchProxy.Monitoring.EntropyThreshold = 0
@@ -196,7 +196,8 @@ func gluedMatchNames(matches []TextDLPMatch) []string {
 // Forcing gluedCandidateConfirmedInSource true reports that card twice.
 func TestGluedCandidateConfirmedInSourceChangesCardCount(t *testing.T) {
 	s := gluedBoundaryScanner(t)
-	got := s.ScanTextForDLP(context.Background(), "a4111 1111 1111 1111")
+	sample := "a" + strings.Join([]string{"4111", "1111", "1111", "1111"}, " ")
+	got := s.ScanTextForDLP(context.Background(), sample)
 	n := 0
 	for _, match := range got.Matches {
 		if match.PatternName == "Credit Card Number" {

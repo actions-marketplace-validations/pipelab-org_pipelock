@@ -605,7 +605,7 @@ func (c *bodyScanCheckpointContext) Err() error {
 func TestRequestBodyCancellationAtSuccessiveScanCheckpoints(t *testing.T) {
 	sc := scanner.MustNew(testScannerConfig())
 	defer sc.Close()
-	const maxCheckpoint = 64
+	const maxCheckpoint = 128
 	cancelledCheckpoints := 0
 	ended := false
 	for checkpoint := int32(1); checkpoint <= maxCheckpoint; checkpoint++ {
@@ -682,6 +682,7 @@ func TestRequestHeaderTextDLPIncompleteIsScanError(t *testing.T) {
 	if w.Header().Get("X-Pipelock-Block-Reason") != "parse_error" || strings.Contains(logs.String(), "header_dlp") {
 		t.Fatalf("incomplete scan labeled as DLP: headers=%v logs=%s", w.Header(), logs.String())
 	}
+	assertIncompleteRequestLog(t, logs.String())
 }
 
 func TestWebSocketCrossMessageTextDLPIncompleteClosesRelay(t *testing.T) {

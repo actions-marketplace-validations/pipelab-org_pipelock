@@ -46,6 +46,155 @@ func reassemblyCueAnchors(tree *syntax.Regexp) []string {
 	return out
 }
 
+// reassemblyExtendedLeadingLiterals enumerates leading literals while continuing
+// concatenation through complete branches of an alternation (e.g.
+// (icd...|diagnosis...|dx)[\s:#=] extends "dx" to "dx ", "dx:", etc. without
+// losing already-stopped longer branches like "icd" and "diagnosis").
+// Used strictly as a lower-rate AC cue screen for already-admitted patterns;
+// assembledRawAdmits retains sole ownership of decoderAllowed policy.
+func reassemblyExtendedLeadingLiterals(re *syntax.Regexp) []string {
+	done, active, ok := extendedLeadingLiteralParts(re)
+	if !ok {
+		return nil
+	}
+	combined := make([]string, 0, len(done)+len(active))
+	combined = append(combined, done...)
+	combined = append(combined, active...)
+	return allNonEmptyStrings(combined)
+}
+
+func extendedLeadingLiteralParts(re *syntax.Regexp) (done, active []string, ok bool) {
+	const maxExtendedLiterals = 64
+	switch re.Op {
+	case syntax.OpEmptyMatch, syntax.OpBeginLine, syntax.OpEndLine,
+		syntax.OpBeginText, syntax.OpEndText, syntax.OpWordBoundary,
+		syntax.OpNoWordBoundary:
+		return nil, []string{""}, true
+	case syntax.OpLiteral:
+		if len(re.Rune) == 0 {
+			return nil, []string{""}, true
+		}
+		return nil, []string{string(re.Rune)}, true
+	case syntax.OpCharClass:
+		parts, ok := smallCharClassAlternatives(re.Rune)
+		if !ok {
+			return nil, nil, false
+		}
+		return nil, parts, true
+	case syntax.OpCapture:
+		if len(re.Sub) != 1 {
+			return nil, nil, false
+		}
+		return extendedLeadingLiteralParts(re.Sub[0])
+	case syntax.OpConcat:
+		active = []string{""}
+		for _, sub := range re.Sub {
+			if len(active) == 0 {
+				break
+			}
+			// Keep already-long active prefixes fixed when further expansion
+			// could blow up the literal set.
+			var keep, expand []string
+			for _, a := range active {
+				if len(a) >= 3 {
+					keep = append(keep, a)
+				} else {
+					expand = append(expand, a)
+				}
+			}
+			if len(expand) == 0 {
+				done = append(done, keep...)
+				active = nil
+				break
+			}
+			subDone, subActive, subOK := extendedLeadingLiteralParts(sub)
+			if !subOK {
+				// Cannot extend further: every active prefix must already be non-empty.
+				for _, a := range expand {
+					if a == "" {
+						return nil, nil, false
+					}
+				}
+				done = append(done, keep...)
+				done = append(done, expand...)
+				active = nil
+				break
+			}
+			done = append(done, keep...)
+			var nextDone, nextActive []string
+			if len(subDone) > 0 {
+				nextDone = combineLiteralAlternatives(expand, subDone)
+				if len(nextDone) == 0 {
+					return nil, nil, false
+				}
+			}
+			if len(subActive) > 0 {
+				nextActive = combineLiteralAlternatives(expand, subActive)
+				if len(nextActive) == 0 {
+					return nil, nil, false
+				}
+			}
+			if len(done)+len(nextDone)+len(nextActive) > maxExtendedLiterals {
+				return nil, nil, false
+			}
+			done = append(done, nextDone...)
+			active = nextActive
+		}
+		if len(done)+len(active) == 0 {
+			return nil, nil, false
+		}
+		return done, active, true
+	case syntax.OpAlternate:
+		for _, sub := range re.Sub {
+			bDone, bActive, bOK := extendedLeadingLiteralParts(sub)
+			if !bOK || (len(bDone) == 0 && len(bActive) == 0) {
+				return nil, nil, false
+			}
+			if len(done)+len(active)+len(bDone)+len(bActive) > maxExtendedLiterals {
+				return nil, nil, false
+			}
+			done = append(done, bDone...)
+			active = append(active, bActive...)
+		}
+		return done, active, true
+	case syntax.OpPlus:
+		if len(re.Sub) != 1 {
+			return nil, nil, false
+		}
+		parts, _ := leadingLiteralAnchors(re.Sub[0])
+		parts = allNonEmptyStrings(parts)
+		if len(parts) == 0 {
+			return nil, nil, false
+		}
+		return parts, nil, true
+	case syntax.OpRepeat:
+		if re.Min == 0 || len(re.Sub) != 1 {
+			return nil, nil, false
+		}
+		parts, complete := leadingLiteralAnchors(re.Sub[0])
+		if len(parts) == 0 {
+			return nil, nil, false
+		}
+		if re.Min != re.Max || !complete {
+			parts = allNonEmptyStrings(parts)
+			if len(parts) == 0 {
+				return nil, nil, false
+			}
+			return parts, nil, true
+		}
+		result := []string{""}
+		for range re.Min {
+			result = combineLiteralAlternatives(result, parts)
+			if len(result) == 0 {
+				return nil, nil, false
+			}
+		}
+		return nil, result, true
+	default:
+		return nil, nil, false
+	}
+}
+
 // A required leading literal can verify a longer mandatory prefix before it
 // admits a lane. The exposure and weight are the same admission arithmetic as
 // assembledAdmittedTree; maxReassembledTokenLen bounds this local verification
@@ -93,17 +242,21 @@ func assembledCueVerifier(tree, anchors *syntax.Regexp, literals []string) (*reg
 // match only reaches a verifier that rejects it. leadingLiteralAnchors drops
 // the empty start of a language that can match nothing; require a consuming
 // match instead.
+//
+// A cue that is common in junk was extended into what follows it, so the plain
+// start "dx" stands for the cues "dx:", "dx=" and so on. The extended starts of
+// tree are compared then.
 func assembledLeadingCues(tree *syntax.Regexp, literals []string) bool {
-	leading, _ := leadingLiteralAnchors(tree)
-	if len(leading) == 0 || len(literals) == 0 || shapeMinLen(tree) == 0 {
+	if len(literals) == 0 || shapeMinLen(tree) == 0 {
 		return false
 	}
-	for _, start := range leading {
-		if !slices.ContainsFunc(literals, func(literal string) bool { return assembledFoldPrefix(start, literal) }) {
-			return false
-		}
+	covered := func(starts []string) bool {
+		return len(starts) > 0 && !slices.ContainsFunc(starts, func(start string) bool {
+			return !slices.ContainsFunc(literals, func(literal string) bool { return assembledFoldPrefix(start, literal) })
+		})
 	}
-	return true
+	leading, _ := leadingLiteralAnchors(tree)
+	return covered(leading) || covered(reassemblyExtendedLeadingLiterals(tree))
 }
 
 func assembledFoldPrefix(value, prefix string) bool {
@@ -111,8 +264,16 @@ func assembledFoldPrefix(value, prefix string) bool {
 	return len(want) > 0 && len(runes) >= len(want) && strings.EqualFold(string(runes[:len(want)]), prefix)
 }
 
+// assembledContinuationVerifier returns the verifier of tree's mandatory prefix.
+// It reads on through bounded repetitions where junk spells the longer prefix less
+// often, so dx[ :]{1,4}[A-Z][0-9]{2} needs its digits and not only "dx:". The text
+// in a lane is not uniform junk, and one chance hit admits the lane.
 func assembledContinuationVerifier(tree *syntax.Regexp) (*regexp.Regexp, int) {
-	prefix, _ := assembledMandatoryPrefix(tree)
+	prefix, _ := assembledMandatoryPrefix(tree, false)
+	longer, _ := assembledMandatoryPrefix(tree, true)
+	if size := reassemblyMaxBytes(longer); size > 0 && size <= maxReassembledTokenLen && 2*assembledJunkWeight(longer) < assembledJunkWeight(prefix) {
+		prefix = longer
+	}
 	size := reassemblyMaxBytes(prefix)
 	if size <= 0 || size > maxReassembledTokenLen || assembledJunkExposure*assembledJunkWeight(prefix) > 1 {
 		return nil, 0
@@ -127,29 +288,36 @@ func assembledContinuationVerifier(tree *syntax.Regexp) (*regexp.Regexp, int) {
 // unknown positions. A complete optional element is present or absent. Assertions are omitted because this local
 // view does not have the lane's true boundaries. Only full-lane matching checks
 // assertions and accepts findings.
-func assembledMandatoryPrefix(tree *syntax.Regexp) (*syntax.Regexp, bool) {
+//
+// With bounded, a repetition with an upper bound is retained whole, like an
+// optional element. The result then keeps the operators of tree as they are,
+// because expanding X{0,1000} nests deeper than the regexp parser accepts.
+func assembledMandatoryPrefix(tree *syntax.Regexp, bounded bool) (*syntax.Regexp, bool) {
 	empty := func() *syntax.Regexp { return &syntax.Regexp{Op: syntax.OpEmptyMatch} }
 	switch tree.Op {
 	case syntax.OpBeginLine, syntax.OpEndLine, syntax.OpBeginText, syntax.OpEndText,
 		syntax.OpWordBoundary, syntax.OpNoWordBoundary, syntax.OpEmptyMatch:
 		return empty(), true
 	case syntax.OpCapture:
-		return assembledMandatoryPrefix(tree.Sub[0])
+		return assembledMandatoryPrefix(tree.Sub[0], bounded)
 	case syntax.OpConcat, syntax.OpAlternate:
 		out := &syntax.Regexp{Op: tree.Op, Flags: tree.Flags}
 		complete := true
 		for _, sub := range tree.Sub {
-			prefix, full := assembledMandatoryPrefix(sub)
+			prefix, full := assembledMandatoryPrefix(sub, bounded)
 			out.Sub = append(out.Sub, prefix)
 			complete = complete && full
 			if !full && tree.Op == syntax.OpConcat {
 				break
 			}
 		}
+		if bounded {
+			return out, complete
+		}
 		return out.Simplify(), complete
 	case syntax.OpQuest:
 		// A bounded optional element is either wholly present or absent.
-		prefix, full := assembledMandatoryPrefix(tree.Sub[0])
+		prefix, full := assembledMandatoryPrefix(tree.Sub[0], bounded)
 		if !full {
 			return empty(), false
 		}
@@ -161,14 +329,25 @@ func assembledMandatoryPrefix(tree *syntax.Regexp) (*syntax.Regexp, bool) {
 		if tree.Op == syntax.OpPlus {
 			minimum = 1
 		}
-		if minimum == 0 {
+		whole := bounded && tree.Op == syntax.OpRepeat && tree.Max >= 0
+		if minimum == 0 && !whole {
 			return empty(), false
 		}
-		prefix, full := assembledMandatoryPrefix(tree.Sub[0])
+		prefix, full := assembledMandatoryPrefix(tree.Sub[0], bounded)
+		if !full && minimum == 0 {
+			return empty(), false
+		}
 		if !full {
 			return prefix, false
 		}
 		out := &syntax.Regexp{Op: syntax.OpRepeat, Flags: tree.Flags, Min: minimum, Max: minimum, Sub: []*syntax.Regexp{prefix}}
+		if whole {
+			out.Max = tree.Max
+			return out, true
+		}
+		if bounded {
+			return out, false
+		}
 		return out.Simplify(), tree.Op == syntax.OpRepeat && tree.Min == tree.Max
 	default:
 		return tree, true

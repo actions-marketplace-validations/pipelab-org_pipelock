@@ -24,6 +24,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/mcp/jsonrpc"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/tools"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/transport"
+	"github.com/luckyPipewrench/pipelock/internal/normalize"
 	"github.com/luckyPipewrench/pipelock/internal/redact"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 	"github.com/luckyPipewrench/pipelock/internal/session"
@@ -41,6 +42,10 @@ var ErrCardBaselineCapacity = errors.New("agent card baseline capacity exhausted
 
 // A2AScanResult describes the outcome of scanning A2A protocol traffic.
 type A2AScanResult struct {
+	// URLFindings retains blocked URLs only. Preserve reduced observations
+	// for permitted URLs without changing the verdict or retaining metadata.
+	allowedURLFinding    bool
+	dlpIncomplete        bool
 	Clean                bool
 	Action               string
 	Reason               string
@@ -86,8 +91,134 @@ func ScanA2AResponseBody(ctx context.Context, body []byte, sc *scanner.Scanner, 
 // largest message the MCP transports frame.
 const a2aMaxScanBytes = transport.MaxLineSize
 
+const (
+	a2aLeafCacheMaxEntries = 256
+	a2aLeafCacheMaxBytes   = 64
+)
+
+type a2aKeyCardKey struct {
+	text string
+	card string
+}
+
+// a2aStreamCleanCache remembers short isolated strings already proved clean
+// earlier in the same A2A stream under the same scanner. Each underlying
+// ScanResponse / ScanTextForDLP call owns its own per-call memo and decode
+// allowance, so a clean, complete, non-cancelled short string produces no
+// findings and no cross-call state changes on identical re-evaluation.
+type a2aStreamCleanCache struct {
+	sc              *scanner.Scanner
+	cleanResp       map[string]struct{}
+	cleanDLP        map[string]struct{}
+	cleanNonCardDLP map[string]struct{}
+	cleanKeyCard    map[a2aKeyCardKey]struct{}
+}
+
+func (c *a2aStreamCleanCache) resetIfNeeded(sc *scanner.Scanner) {
+	if c == nil || c.sc == sc {
+		return
+	}
+	c.sc = sc
+	clear(c.cleanResp)
+	clear(c.cleanDLP)
+	clear(c.cleanNonCardDLP)
+	clear(c.cleanKeyCard)
+}
+
+func (c *a2aStreamCleanCache) hasCleanResp(sc *scanner.Scanner, v string) bool {
+	if c == nil || c.sc != sc || len(v) > a2aLeafCacheMaxBytes {
+		return false
+	}
+	_, ok := c.cleanResp[v]
+	return ok
+}
+
+func (c *a2aStreamCleanCache) markCleanResp(sc *scanner.Scanner, v string) {
+	if c == nil || len(v) > a2aLeafCacheMaxBytes {
+		return
+	}
+	c.resetIfNeeded(sc)
+	if len(c.cleanResp) >= a2aLeafCacheMaxEntries {
+		return
+	}
+	if c.cleanResp == nil {
+		c.cleanResp = make(map[string]struct{}, 32)
+	}
+	c.cleanResp[strings.Clone(v)] = struct{}{}
+}
+
+func (c *a2aStreamCleanCache) hasCleanDLP(sc *scanner.Scanner, v string) bool {
+	if c == nil || c.sc != sc || len(v) > a2aLeafCacheMaxBytes {
+		return false
+	}
+	_, ok := c.cleanDLP[v]
+	return ok
+}
+
+func (c *a2aStreamCleanCache) markCleanDLP(sc *scanner.Scanner, v string) {
+	if c == nil || len(v) > a2aLeafCacheMaxBytes {
+		return
+	}
+	c.resetIfNeeded(sc)
+	if len(c.cleanDLP) >= a2aLeafCacheMaxEntries {
+		return
+	}
+	if c.cleanDLP == nil {
+		c.cleanDLP = make(map[string]struct{}, 32)
+	}
+	c.cleanDLP[strings.Clone(v)] = struct{}{}
+}
+
+func (c *a2aStreamCleanCache) hasCleanNonCardDLP(sc *scanner.Scanner, v string) bool {
+	if c == nil || c.sc != sc || len(v) > a2aLeafCacheMaxBytes {
+		return false
+	}
+	_, ok := c.cleanNonCardDLP[v]
+	return ok
+}
+
+func (c *a2aStreamCleanCache) markCleanNonCardDLP(sc *scanner.Scanner, v string) {
+	if c == nil || len(v) > a2aLeafCacheMaxBytes {
+		return
+	}
+	c.resetIfNeeded(sc)
+	if len(c.cleanNonCardDLP) >= a2aLeafCacheMaxEntries {
+		return
+	}
+	if c.cleanNonCardDLP == nil {
+		c.cleanNonCardDLP = make(map[string]struct{}, 32)
+	}
+	c.cleanNonCardDLP[strings.Clone(v)] = struct{}{}
+}
+
+func (c *a2aStreamCleanCache) hasCleanKeyCard(sc *scanner.Scanner, text, card string) bool {
+	if c == nil || c.sc != sc || len(text) > a2aLeafCacheMaxBytes || len(card) > a2aLeafCacheMaxBytes {
+		return false
+	}
+	_, ok := c.cleanKeyCard[a2aKeyCardKey{text: text, card: card}]
+	return ok
+}
+
+func (c *a2aStreamCleanCache) markCleanKeyCard(sc *scanner.Scanner, text, card string) {
+	if c == nil || len(text) > a2aLeafCacheMaxBytes || len(card) > a2aLeafCacheMaxBytes {
+		return
+	}
+	c.resetIfNeeded(sc)
+	if len(c.cleanKeyCard) >= a2aLeafCacheMaxEntries {
+		return
+	}
+	if c.cleanKeyCard == nil {
+		c.cleanKeyCard = make(map[a2aKeyCardKey]struct{}, 32)
+	}
+	c.cleanKeyCard[a2aKeyCardKey{text: strings.Clone(text), card: strings.Clone(card)}] = struct{}{}
+}
+
 // scanA2ABody is the shared implementation for request and response scanning.
 func scanA2ABody(ctx context.Context, body []byte, sc *scanner.Scanner, cfg *config.A2AScanning, entropyOpts *A2AContentEntropyOptions) A2AScanResult {
+	return scanA2ABodyWithCache(ctx, body, sc, cfg, entropyOpts, nil)
+}
+
+func scanA2ABodyWithCache(ctx context.Context, body []byte, sc *scanner.Scanner, cfg *config.A2AScanning, entropyOpts *A2AContentEntropyOptions, leafCache *a2aStreamCleanCache) A2AScanResult {
 	if err := ctx.Err(); err != nil {
 		return A2AScanResult{Action: config.ActionBlock, ScanError: err.Error(), Reason: "a2a: response scan incomplete: " + err.Error()}
 	}
@@ -126,14 +257,10 @@ func scanA2ABody(ctx context.Context, body []byte, sc *scanner.Scanner, cfg *con
 		}
 	}
 	if err := redact.NoDuplicateJSONKeys(trimmed); err != nil {
-		reason := fmt.Sprintf("a2a: invalid JSON: %v", err)
-		if redact.IsDuplicateKeyBlock(err) {
-			reason = fmt.Sprintf("a2a: duplicate JSON object key: %v", err)
-		}
 		return A2AScanResult{
 			Clean:                false,
 			Action:               config.ActionBlock,
-			Reason:               reason,
+			Reason:               "a2a: " + messageParseRefusalReason(err),
 			InspectionIncomplete: true,
 		}
 	}
@@ -171,23 +298,30 @@ func scanA2ABody(ctx context.Context, body []byte, sc *scanner.Scanner, cfg *con
 		// Identical content shares its completed inspection within this body;
 		// field-aware checks still run for each leaf and no state survives a scan.
 		if _, scanned := injectionTexts[value]; !scanned {
-			injectResult := sc.ScanResponse(ctx, value)
-			if injectResult.Failed() {
-				result.Clean = false
-				result.ScanError = injectResult.ScanError
-				return
-			}
-			injectionTexts[value] = struct{}{}
-			if !injectResult.Clean {
-				result.Clean = false
-				result.InjectFindings = appendUniqueResponseViewMatches(result.InjectFindings, injectResult.Matches)
-				action = config.StrongestAction(action, defaultFindingAction)
+			if leafCache.hasCleanResp(sc, value) {
+				injectionTexts[value] = struct{}{}
+			} else {
+				injectResult := sc.ScanResponse(ctx, value)
+				if injectResult.Failed() {
+					result.Clean = false
+					result.ScanError = injectResult.ScanError
+					return
+				}
+				injectionTexts[value] = struct{}{}
+				if !injectResult.Clean {
+					result.Clean = false
+					result.InjectFindings = appendUniqueResponseViewMatches(result.InjectFindings, injectResult.Matches)
+					action = config.StrongestAction(action, defaultFindingAction)
+				} else if ctx.Err() == nil && !injectResult.InspectionIncomplete && len(injectResult.WarnedMatches) == 0 {
+					leafCache.markCleanResp(sc, value)
+				}
 			}
 		}
 
 		switch class {
 		case FieldURL:
 			urlResult := sc.Scan(ctx, value)
+			result.observeAllowedURL(urlResult)
 			if !urlResult.Allowed {
 				result.Clean = false
 				result.URLFindings = append(result.URLFindings, urlResult)
@@ -207,14 +341,19 @@ func scanA2ABody(ctx context.Context, body []byte, sc *scanner.Scanner, cfg *con
 				entropyTexts = append(entropyTexts, value)
 			}
 			// DLP scanning
-			dlpResult := sc.ScanTextForDLP(ctx, value)
-			if len(dlpResult.Matches) > 0 {
-				result.Clean = false
-				result.DLPFindings = append(result.DLPFindings, dlpResult.Matches...)
-				if a2aDLPForcesBlock(dlpResult.Matches) {
-					action = config.StrongestAction(action, config.ActionBlock)
-				} else {
-					action = config.StrongestAction(action, scanner.CardRunAction(dlpResult.Matches, defaultFindingAction))
+			if !leafCache.hasCleanDLP(sc, value) {
+				dlpResult := sc.ScanTextForDLP(ctx, value)
+				result.dlpIncomplete = result.dlpIncomplete || dlpResult.Incomplete
+				if len(dlpResult.Findings()) > 0 {
+					result.Clean = false
+					result.DLPFindings = append(result.DLPFindings, dlpResult.Findings()...)
+					if a2aDLPForcesBlock(dlpResult.Findings()) {
+						action = config.StrongestAction(action, config.ActionBlock)
+					} else {
+						action = config.StrongestAction(action, scanner.CardRunAction(dlpResult.Findings(), defaultFindingAction))
+					}
+				} else if dlpResult.Clean && !dlpResult.Incomplete && ctx.Err() == nil {
+					leafCache.markCleanDLP(sc, value)
 				}
 			}
 
@@ -265,30 +404,40 @@ func scanA2ABody(ctx context.Context, body []byte, sc *scanner.Scanner, cfg *con
 		joinedViews = append(joinedViews, strings.Join(joinedValues.Strings, "\n"))
 	}
 	for _, view := range joinedViews {
-		injectResult := sc.ScanResponse(ctx, view)
-		if injectResult.Failed() {
-			result.Clean = false
-			result.ScanError = injectResult.ScanError
-		} else if !injectResult.Clean {
-			result.Clean = false
-			result.InjectFindings = appendUniqueResponseViewMatches(result.InjectFindings, injectResult.Matches)
-			findingAction := defaultFindingAction
-			if budgetExceeded {
-				findingAction = config.ActionBlock
+		if ctx.Err() != nil || !leafCache.hasCleanResp(sc, view) {
+			injectResult := sc.ScanResponse(ctx, view)
+			if injectResult.Failed() {
+				result.Clean = false
+				result.ScanError = injectResult.ScanError
+			} else if !injectResult.Clean {
+				result.Clean = false
+				result.InjectFindings = appendUniqueResponseViewMatches(result.InjectFindings, injectResult.Matches)
+				findingAction := defaultFindingAction
+				if budgetExceeded {
+					findingAction = config.ActionBlock
+				}
+				action = config.StrongestAction(action, findingAction)
+			} else if ctx.Err() == nil && !injectResult.InspectionIncomplete && len(injectResult.WarnedMatches) == 0 {
+				leafCache.markCleanResp(sc, view)
 			}
-			action = config.StrongestAction(action, findingAction)
 		}
 		// Non-card credentials split across adjacent text parts are contiguous
 		// only in these views. Pass 2 owns card classification from the original
 		// document; a text join must not erase its scalar boundaries.
-		if dlpResult := sc.ScanTextForDLPWithTypedCardView(ctx, view, ""); !dlpResult.Clean {
-			result.Clean = false
-			result.DLPFindings = appendUniqueA2ADLPFindings(result.DLPFindings, dlpResult.Matches)
-			findingAction := defaultFindingAction
-			if budgetExceeded || a2aDLPForcesBlock(dlpResult.Matches) {
-				findingAction = config.ActionBlock
+		if ctx.Err() != nil || !leafCache.hasCleanNonCardDLP(sc, view) {
+			dlpResult := sc.ScanTextForDLPWithTypedCardView(ctx, view, "")
+			result.dlpIncomplete = result.dlpIncomplete || dlpResult.Incomplete
+			if len(dlpResult.Findings()) > 0 {
+				result.Clean = false
+				result.DLPFindings = appendUniqueA2ADLPFindings(result.DLPFindings, dlpResult.Findings())
+				findingAction := defaultFindingAction
+				if budgetExceeded || a2aDLPForcesBlock(dlpResult.Findings()) {
+					findingAction = config.ActionBlock
+				}
+				action = config.StrongestAction(action, scanner.CardRunAction(dlpResult.Findings(), findingAction))
+			} else if dlpResult.Clean && !dlpResult.Incomplete && ctx.Err() == nil {
+				leafCache.markCleanNonCardDLP(sc, view)
 			}
-			action = config.StrongestAction(action, findingAction)
 		}
 	}
 
@@ -337,19 +486,20 @@ func scanA2ABody(ctx context.Context, body []byte, sc *scanner.Scanner, cfg *con
 		if len(texts) > 0 {
 			joined := strings.Join(texts, "\n")
 			dlpResult := sc.ScanTextForDLPWithTypedCardView(ctx, joined, extract.JoinCardAtoms(extracted.Atoms, " "))
-			keyMatches, _ := a2aKeyCardMatches(ctx, sc, extracted.Atoms, nil)
+			result.dlpIncomplete = result.dlpIncomplete || dlpResult.Incomplete
+			keyMatches, _ := a2aKeyCardMatchesWithCache(ctx, sc, extracted.Atoms, nil, leafCache)
 			dlpResult.Matches = append(dlpResult.Matches, keyMatches...)
 			if dlpResult.Incomplete {
 				result.Clean = false
 				result.ScanError = "a2a: credential inspection incomplete: " + context.Cause(ctx).Error()
 			}
-			if len(dlpResult.Matches) > 0 {
+			if len(dlpResult.Findings()) > 0 {
 				result.Clean = false
-				result.DLPFindings = appendUniqueA2ADLPFindings(result.DLPFindings, dlpResult.Matches)
-				if a2aDLPForcesBlock(dlpResult.Matches) {
+				result.DLPFindings = appendUniqueA2ADLPFindings(result.DLPFindings, dlpResult.Findings())
+				if a2aDLPForcesBlock(dlpResult.Findings()) {
 					action = config.StrongestAction(action, config.ActionBlock)
 				} else {
-					action = config.StrongestAction(action, scanner.CardRunAction(dlpResult.Matches, defaultFindingAction))
+					action = config.StrongestAction(action, scanner.CardRunAction(dlpResult.Findings(), defaultFindingAction))
 				}
 			}
 		}
@@ -515,6 +665,10 @@ func a2aOverflowPass(ctx context.Context, body []byte, sc *scanner.Scanner, resu
 // different scan. The boolean reports that another distinct key view remained
 // after the cap.
 func a2aKeyCardMatches(ctx context.Context, sc *scanner.Scanner, atoms []extract.DLPAtom, limit *int) ([]scanner.TextDLPMatch, bool) {
+	return a2aKeyCardMatchesWithCache(ctx, sc, atoms, limit, nil)
+}
+
+func a2aKeyCardMatchesWithCache(ctx context.Context, sc *scanner.Scanner, atoms []extract.DLPAtom, limit *int, leafCache *a2aStreamCleanCache) ([]scanner.TextDLPMatch, bool) {
 	var matches []scanner.TextDLPMatch
 	seen := make(map[struct{ text, card string }]struct{})
 	for _, atom := range atoms {
@@ -532,7 +686,15 @@ func a2aKeyCardMatches(ctx context.Context, sc *scanner.Scanner, atoms []extract
 			*limit--
 		}
 		seen[view] = struct{}{}
-		matches = append(matches, sc.ScanTextForDLPWithCardView(ctx, atom.Text, atom.Card).Matches...)
+		if leafCache.hasCleanKeyCard(sc, atom.Text, atom.Card) {
+			continue
+		}
+		res := sc.ScanTextForDLPWithCardView(ctx, atom.Text, atom.Card)
+		if len(res.Findings()) > 0 {
+			matches = append(matches, res.Findings()...)
+		} else if res.Clean && !res.Incomplete && ctx.Err() == nil {
+			leafCache.markCleanKeyCard(sc, atom.Text, atom.Card)
+		}
 	}
 	return matches, false
 }
@@ -540,11 +702,11 @@ func a2aKeyCardMatches(ctx context.Context, sc *scanner.Scanner, atoms []extract
 // a2aOverflowRecordDLP adds DLP findings from the overflow pass and reports
 // whether they must block.
 func a2aOverflowRecordDLP(result *A2AScanResult, dlpResult scanner.TextDLPResult) bool {
-	if len(dlpResult.Matches) == 0 {
+	if len(dlpResult.Findings()) == 0 {
 		return false
 	}
-	result.DLPFindings = appendUniqueA2ADLPFindings(result.DLPFindings, dlpResult.Matches)
-	return a2aDLPForcesBlock(dlpResult.Matches)
+	result.DLPFindings = appendUniqueA2ADLPFindings(result.DLPFindings, dlpResult.Findings())
+	return a2aDLPForcesBlock(dlpResult.Findings())
 }
 
 func firstA2AContentEntropyOptions(opts []A2AContentEntropyOptions) *A2AContentEntropyOptions {
@@ -576,19 +738,41 @@ func appendUniqueA2ADLPFindings(existing, incoming []scanner.TextDLPMatch) []sca
 		name          string
 		encoded       string
 		informational bool
+		nonSecret     bool
+	}
+	type ruleKey struct {
+		name    string
+		encoded string
 	}
 
 	seen := make(map[matchKey]struct{}, len(existing)+len(incoming))
 	result := make([]scanner.TextDLPMatch, 0, len(existing)+len(incoming))
 	for _, match := range append(existing, incoming...) {
-		key := matchKey{name: match.PatternName, encoded: match.Encoded, informational: match.IsInformational()}
+		key := matchKey{name: match.PatternName, encoded: match.Encoded, informational: match.IsInformational(), nonSecret: match.IsNonSecretEvidence()}
 		if _, ok := seen[key]; ok {
 			continue
 		}
 		seen[key] = struct{}{}
 		result = append(result, match)
 	}
-	return result
+	// Keep one enforcing result when the same rule also found a public example.
+	// The A2A pass merge spans several scanner calls, so scanner-local
+	// deduplication cannot apply this dominance rule on its own.
+	enforcing := make(map[ruleKey]struct{}, len(result))
+	for _, match := range result {
+		if !match.IsInformational() {
+			enforcing[ruleKey{name: match.PatternName, encoded: match.Encoded}] = struct{}{}
+		}
+	}
+	kept := result[:0]
+	for _, match := range result {
+		_, beside := enforcing[ruleKey{name: match.PatternName, encoded: match.Encoded}]
+		if beside && match.IsInformational() && match.IsNonSecretEvidence() {
+			continue
+		}
+		kept = append(kept, match)
+	}
+	return kept
 }
 
 // a2aURLResultForcesBlock reports whether a blocked URL-leaf scan result must
@@ -644,6 +828,7 @@ func ScanA2AHeaders(ctx context.Context, headers http.Header, sc *scanner.Scanne
 			continue
 		}
 		urlResult := sc.Scan(ctx, uri)
+		result.observeAllowedURL(urlResult)
 		if !urlResult.Allowed {
 			result.Clean = false
 			result.URLFindings = append(result.URLFindings, urlResult)
@@ -915,7 +1100,14 @@ type AgentCardScanResult struct {
 	// changed, which observability records), but the change did not enforce.
 	// Distinguishes an adopted change from a blocked one for downstream audit.
 	DriftAdopted bool
-	FirstSeen    bool
+	// DriftRejected is true when the drift evaluation itself refused the change:
+	// an endpoint or structural change, or a descriptive change that introduced
+	// a cue class. It is NOT the negation of DriftAdopted: an acceptable
+	// descriptive change that field scanning or signature verification then
+	// rejected has DriftAdopted false (nothing was adopted) but DriftRejected
+	// false (the drift evaluation had no objection).
+	DriftRejected bool
+	FirstSeen     bool
 	// BaselineCapacityExceeded reports that this card could not be safely
 	// verified without replacing a different trusted baseline.
 	BaselineCapacityExceeded bool
@@ -923,10 +1115,24 @@ type AgentCardScanResult struct {
 
 	// SignatureVerified is true when the card carried a signature that verified
 	// against a trusted key scoped to the card's origin. SignatureKeyID is the
-	// verifying key_id, for the positive attestation receipt. A signature that
-	// failed to verify is reported via Clean=false + Reason, not these fields.
+	// verifying key_id, for the positive attestation receipt. SignatureFailed is
+	// true when signature verification failed or an unsigned card was rejected
+	// under require_signed_agent_cards.
 	SignatureVerified bool
+	SignatureFailed   bool
 	SignatureKeyID    string
+}
+
+// HasCardIntegrityFinding reports whether the Agent Card failed a card-level
+// integrity check (verified drift, baseline capacity exhaustion, or signature
+// verification), independent of any field-level content matches. A descriptive
+// change the drift evaluation accepted is not an integrity failure even when a
+// field-level match rejected the card and so kept it from being adopted.
+func (r AgentCardScanResult) HasCardIntegrityFinding() bool {
+	return r.DriftRejected ||
+		r.BaselineCapacityExceeded ||
+		r.SignatureFailed ||
+		(!r.Clean && r.Findings.Clean)
 }
 
 // ScanAgentCard parses and scans an Agent Card response for skill poisoning
@@ -957,13 +1163,9 @@ func scanAgentCard(ctx context.Context, body []byte, sc *scanner.Scanner, baseli
 	// Card structure feeds drift and signature checks even when content scanning
 	// is disabled. Refuse ambiguous input before any typed decode or baseline use.
 	if err := redact.NoSchemaKeyAliases(body, reflect.TypeFor[A2AAgentCard]()); err != nil {
-		reason := fmt.Sprintf("a2a: invalid Agent Card JSON: %v", err)
-		if redact.IsDuplicateKeyBlock(err) {
-			reason = fmt.Sprintf("a2a: duplicate JSON object key: %v", err)
-		}
 		return AgentCardScanResult{
 			Clean: false, Action: config.ActionBlock,
-			Reason:   reason,
+			Reason:   "a2a: Agent Card: " + messageParseRefusalReason(err),
 			Findings: A2AScanResult{Clean: false, Action: config.ActionBlock, InspectionIncomplete: true},
 		}
 	}
@@ -1077,6 +1279,7 @@ func scanAgentCard(ctx context.Context, body []byte, sc *scanner.Scanner, baseli
 			result.Reason = "a2a: Agent Card baseline capacity exhausted; card cannot be safely verified"
 		}
 		if outcome.block {
+			result.DriftRejected = true
 			result.Clean = false
 			if result.Action == "" {
 				result.Action = cfg.Action
@@ -1130,6 +1333,7 @@ func applyFreshDriftOutcome(result *AgentCardScanResult, fresh cardDriftOutcome,
 	result.DriftAdopted = fresh.adopted
 	result.FirstSeen = fresh.firstSeen
 	result.BaselineCapacityExceeded = fresh.capacityExceeded
+	result.DriftRejected = fresh.block
 	if !fresh.block && !fresh.capacityExceeded {
 		return
 	}
@@ -1170,6 +1374,7 @@ func applyCardSignatureVerification(result *AgentCardScanResult, sig CardSignatu
 		result.SignatureKeyID = sig.KeyID
 	case SigOutcomeFailed:
 		result.Clean = false
+		result.SignatureFailed = true
 		if result.Action == "" {
 			result.Action = cfg.Action
 		}
@@ -1179,6 +1384,7 @@ func applyCardSignatureVerification(result *AgentCardScanResult, sig CardSignatu
 	case SigOutcomeUnsigned:
 		if cfg.RequireSignedAgentCards {
 			result.Clean = false
+			result.SignatureFailed = true
 			if result.Action == "" {
 				result.Action = cfg.Action
 			}
@@ -1339,10 +1545,12 @@ func (ct *ContextTracker) maxContextsLocked() int {
 // scanning and rolling tails for cross-event injection and DLP detection.
 //
 // Contract:
-// - Caller copies response headers to w BEFORE calling this function.
-// - Clean events are flushed immediately via flusher.
-// - On detection: returns error (caller should close the connection).
-// - Compressed responses must be rejected BEFORE calling this function.
+//   - Caller copies response headers to w BEFORE calling this function.
+//   - Warn mode flushes each clean event as soon as it is scanned. Any other
+//     action holds events while a later one could still complete a match with
+//     them (see sseHoldback), then flushes them.
+//   - On detection: returns error (caller should close the connection).
+//   - Compressed responses must be rejected BEFORE calling this function.
 func ScanA2AStream(ctx context.Context, body io.Reader, w io.Writer, flusher http.Flusher, sc *scanner.Scanner, cfg *config.A2AScanning) error {
 	return ScanA2AStreamWithOptions(ctx, body, w, flusher, sc, A2AStreamOptions{Config: cfg})
 }
@@ -1351,6 +1559,9 @@ func ScanA2AStream(ctx context.Context, body io.Reader, w io.Writer, flusher htt
 type A2AStreamOptions struct {
 	Config  *config.A2AScanning
 	Warning GenericSSEScanOptions
+	// Holdback holds events even when Config's own action is warn, for a caller
+	// whose response policy is stricter than a2a_scanning.action.
+	Holdback bool
 }
 
 // ScanA2AStreamWithOptions records number-only warnings before forwarding.
@@ -1369,51 +1580,82 @@ func ScanA2AStreamWithOptions(ctx context.Context, body io.Reader, w io.Writer, 
 	}
 
 	reader := transport.NewSSEReader(body)
-	var injectionTail sseInjectionTail
-	var dlpTail string
+	tails := newSSETailState()
+	injectionTail := newSSEInjectionTail(tails)
+	rollingDLP := tails.tail()
+	// The card view is padded by the same bytes as the text it mirrors.
+	rollingCards := tails.tail()
 	var cardTail string
 	var numberTail string
 	var numberCardTail string
 	var previousLastNumber bool
+	// Exact number-tail results from earlier events of this stream.
+	var priorNumberDLP ssePriorDLPCache
+	var leafCache a2aStreamCleanCache
 	// The tails above join every string of an event, keys included, so a
 	// field name always sits between two halves of a split artifact text.
 	// The field tails join each JSON field only with its own earlier content.
-	fieldTail := extract.NewFieldTails("")
-	fieldInjectionTail := extract.NewFieldTails("")
+	fieldTail := tails.fieldTails()
+	fieldInjectionTail := tails.fieldTails()
+	fieldInjRolling := scanner.NewRollingResponseMap(2*(extract.FieldTailMaxPaths+4), scanner.DefaultRollingResponseMapMaxBytes)
+	eventCtx, nextEventDecodes, releaseEventDecodes := scanner.WithStreamSharedDecodes(ctx)
+	defer releaseEventDecodes()
+	holdback := newSSEHoldback(ctx, reader, opts.Holdback || a2aDefaultAction(cfg) != config.ActionWarn)
+	holdback.headers = flusher
 
 	for {
+		nextEventDecodes()
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		default:
 		}
 
-		event, err := reader.ReadMessage()
-		if errors.Is(err, io.EOF) {
-			// EOF can race with cancellation while the read is in flight.
-			return ctx.Err()
+		event, err, deliverErr := holdback.next()
+		if deliverErr != nil {
+			return deliverErr
 		}
 		if err != nil {
-			return fmt.Errorf("a2a stream read: %w", err)
+			return endSSEStream(ctx, holdback, err, "a2a stream read")
 		}
 
 		var warnedFinding error
+		// Budget loss follows the configured A2A action: warn forwards with
+		// the warning, and any non-warn action closes like any incomplete
+		// inspection.
+		budgetBlock := a2aDefaultAction(cfg) != config.ActionWarn
+		if loss := tails.observe(ErrA2AStreamFinding, budgetBlock, fieldTail, fieldInjectionTail); loss != nil {
+			if budgetBlock {
+				return loss
+			}
+			if opts.Warning.OnFinding != nil {
+				opts.Warning.OnFinding(loss)
+			}
+		}
+		var warnedMatches []scanner.TextDLPMatch
 		recordNumberOnly := func(matches []scanner.TextDLPMatch) bool {
 			if !scanner.OnlyInformational(matches) {
 				return false
 			}
-			if warnedFinding == nil {
-				warnedFinding = fmt.Errorf("%w: informational JSON card run (action=warn)", sseFindingCause(ErrA2AStreamFinding, session.FindingDLP))
+			fresh := keepNewSSEDLPFindings(scanner.TextDLPResult{InformationalMatches: matches}, warnedMatches, nil, "", "")
+			matches = fresh.Findings()
+			if len(matches) > 0 {
+				warnedMatches = append(warnedMatches, matches...)
+				findingErr := fmt.Errorf("%w: informational JSON card run (action=warn)", sseFindingCause(ErrA2AStreamFinding, dlpFindingKind(matches)))
+				if !scanner.OnlyNumberOnlyCardRuns(matches) {
+					findingErr = fmt.Errorf("%w: dlp (action=warn): %s", sseFindingCause(ErrA2AStreamFinding, dlpFindingKind(matches)), sseDLPMatchNames(matches))
+				}
+				warnedFinding = errors.Join(warnedFinding, findingErr)
 				sc.EmitTextDLPWarnMatches(ctx, matches)
 				if opts.Warning.OnFinding != nil {
-					opts.Warning.OnFinding(warnedFinding)
+					opts.Warning.OnFinding(findingErr)
 				}
 			}
 			return true
 		}
 
 		// Field-walk the event data payload.
-		eventResult := scanA2ABody(ctx, event, sc, cfg, nil)
+		eventResult := scanA2ABodyWithCache(eventCtx, event, sc, cfg, nil, &leafCache)
 		if !eventResult.Clean {
 			if eventResult.InspectionIncomplete {
 				return fmt.Errorf("%w: %s", ErrSSEStreamScanError, eventResult.Reason)
@@ -1436,12 +1678,18 @@ func ScanA2AStreamWithOptions(ctx context.Context, body io.Reader, w io.Writer, 
 		// SSE metadata is string-valued (WHATWG server-sent events). Inspect
 		// each value before envelope joins can remove a credential boundary.
 		for _, metadata := range []string{reader.LastEventID(), reader.LastEventType(), reader.LastRetry()} {
-			dlpResult := sc.ScanTextForDLP(ctx, metadata)
+			if metadata == "" || (ctx.Err() == nil && leafCache.hasCleanDLP(sc, metadata)) {
+				continue
+			}
+			dlpResult := sc.ScanTextForDLP(eventCtx, metadata)
 			if err := dlpResult.Err(); err != nil {
 				return fmt.Errorf("%w: %w", ErrSSEStreamScanError, err)
 			}
 			if !dlpResult.Clean {
-				return fmt.Errorf("%w: dlp in sse metadata: %s", sseFindingCause(ErrA2AStreamFinding, session.FindingDLP), sseDLPMatchNames(dlpResult.Matches))
+				return fmt.Errorf("%w: dlp in sse metadata: %s", sseFindingCause(ErrA2AStreamFinding, dlpFindingKind(dlpResult.Findings())), sseDLPMatchNames(dlpResult.Findings()))
+			}
+			if len(dlpResult.Findings()) == 0 && !dlpResult.Incomplete && ctx.Err() == nil {
+				leafCache.markCleanDLP(sc, metadata)
 			}
 		}
 		if injResult := sc.ScanResponse(ctx, canonical); !injResult.Clean {
@@ -1451,13 +1699,13 @@ func ScanA2AStreamWithOptions(ctx context.Context, body io.Reader, w io.Writer, 
 			return fmt.Errorf("%w: injection in sse metadata: %s",
 				sseFindingCause(ErrA2AStreamFinding, session.FindingWording), sseInjectionNames(injResult.Matches))
 		}
-		dlpResult := sc.ScanTextForDLPWithCardView(ctx, canonical, cardCanonical)
+		dlpResult := sc.ScanTextForDLPWithCardView(eventCtx, canonical, cardCanonical)
 		if err := dlpResult.Err(); err != nil {
 			return fmt.Errorf("%w: %w", ErrSSEStreamScanError, err)
 		}
-		if len(dlpResult.Matches) > 0 && !recordNumberOnly(dlpResult.Matches) {
+		if len(dlpResult.Findings()) > 0 && !recordNumberOnly(dlpResult.Findings()) {
 			return fmt.Errorf("%w: dlp in sse metadata: %s",
-				sseFindingCause(ErrA2AStreamFinding, session.FindingDLP), sseDLPMatchNames(dlpResult.Matches))
+				sseFindingCause(ErrA2AStreamFinding, dlpFindingKind(dlpResult.Findings())), sseDLPMatchNames(dlpResult.Findings()))
 		}
 
 		// Rolling injection tails inspect both word-separated and adjacent
@@ -1468,9 +1716,10 @@ func ScanA2AStreamWithOptions(ctx context.Context, body io.Reader, w io.Writer, 
 			return fmt.Errorf("%w: input exceeds maximum inspectable nesting depth", ErrSSEStreamScanError)
 		}
 		var crossInjectionMatches []scanner.ResponseMatch
+		var responseWork scanner.ResponseEvent
 		if currentText != "" {
-			for _, view := range injectionTail.views(currentText) {
-				tailResult := sc.ScanResponse(ctx, view)
+			for i, view := range injectionTail.views(currentText) {
+				tailResult := injectionTail.scan[i].ScanEvent(ctx, sc, view, "", nil, &responseWork)
 				if tailResult.Failed() {
 					return fmt.Errorf("%w: response scan incomplete: %s", ErrSSEStreamScanError, tailResult.ScanError)
 				}
@@ -1479,7 +1728,7 @@ func ScanA2AStreamWithOptions(ctx context.Context, body io.Reader, w io.Writer, 
 		}
 		frame := extract.ParseFieldTailFrame(event)
 		for _, view := range fieldInjectionTail.Views(frame) {
-			tailResult := sc.ScanResponse(ctx, view.Joined)
+			tailResult := fieldInjRolling.ScanEvent(ctx, sc, view.Key, view.Joined, "", nil, &responseWork)
 			if tailResult.Failed() {
 				return fmt.Errorf("%w: response scan incomplete: %s", ErrSSEStreamScanError, tailResult.ScanError)
 			}
@@ -1488,19 +1737,25 @@ func ScanA2AStreamWithOptions(ctx context.Context, body io.Reader, w io.Writer, 
 		if len(crossInjectionMatches) > 0 {
 			return fmt.Errorf("%w: cross-event injection detected: %s", sseFindingCause(ErrA2AStreamFinding, session.FindingWording), sseInjectionNames(crossInjectionMatches))
 		}
-		if dlpTail != "" && currentText != "" {
-			combined := dlpTail + currentText
+		if dlpTail := rollingDLP.String(); dlpTail != "" && currentText != "" {
 			cardBoundary := jsonnumber.CardBoundary(previousLastNumber, currentFirstNumber)
-			dlpResult := sc.ScanTextForDLPWithTypedCardView(ctx, combined, cardTail+cardBoundary+currentCardText)
+			dlpResult := scanA2ARollingDLP(eventCtx, sc, dlpTail, currentText, cardTail+cardBoundary+currentCardText)
 			if err := dlpResult.Err(); err != nil {
 				return fmt.Errorf("%w: %w", ErrSSEStreamScanError, err)
 			}
-			if len(dlpResult.Matches) > 0 && !recordNumberOnly(dlpResult.Matches) {
-				if scanner.HasInspectionLimit(dlpResult.Matches) {
-					return sseDLPFindingError(dlpResult.Matches, "cross-event dlp")
+			if len(dlpResult.Findings()) > 0 && scanner.CardRunAction(dlpResult.Findings(), config.ActionBlock) == config.ActionWarn {
+				var err error
+				dlpResult, err = scanNewSSEDLPWarnings(eventCtx, sc, dlpResult, sseDLPContinuation{tail: dlpTail, value: currentText, cardTail: cardTail, cardValue: cardBoundary + currentCardText, typed: true, current: eventResult.DLPFindings}, GenericSSEScanOptions{})
+				if err != nil {
+					return err
+				}
+			}
+			if len(dlpResult.Findings()) > 0 && !recordNumberOnly(dlpResult.Findings()) {
+				if scanner.HasInspectionLimit(dlpResult.Findings()) {
+					return sseDLPFindingError(dlpResult.Findings(), "cross-event dlp")
 				}
 				return fmt.Errorf("%w: cross-event dlp detected: %s",
-					sseFindingCause(ErrA2AStreamFinding, session.FindingDLP), sseDLPMatchNames(dlpResult.Matches))
+					sseFindingCause(ErrA2AStreamFinding, dlpFindingKind(dlpResult.Findings())), sseDLPMatchNames(dlpResult.Findings()))
 			}
 		}
 		// A2A status and part wrappers put string metadata before each numeric
@@ -1508,15 +1763,25 @@ func ScanA2AStreamWithOptions(ctx context.Context, body io.Reader, w io.Writer, 
 		// those wrapper fields cannot hide a split card.
 		numberText, numberCard := extract.JSONNumberStreamViews(event)
 		if numberTail != "" && numberText != "" {
-			result := sc.ScanTextForDLPWithTypedCardView(ctx, numberTail+numberText, numberCardTail+jsonnumber.NumberBoundary+numberCard)
+			numJoined := numberTail + numberText
+			numCard := numberCardTail + jsonnumber.NumberBoundary + numberCard
+			result := sc.ScanTextForDLPWithTypedCardView(eventCtx, numJoined, numCard)
 			if err := result.Err(); err != nil {
 				return fmt.Errorf("%w: %w", ErrSSEStreamScanError, err)
 			}
-			if len(result.Matches) > 0 && !recordNumberOnly(result.Matches) {
-				if scanner.HasInspectionLimit(result.Matches) {
-					return sseDLPFindingError(result.Matches, "cross-event dlp")
+			priorNumberDLP.put(numJoined, numCard, true, result)
+			if len(result.Findings()) > 0 && scanner.CardRunAction(result.Findings(), config.ActionBlock) == config.ActionWarn {
+				var err error
+				result, err = scanNewSSEDLPWarnings(eventCtx, sc, result, sseDLPContinuation{slot: "number", tail: numberTail, value: numberText, cardTail: numberCardTail, cardValue: jsonnumber.NumberBoundary + numberCard, typed: true, current: eventResult.DLPFindings, priorCache: &priorNumberDLP}, GenericSSEScanOptions{})
+				if err != nil {
+					return err
 				}
-				return fmt.Errorf("%w: cross-event dlp detected: %s", sseFindingCause(ErrA2AStreamFinding, session.FindingDLP), sseDLPMatchNames(result.Matches))
+			}
+			if len(result.Findings()) > 0 && !recordNumberOnly(result.Findings()) {
+				if scanner.HasInspectionLimit(result.Matches) {
+					return sseDLPFindingError(result.Findings(), "cross-event dlp")
+				}
+				return fmt.Errorf("%w: cross-event dlp detected: %s", sseFindingCause(ErrA2AStreamFinding, dlpFindingKind(result.Findings())), sseDLPMatchNames(result.Findings()))
 			}
 		}
 		if numberText == "" {
@@ -1527,17 +1792,35 @@ func ScanA2AStreamWithOptions(ctx context.Context, body io.Reader, w io.Writer, 
 		}
 
 		for _, view := range fieldTail.Views(frame) {
-			dlpResult := sc.ScanTextForDLP(ctx, view.Joined)
-			if dlpResult.Incomplete {
-				return fmt.Errorf("%w: cross-event dlp scan incomplete: %s", ErrSSEStreamScanError, context.Cause(ctx).Error())
-			}
-			if !dlpResult.Clean {
-				if scanner.HasInspectionLimit(dlpResult.Matches) {
-					return sseDLPFindingError(dlpResult.Matches, "cross-event dlp")
+			if view.Key != "" {
+				if baseKey, isRaw := strings.CutSuffix(view.Key, "\x00raw"); isRaw {
+					scanner.RegisterStreamSubWindow(eventCtx, sc, "field:"+baseKey, view.Joined)
+				} else {
+					scanner.SyncStreamWindow(eventCtx, sc, "field:"+view.Key, view.Joined, "")
 				}
-				return fmt.Errorf("%w: cross-event dlp detected: %s",
-					sseFindingCause(ErrA2AStreamFinding, session.FindingDLP), sseDLPMatchNames(dlpResult.Matches))
 			}
+			dlpResult := sc.ScanTextForDLP(eventCtx, view.Joined)
+			if err := dlpResult.Err(); err != nil {
+				return fmt.Errorf("%w: %w", ErrSSEStreamScanError, err)
+			}
+			if len(dlpResult.Findings()) > 0 && scanner.CardRunAction(dlpResult.Findings(), config.ActionBlock) == config.ActionWarn {
+				var err error
+				dlpResult, err = scanNewSSEDLPWarnings(eventCtx, sc, dlpResult, sseDLPContinuation{tail: view.Tail, value: view.Value, cardTail: view.Tail, cardValue: view.Value, current: eventResult.DLPFindings}, GenericSSEScanOptions{})
+				if err != nil {
+					return err
+				}
+			}
+			if len(dlpResult.Findings()) == 0 {
+				continue
+			}
+			if recordNumberOnly(dlpResult.Findings()) {
+				continue
+			}
+			findingErr := fmt.Errorf("%w: cross-event dlp detected: %s", sseFindingCause(ErrA2AStreamFinding, dlpFindingKind(dlpResult.Findings())), sseDLPMatchNames(dlpResult.Findings()))
+			if scanner.HasInspectionLimit(dlpResult.Findings()) {
+				return sseDLPFindingError(dlpResult.Findings(), "cross-event dlp")
+			}
+			return findingErr
 		}
 		if fieldTail.Incomplete(frame) || fieldInjectionTail.Incomplete(frame) {
 			return fmt.Errorf("%w: cross-event inspection incomplete: event exceeds JSON field limits", ErrSSEStreamScanError)
@@ -1552,25 +1835,29 @@ func ScanA2AStreamWithOptions(ctx context.Context, body io.Reader, w io.Writer, 
 		if currentText != "" {
 			current := []byte(currentText)
 			injectionTail.advance(current, false)
-			dlpTail = advanceSSERollingTail(dlpTail, current, false, "")
-			cardTail = advanceSSERollingTail(cardTail, []byte(currentCardText), false, "")
+			tails.retain(&rollingDLP, currentText, "", false)
+			tails.retain(&rollingCards, currentCardText, "", false)
+			cardTail = rollingCards.String()
 			previousLastNumber = currentLastNumber
 		}
 
-		if warnedFinding != nil && opts.Warning.ConfirmFinding != nil {
-			if err := opts.Warning.ConfirmFinding(warnedFinding); err != nil {
-				return fmt.Errorf("a2a finding confirmation: %w", err)
-			}
+		// Preserve SSE id, event, and retry fields during delivery.
+		if marker := tails.marker(ErrA2AStreamFinding); marker != nil {
+			warnedFinding = errors.Join(warnedFinding, marker)
 		}
-
-		// Forward inspected event. Preserve id, event, and retry fields from the
-		// SSE reader so downstream consumers can correlate events, handle
-		// typed dispatching, and respect reconnection timing.
-		if werr := writeSSEEvent(w, event, reader.LastEventID(), reader.LastEventType(), reader.LastRetry()); werr != nil {
-			return fmt.Errorf("a2a stream write: %w", werr)
-		}
-		if flusher != nil {
-			flusher.Flush()
+		// Aggregate rolling tails advance by at least the extracted text;
+		// per-field JSON tails advance per path and share the documented 4 KiB
+		// aggregate holdback window.
+		finding, eventType, retry := warnedFinding, reader.LastEventType(), reader.LastRetry()
+		if err := holdback.add(len(currentText), len(event)+len(eventType)+len(retry), reader.LastEventID(), func(id string) error {
+			return opts.Warning.deliverWarnedEvent(finding, func() (bool, error) {
+				if err := writeSSEEvent(w, event, id, eventType, retry); err != nil {
+					return false, fmt.Errorf("a2a stream write: %w", err)
+				}
+				return flushSSEEvent(flusher, finding != nil && opts.Warning.DeliverFinding != nil)
+			})
+		}); err != nil {
+			return err
 		}
 	}
 }
@@ -1677,6 +1964,18 @@ func (r A2AScanResult) IsInfrastructureError() bool {
 	return true
 }
 
+// IsWordingOnly reports a finding made up of prompt-injection wording alone,
+// with the message fully inspected. A refusal it causes still stands but adds
+// no session score: a phrase match proves which words were present, not that
+// the session is under attack (DR-489, DR-490). Any DLP, URL, entropy, budget
+// or incomplete-inspection evidence keeps the existing signal.
+func (r A2AScanResult) IsWordingOnly() bool {
+	return !r.Clean && len(r.InjectFindings) > 0 &&
+		(len(r.DLPFindings) == 0 || scanner.OnlyInformational(r.DLPFindings)) &&
+		len(r.URLFindings) == 0 && r.EntropyFinding == nil &&
+		!r.BudgetExceeded && !r.InspectionIncomplete && r.ScanError == ""
+}
+
 // IsAdaptiveNeutral reports whether this A2A result should be score-neutral
 // for adaptive enforcement. It covers heuristic findings, protective
 // enforcement and infrastructure errors, but NOT config mismatch
@@ -1742,7 +2041,7 @@ func buildA2AReason(result A2AScanResult) string {
 		for _, m := range result.DLPFindings {
 			names = append(names, m.PatternName)
 		}
-		parts = append(parts, "DLP: "+strings.Join(names, ", "))
+		parts = append(parts, scanner.WithCompressionInspectionDetail("DLP: "+strings.Join(names, ", "), result.DLPFindings))
 	}
 	if result.EntropyFinding != nil {
 		parts = append(parts, contententropy.Reason(result.EntropyFinding))
@@ -1754,4 +2053,21 @@ func buildA2AReason(result A2AScanResult) string {
 		return "a2a: finding detected"
 	}
 	return "a2a: " + strings.Join(parts, "; ")
+}
+
+// Keep both passes of the long scan on one allowance, even when the
+// fixed window and card view are identical and independently clean.
+func scanA2ARollingDLP(ctx context.Context, sc *scanner.Scanner, tail, value, card string) scanner.TextDLPResult {
+	raw := normalize.FixedWindowSuffix(tail, rollingTailSize)
+	joined := tail + value
+	var fixed string
+	if raw != "" {
+		fixed = raw + value
+	}
+	scanner.SyncStreamWindow(ctx, sc, "a2a_rolling", joined, fixed)
+	result := sc.ScanTextForDLPWithTypedCardView(ctx, joined, card)
+	if fixed != "" && result.Err() == nil {
+		result = mergeInputDLP(result, sc.ScanTextForDLPWithTypedCardView(ctx, fixed, card))
+	}
+	return result
 }

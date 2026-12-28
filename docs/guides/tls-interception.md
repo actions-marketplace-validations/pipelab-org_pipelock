@@ -13,7 +13,7 @@ An HTTPS request through a CONNECT tunnel is encrypted end to end, so with inter
 
 This is expected behavior, not a bypass: tunnel-level controls still apply, but HTTPS content visibility does not exist unless Pipelock terminates TLS. Plaintext HTTP through the forward proxy is unaffected (its full URL and body are visible, so all scanners apply).
 
-When the forward proxy accepts CONNECT tunnels and interception is off, Pipelock prints a startup and hot-reload advisory so the coverage gap is never silent:
+When the forward proxy accepts CONNECT tunnels and interception is off, `pipelock run` prints this advisory at startup and on hot reload:
 
 ```text
 WARNING: tls_interception: TLS interception is disabled while the forward proxy accepts CONNECT tunnels. HTTPS traffic is not decrypted, so content scanning (request_body_scanning, response_scanning, path/query entropy, and body DLP) does not inspect HTTPS request paths, bodies, or responses. Pipelock still enforces controls that evaluate from CONNECT metadata or tunnel accounting (destination allowlist/blocklist, SSRF on the CONNECT host, rate limits, data budget, CONNECT handshake-header DLP, kill switch, and receipt gates); request_policy and contract rules that match inner HTTPS method, path, query, headers, or body require tls_interception. Enable tls_interception (and distribute its CA) to scan HTTPS content, or accept tunnel-level-only visibility for HTTPS content as a deliberate posture.
@@ -22,6 +22,18 @@ WARNING: tls_interception: TLS interception is disabled while the forward proxy 
 Enable interception (below) to scan HTTPS content, or accept tunnel-level-only HTTPS content visibility as a deliberate posture.
 
 ## Quick Start
+
+For a new setup, let `init` do it. It creates a new CA in its own `pipelock-ca-…` folder beside the config and turns inspection on. It never uses a CA that is already there, and it never deletes one. `pipelock exec` offers the CA to the program it starts, but a program can ignore the setting and then fail to open HTTPS sites. The system trust store isn't changed:
+
+```bash
+pipelock init --inspect-https --output ./pipelock.yaml
+pipelock run --config ./pipelock.yaml
+pipelock exec --config ./pipelock.yaml -- YOUR-AGENT    # in a second window
+```
+
+The config directory must be on a filesystem that supports hard links. If CA creation fails because the filesystem doesn't support them, use `--output` to choose another location. A failed setup can leave an unused CA directory behind.
+
+To add inspection to an existing config, or to trust the CA system-wide, follow the manual steps. If the config already has a `tls_interception` section, edit that section instead of appending another one:
 
 ```bash
 # 1. Generate a CA
@@ -39,6 +51,8 @@ EOF
 # 4. Run
 pipelock run --config pipelock.yaml
 ```
+
+`pipelock sandbox` and `pipelock guard` also use `tls_interception` for HTTPS traffic through their proxy. They load the CA before launching the workload and stop if the CA can't be loaded. The workload must trust that CA, as in [Step 2](#step-2-trust-the-ca), or its HTTPS clients reject the intercepted certificates. Restart the command after changing the TLS interception settings or CA files.
 
 ## Step 1: Generate the CA
 
@@ -116,6 +130,18 @@ certutil -addstore -f "ROOT" %USERPROFILE%\.pipelock\ca.pem
 ### Per-Application Trust
 
 Some tools ignore the system trust store. Set the CA path explicitly:
+
+**Chrome and Chromium on Linux**, including browsers started by Playwright or Puppeteer. Run these commands as the browser user.
+```bash
+nssdb="$HOME/.pki/nssdb"
+if [ ! -f "$nssdb/cert9.db" ] && [ -f "$HOME/.local/share/pki/nssdb/cert9.db" ]; then
+  nssdb="$HOME/.local/share/pki/nssdb"
+fi
+mkdir -p "$nssdb"
+certutil -d "sql:$nssdb" -A -t C,, -n "Pipelock CA" -i ~/.pipelock/ca.pem
+```
+
+Restart the browser after importing the CA. Chromium 146 and newer default to `~/.local/share/pki/nssdb` and prefer an existing `~/.pki/nssdb` database. The commands use the existing database when there is one. `certutil` is in `libnss3-tools` on Debian and Ubuntu, `nss-tools` on Red Hat-family distributions, `mozilla-nss-tools` on openSUSE, and `nss` on Arch. `pipelock contain install` imports the CA for the contained agent. See the [Chromium certificate management guide](https://chromium.googlesource.com/chromium/src/+/main/docs/linux/cert_management.md).
 
 **Node.js / npm:**
 ```bash
@@ -230,3 +256,57 @@ TLS interception adds latency for the MITM handshake. Pipelock mitigates this wi
 - ECDSA P-256 keys (faster than RSA for signing)
 
 For high-throughput environments, consider using passthrough for trusted high-volume domains.
+
+## Windows certificate revocation checking
+
+Windows Schannel/CryptoAPI clients, including built-in `curl.exe`, Git for Windows
+using Schannel, winget, and WinHTTP/.NET clients with revocation checking enabled,
+need a revocation source for intercepted leaf certificates. Without one they can
+report `CRYPT_E_NO_REVOCATION_CHECK` even when the CA is trusted or passed with
+`--cacert`.
+
+When interception is enabled, Pipelock advertises an HTTP CRL distribution point
+in new leaf certificates. The main listener serves an empty, CA-signed DER CRL at
+`/.well-known/pipelock/ca.crl` for GET and HEAD. The CRL is valid for 24 hours and
+refreshes one hour before expiry; HTTP responses permit caching for one hour.
+This supports certificate revocation checking compatibility for short-lived
+interception leaves. It is not a service for revoking individual certificates.
+
+The default URL uses the bound main listener address and actual port. Wildcard
+addresses (`0.0.0.0` or `::`) become `127.0.0.1`. For a local proxy, Windows can
+retrieve this loopback URL directly through WinHTTP, which normally bypasses
+proxies for loopback. An absolute-form proxy request to the listener's own
+loopback address and port at exactly this path is also answered locally. Other
+self-target paths and ports retain normal proxy handling and SSRF restrictions.
+
+For remote clients, wildcard or loopback defaults are not reachable on the proxy
+host. Configure an HTTP URL that the client can reach, routing it to the CRL
+endpoint on that same proxy instance:
+
+```yaml
+tls_interception:
+  enabled: true
+  crl_url: "http://proxy.vendor.example:8888/.well-known/pipelock/ca.crl"
+```
+
+Only ASCII `http://` URLs are accepted (percent-encode non-ASCII path text): HTTPS could require another certificate
+revocation check while retrieving the revocation list. Credentials and fragments
+are not accepted. `crl_url: "off"` omits the leaf distribution point and restores
+the previous certificate shape; Windows clients requiring revocation checks may
+then refuse these certificates. Omitted, null, and empty values use the default.
+OpenSSL, Go, Node, and Python clients do not normally fetch this CRL automatically.
+
+CAs generated by `pipelock tls init` permit CRL signing. If an imported CA lacks
+that key usage, Pipelock omits the distribution point and logs one warning per
+proxy process. Generate and distribute a replacement CA to enable compatibility.
+An unrelated hot reload retains the CRL cache; changing `crl_url` invalidates
+cached leaves. Replacing the CA switches the responder to the new issuer, so
+clients must trust that issuer and establish new TLS connections. The endpoint
+returns 404 when interception is disabled or the CA cannot sign CRLs, and 405 for
+methods other than GET and HEAD. Existing kill-switch enforcement also applies.
+
+With the local CA available, a Windows smoke request needs no revocation override:
+
+```powershell
+curl.exe --proxy http://127.0.0.1:8888 --cacert "$env:USERPROFILE\.pipelock\ca.pem" https://example.com/
+```

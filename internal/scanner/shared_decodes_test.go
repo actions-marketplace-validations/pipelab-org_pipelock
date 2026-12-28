@@ -271,12 +271,12 @@ func TestRetainDecodedMatchesChargesMatchStorage(t *testing.T) {
 	matches := make([]TextDLPMatch, 3)
 	var m decodingMemo
 	m.retainDecodedMatches(key, matches)
-	if want := len(key.text) + len(key.encoding) + 3*textDLPMatchSize; m.decodedMatchesBytes != want {
+	if want := decodedMatchEntrySize + len(key.encoding) + 3*textDLPMatchSize; m.decodedMatchesBytes != want {
 		t.Fatalf("charged %d bytes, want %d", m.decodedMatchesBytes, want)
 	}
 
 	var full decodingMemo
-	full.decodedMatchesBytes = maxDecodeTotalBytes - len(key.text) - len(key.encoding)
+	full.decodedMatchesBytes = maxDecodeTotalBytes - decodedMatchEntrySize - len(key.encoding)
 	full.retainDecodedMatches(key, matches)
 	if len(full.decodedMatches) != 0 {
 		t.Fatal("a result whose matches exceed the remaining budget was retained")
@@ -294,7 +294,7 @@ func TestRetainDecodedMatchesChargesSpareCapacity(t *testing.T) {
 	matches := make([]TextDLPMatch, 1, 4)
 	var m decodingMemo
 	m.retainDecodedMatches(key, matches)
-	if want := len(key.text) + len(key.encoding) + 4*textDLPMatchSize; m.decodedMatchesBytes != want {
+	if want := decodedMatchEntrySize + len(key.encoding) + 4*textDLPMatchSize; m.decodedMatchesBytes != want {
 		t.Fatalf("charged %d bytes, want %d", m.decodedMatchesBytes, want)
 	}
 }
@@ -313,9 +313,9 @@ func TestRetainChargesEachKeyOnce(t *testing.T) {
 
 	viewKey := decodingMemoKey{text: "aGVsbG8="}
 	views := []decodedResult{{text: "hello"}}
-	m.retainDecode(viewKey, views, true)
+	m.retainDecodeResult(viewKey, memoDecode{views: views, complete: true})
 	charged = m.retainedBytes
-	m.retainDecode(viewKey, views, true)
+	m.retainDecodeResult(viewKey, memoDecode{views: views, complete: true})
 	if m.retainedBytes != charged || len(m.views) != 1 {
 		t.Fatalf("second retain of one view key charged %d bytes, first %d", m.retainedBytes, charged)
 	}
@@ -325,5 +325,40 @@ func TestRetainChargesEachKeyOnce(t *testing.T) {
 	m.retainNormalized("Text", "text")
 	if m.retainedBytes != charged || len(m.normalized) != 1 {
 		t.Fatalf("second retain of one normalized text charged %d bytes, first %d", m.retainedBytes, charged)
+	}
+}
+
+func TestSharedDecodesSeedCleanScope(t *testing.T) {
+	sc := MustNew(testConfig())
+	t.Cleanup(sc.Close)
+	// The clean-text proof settles this segment before the record is used.
+	sc.inertSegmentsOnce.Do(func() {})
+	const segment = "springgardenweatherreport"
+	ctx, release := WithSharedDecodes(t.Context())
+	store := sharedDecodesFrom(ctx)
+	sc.ScanTextForDLPWithCardView(ctx, segment, segment)
+	if !store.hasSeedCleanSeg(segment, sc.seedMinWords, sc.seedVerifyChecksum) {
+		t.Error("clean segment was not recorded")
+	}
+	if store.hasSeedCleanSeg(segment, sc.seedMinWords+1, sc.seedVerifyChecksum) ||
+		store.hasSeedCleanSeg(segment, sc.seedMinWords, !sc.seedVerifyChecksum) {
+		t.Error("clean segment reused across seed settings")
+	}
+	// Verify clearAllLocked cleanup directly on a controlled store independent of pool reuse.
+	controlled := &sharedDecodes{}
+	controlled.addSeedCleanSeg(segment, sc.seedMinWords, sc.seedVerifyChecksum)
+	if !controlled.hasSeedCleanSeg(segment, sc.seedMinWords, sc.seedVerifyChecksum) {
+		t.Fatal("controlled store did not record clean segment")
+	}
+	controlled.mu.Lock()
+	controlled.clearAllLocked()
+	controlled.mu.Unlock()
+	if controlled.hasSeedCleanSeg(segment, sc.seedMinWords, sc.seedVerifyChecksum) {
+		t.Error("clean segment survived controlled store clearAllLocked")
+	}
+	release()
+	next := sharedDecodeContext(t)
+	if sharedDecodesFrom(next).hasSeedCleanSeg(segment, sc.seedMinWords, sc.seedVerifyChecksum) {
+		t.Error("clean segment leaked to next borrower")
 	}
 }

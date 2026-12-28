@@ -6,6 +6,7 @@ package anchor
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -13,6 +14,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/luckyPipewrench/pipelock/internal/evidence/receiptinput"
 
 	"github.com/spf13/cobra"
 
@@ -67,10 +70,10 @@ receipt signing key. The local backend is for deterministic tests and
 development. Rekor submission is recorded for later transparency-log audit;
 verify Rekor bundles with pipelock-verifier independent --rekor-log-key.`,
 		Args: cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
+		RunE: cliutil.WithOperatorPaths(func(cmd *cobra.Command, args []string) error {
 			opts.sessionExplicit = cmd.Flags().Changed("session")
 			return runReceipts(cmd.OutOrStdout(), args[0], opts)
-		},
+		}),
 	}
 	cmd.Flags().StringArrayVar(&opts.keys, "key", nil, "trusted signer public key (hex or file path); repeat for rotated chains")
 	cmd.Flags().StringVar(&opts.sessionID, "session", "proxy", "session ID inside the evidence directory when --dir is set")
@@ -87,6 +90,9 @@ verify Rekor bundles with pipelock-verifier independent --rekor-log-key.`,
 }
 
 func runReceipts(out io.Writer, target string, opts receiptsOptions) error {
+	if err := receiptinput.RefuseLocation(target, "anchor receipts", "the receipt anchor"); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
 	trustedKeys, err := resolveTrustedKeys(opts.keys)
 	if err != nil {
 		return err

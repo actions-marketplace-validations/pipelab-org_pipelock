@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"sort"
 	"strings"
 
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
@@ -103,8 +102,9 @@ type Finding struct {
 // Report is the result of Scan. When any atom finding exists the joint views
 // were not run: the producer must redact or reject first, then rescan.
 type Report struct {
-	kind     string
-	Findings []Finding
+	kind                 string
+	Findings             []Finding
+	InformationalMatches []scanner.TextDLPMatch
 }
 
 // Clean reports whether no view matched.
@@ -143,11 +143,22 @@ func firstPattern(res scanner.TextDLPResult) string {
 // Scan runs the union of views over p. It returns a *RejectionError only for
 // a budget refusal; detector hits are returned in the Report.
 func Scan(ctx context.Context, det Detector, p *Projection) (Report, error) {
+	return scanWithCleanCache(ctx, det, p, nil)
+}
+
+func scanWithCleanCache(ctx context.Context, det Detector, p *Projection, cleanCache *CachedDetector) (Report, error) {
 	rep := Report{kind: p.kind}
 	if det == nil {
 		return rep, errors.New("receiptcontent: scan requires a detector")
 	}
 
+	originalDetector := det
+	det = func(ctx context.Context, text string) scanner.TextDLPResult {
+		result := scanner.ApplyReceiptCardPolicy(text, originalDetector(ctx, text))
+		rep.InformationalMatches = append(rep.InformationalMatches, result.InformationalMatches...)
+		return result
+	}
+	scan := func(text string) scanner.TextDLPResult { return det(ctx, text) }
 	// (i) Every atom alone. Distinct texts are scanned once.
 	type atomVerdict struct {
 		pattern    string
@@ -155,10 +166,13 @@ func Scan(ctx context.Context, det Detector, p *Projection) (Report, error) {
 	}
 	verdict := make(map[string]atomVerdict, len(p.atoms))
 	for _, a := range p.atoms {
+		if a.BridgeOnly {
+			continue // read by the fragment search alone
+		}
 		cached, seen := verdict[a.Text]
 		pattern, contextual := cached.pattern, cached.contextual
 		if !seen {
-			res := det(ctx, a.Text)
+			res := scan(a.Text)
 			if err := res.Err(); err != nil {
 				return rep, err
 			}
@@ -179,7 +193,7 @@ func Scan(ctx context.Context, det Detector, p *Projection) (Report, error) {
 	}
 
 	// (iv) The structured content projection, for context-dependent rules.
-	res := det(ctx, string(p.structured))
+	res := scan(string(p.structured))
 	if err := res.Err(); err != nil {
 		return rep, err
 	}
@@ -192,14 +206,14 @@ func Scan(ctx context.Context, det Detector, p *Projection) (Report, error) {
 	var values strings.Builder
 	var valuePaths, valueFields []string
 	for _, a := range p.atoms {
-		if a.Kind == AtomValue {
+		if a.Kind == AtomValue && !a.BridgeOnly {
 			values.WriteString(a.Text)
 			valuePaths = append(valuePaths, a.Path)
 			valueFields = append(valueFields, a.Field)
 		}
 	}
 	if values.Len() > 0 {
-		res := det(ctx, values.String())
+		res := scan(values.String())
 		if err := res.Err(); err != nil {
 			return rep, err
 		}
@@ -210,7 +224,9 @@ func Scan(ctx context.Context, det Detector, p *Projection) (Report, error) {
 	}
 
 	// (iii) Bounded fragment-aware reconstruction.
-	f, err := scanFragments(ctx, det, p)
+	f, err := scanFragmentsWithCache(ctx, det, p, cleanCache, func() bool {
+		return len(rep.InformationalMatches) == 0
+	})
 	if err != nil {
 		return rep, err
 	}
@@ -223,7 +239,7 @@ func Scan(ctx context.Context, det Detector, p *Projection) (Report, error) {
 // scanFragments reuses the scanner's ordered-subsequence combination order.
 // Client-influenced atoms combine freely. A fixed value or derived mirror can
 // carry no client fragment, so it joins a combination only as the single
-// bridge piece (see bridgeFragments), and repeated fixed text counts once.
+// bridge piece (see bridgeFragmentsWithSkip), and repeated fixed text counts once.
 // A projection with at most scanner.SubsequenceMaxParts candidates is searched at sizes
 // 2..scanner.SubsequenceMaxSize, the same sizes the request path combines,
 // and is refused before any candidate is built when that work exceeds
@@ -232,9 +248,17 @@ func Scan(ctx context.Context, det Detector, p *Projection) (Report, error) {
 // The wide path runs the largest complete search in
 // {3, 2} whose byte total and candidate count stay inside the limits of the
 // 20-part search, and refuses before building a candidate when even the pairs
-// do not fit. It never scans a prefix of a larger combination set. Joins of
-// 4 stay inside the 20-part receipt.
+// do not fit. It never scans a prefix of a larger combination set. Before any
+// fragment is enumerated, admitBridges also preflights the bridged search in
+// {max(maxSize, 3) .. 3}: receipts of at most 20 client parts try size 4 and
+// fall back to size 3 if the 4-part bridged search exceeds the bound, keeping
+// admission monotonic across the 20-part boundary, and never narrow below 3.
+// Joins of 4 stay inside the 20-part receipt.
 func scanFragments(ctx context.Context, det Detector, p *Projection) (*Finding, error) {
+	return scanFragmentsWithCache(ctx, det, p, nil, nil)
+}
+
+func scanFragmentsWithCache(ctx context.Context, det Detector, p *Projection, cleanCache *CachedDetector, noInfo func() bool) (*Finding, error) {
 	var parts, paths, fields []string
 	var positions []int
 	var bridges []fragmentPiece
@@ -245,7 +269,8 @@ func scanFragments(ctx context.Context, det Detector, p *Projection) (*Finding, 
 	// bridge set once, at its first position.
 	for i, a := range p.atoms {
 		if a.Standalone {
-			continue // scanned alone, structured and joined; never a fragment
+			// Scanned alone, structured and joined; never a candidate or a bridge.
+			continue
 		}
 		if a.Fixed {
 			if _, dup := bridged[a.Text]; !dup {
@@ -272,19 +297,143 @@ func scanFragments(ctx context.Context, det Detector, p *Projection) (*Finding, 
 		}
 		maxSize = size
 	}
+	var cands []fragmentPiece
+	bridgeSize := 0
+	if n > 0 && len(bridges) > 0 {
+		cands = make([]fragmentPiece, len(parts))
+		for i := range cands {
+			cands[i] = fragmentPiece{text: parts[i], path: paths[i], field: fields[i], pos: positions[i]}
+		}
+		// A two-part client search still needs a third slot for the bridge.
+		var err error
+		bridgeSize, err = admitBridges(p.kind, cands, bridges, max(maxSize, 3))
+		if err != nil {
+			return nil, err
+		}
+	}
+	var cover fragmentCoverage
+	if cleanCache != nil {
+		cover = cleanCache.fragmentCoverage(parts, maxSize, cands, bridges, bridgeSize)
+	}
+	record := func(plainWR, bridgeWR bool) {
+		if noInfo != nil && !noInfo() {
+			return
+		}
+		cleanCache.recordCleanTuple(parts, maxSize, maxSize <= 3 && plainWR)
+		if bridgeSize > 0 {
+			cleanCache.recordCleanBridgeTuple(cands, bridges, bridgeSize, bridgeSize <= 3 && bridgeWR)
+		}
+	}
+	if cleanCache != nil && (n >= 2 || len(cands) > 0) {
+		if cover.complete(n, len(cands), len(bridges)) {
+			if ctx.Err() != nil {
+				return nil, scanner.ErrTextDLPIncomplete
+			}
+			record(cover.plainWR, cover.bridgeWR)
+			return nil, nil
+		}
+		if cleanCache.fragmentProver != nil && ctx.Err() == nil {
+			proof := scanner.ReceiptFragmentProofInput{Parts: parts, MaxSize: maxSize, BridgeSize: bridgeSize, PartPositions: positions, BridgePositions: []int{}}
+			if len(cands) > 0 {
+				proof.Bridges = make([]string, len(bridges))
+				proof.BridgePositions = make([]int, len(bridges))
+				for i, br := range bridges {
+					proof.Bridges[i], proof.BridgePositions[i] = br.text, br.pos
+				}
+			}
+			used := cover.applyTo(&proof, n, len(cands) > 0)
+			if cleanCache.fragmentProver(ctx, proof) {
+				if ctx.Err() != nil {
+					return nil, scanner.ErrTextDLPIncomplete
+				}
+				// A full-graph prover proof covers all combinations with
+				// replacement; an uncovered-graph proof preserves that closure
+				// inductively whenever every covered entry it relied on had it.
+				record(!used || n < 2 || cover.plainWR, !used || len(cands) == 0 || cover.bridgeWR)
+				return nil, nil
+			}
+			if ctx.Err() != nil {
+				return nil, scanner.ErrTextDLPIncomplete
+			}
+		}
+	}
 	if n >= 2 {
-		if f, err := combineFragments(ctx, det, parts, paths, fields, maxSize); f != nil || err != nil {
+		if f, err := combineFragmentsWithSkip(ctx, det, parts, paths, fields, maxSize, cover.plain, cover.plainAlt); f != nil || err != nil {
 			return f, err
 		}
 	}
-	if n == 0 || len(bridges) == 0 {
-		return nil, nil
+	if len(cands) > 0 {
+		if f, err := bridgeFragmentsWithSkip(ctx, det, cands, bridges, bridgeSize, cover.bridge, cover.bridgeAlt); f != nil || err != nil {
+			return f, err
+		}
 	}
-	cands := make([]fragmentPiece, len(parts))
-	for i := range cands {
-		cands[i] = fragmentPiece{text: parts[i], path: paths[i], field: fields[i], pos: positions[i]}
+	if cleanCache != nil && ctx.Err() == nil {
+		record(false, false)
 	}
-	return bridgeFragments(ctx, det, p.kind, cands, bridges, maxSize)
+	return nil, nil
+}
+
+// fragmentCoverage is what earlier clean proofs already cover of one search:
+// up to two for the plain combinations and up to two for the bridged ones.
+type fragmentCoverage struct {
+	plain, plainAlt   []bool
+	bridge, bridgeAlt bridgeCoverage
+	plainWR, bridgeWR bool
+}
+
+func (d *CachedDetector) fragmentCoverage(parts []string, maxSize int, cands, bridges []fragmentPiece, bridgeSize int) fragmentCoverage {
+	var c fragmentCoverage
+	if len(parts) >= 2 {
+		found := d.matchCleanSubsequence(parts, maxSize)
+		c.plain, c.plainAlt = coverageMask(found.primary, len(parts)), coverageMask(found.alt, len(parts))
+		c.plainWR = found.withReplacement
+	}
+	if len(cands) > 0 {
+		c.bridge, c.bridgeAlt, c.bridgeWR = d.matchCleanBridgeSubsequence(cands, bridges, bridgeSize)
+	}
+	return c
+}
+
+// complete reports whether one earlier proof covers the whole plain search and
+// one covers the whole bridged search.
+func (c *fragmentCoverage) complete(parts, cands, bridges int) bool {
+	return (parts < 2 || len(c.plain) == parts && allTrue(c.plain)) &&
+		(cands == 0 || len(c.bridge.cands) == cands && len(c.bridge.bridges) == bridges && allTrue(c.bridge.cands) && allTrue(c.bridge.bridges))
+}
+
+// applyTo restricts proof to uncovered combinations and reports whether it
+// relied on any coverage. The proof graph walks plain and bridged combinations
+// together, so a part counts as covered only when both searches cover it.
+func (c *fragmentCoverage) applyTo(proof *scanner.ReceiptFragmentProofInput, parts int, bridged bool) bool {
+	merge := func(plain []bool, bridge bridgeCoverage) (partMask, bridgeMask []bool, used bool) {
+		partMask = make([]bool, parts)
+		for i := range partMask {
+			partMask[i] = (parts < 2 || len(plain) == parts && plain[i]) &&
+				(!bridged || len(bridge.cands) == parts && bridge.cands[i])
+			used = used || partMask[i]
+		}
+		for _, ok := range bridge.bridges {
+			used = used || ok
+		}
+		if !used {
+			return nil, nil, false
+		}
+		return partMask, bridge.bridges, true
+	}
+	var used, usedAlt bool
+	proof.CoveredParts, proof.CoveredBridges, used = merge(c.plain, c.bridge)
+	// Where a search has no second proof, its first one still applies.
+	plainAlt, bridgeAlt := c.plainAlt, c.bridgeAlt
+	if plainAlt == nil {
+		plainAlt = c.plain
+	}
+	if bridgeAlt.cands == nil {
+		bridgeAlt = c.bridge
+	}
+	if c.plainAlt != nil || c.bridgeAlt.cands != nil {
+		proof.AltCoveredParts, proof.AltCoveredBridges, usedAlt = merge(plainAlt, bridgeAlt)
+	}
+	return used || usedAlt
 }
 
 // fragmentPiece is one fixed value standing in a bridged combination. pos is
@@ -295,39 +444,98 @@ type fragmentPiece struct {
 	pos               int
 }
 
-// bridgeFragments completes the search over combinations that hold exactly one
+// admitBridges selects the widest bridged search in maxSize..3 that fits the
+// reconstruction byte and candidate bounds before any fragment is built.
+// Receipts of at most SubsequenceMaxParts client atoms try size 4 and fall
+// back to size 3 when the 4-part bridged term exceeds the limit so admission
+// stays monotonic across the 20-atom boundary. It never narrows below size 3:
+// if the complete 3-part bridged search exceeds the bound, it refuses with
+// ViewBudget.
+func admitBridges(kind string, cands, bridges []fragmentPiece, maxSize int) (int, error) {
+	limit, limitOK := combinationCandidates(scanner.SubsequenceMaxParts, scanner.SubsequenceMaxSize)
+	if !limitOK {
+		return 0, &RejectionError{Kind: kind, View: ViewBudget, Reason: fmt.Sprintf("%d content atoms and %d fixed values exceed the reconstruction work bound", len(cands), len(bridges))}
+	}
+	for size := max(maxSize, 3); size >= 3; size-- {
+		work, workOK := bridgedWork(cands, bridges, size)
+		calls, callsOK := bridgedCandidates(len(cands), len(bridges), size)
+		if workOK && callsOK && work <= maxFragmentWorkBytes && calls <= limit {
+			return size, nil
+		}
+	}
+	return 0, &RejectionError{Kind: kind, View: ViewBudget, Reason: fmt.Sprintf("%d content atoms and %d fixed values exceed the reconstruction work bound", len(cands), len(bridges))}
+}
+
+type bridgeCoverage struct {
+	cands, bridges []bool
+}
+
+func coversCombination(covered []bool, idx []int) bool {
+	if len(covered) == 0 {
+		return false
+	}
+	for _, i := range idx {
+		if !covered[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func allTrue(mask []bool) bool {
+	for _, ok := range mask {
+		if !ok {
+			return false
+		}
+	}
+	return len(mask) > 0
+}
+
+// bridgeFragmentsWithSkip completes the search over combinations that hold exactly one
 // fixed value. A fixed value cannot carry a client fragment, but the text a
 // detector matches may contain one: a credential with "local" inside it, split
 // as the client text before and after, reassembles only through the receipt's
 // own "local". Combinations of fixed values alone, or with two or more of
 // them, are not searched; they hold no client text or need a secret that
-// contains two separate constants. The search size is the one the client-only
-// search used, lowered to the widest that fits the same limits. It is never a
-// prefix of a larger combination set, and a receipt whose pairs do not fit is
-// refused, which the client-only search would also have done.
-func bridgeFragments(ctx context.Context, det Detector, kind string, cands, bridges []fragmentPiece, maxSize int) (*Finding, error) {
-	size := widestBridgedSearch(cands, bridges, maxSize)
-	if size < 2 {
-		return nil, &RejectionError{Kind: kind, View: ViewBudget, Reason: fmt.Sprintf("%d content atoms and %d fixed values exceed the reconstruction work bound", len(cands), len(bridges))}
+// contains two separate constants. Callers must call admitBridges first.
+func bridgeFragmentsWithSkip(ctx context.Context, det Detector, cands, bridges []fragmentPiece, maxSize int, covered, alt bridgeCoverage) (*Finding, error) {
+	if ctx.Err() != nil {
+		return nil, scanner.ErrTextDLPIncomplete
 	}
 	var b strings.Builder
 	seen := make(map[string]struct{})
-	piece := make([]fragmentPiece, 0, size)
-	for k := 2; k <= size && k-1 <= len(cands); k++ {
+	piece := make([]fragmentPiece, 0, maxSize)
+	for k := 2; k <= maxSize && k-1 <= len(cands); k++ {
 		idx := make([]int, k-1)
 		for i := range idx {
 			idx[i] = i
 		}
 		for {
-			for _, br := range bridges {
+			var candidateBytes int
+			for _, i := range idx {
+				candidateBytes += len(cands[i].text)
+			}
+			skipCovered, skipAlt := coversCombination(covered.cands, idx), coversCombination(alt.cands, idx)
+			for brIdx, br := range bridges {
+				if skipCovered && covered.bridges[brIdx] || skipAlt && alt.bridges[brIdx] {
+					continue
+				}
 				piece = piece[:0]
 				for _, i := range idx {
 					piece = append(piece, cands[i])
 				}
+				// Candidate indices are already in projection order. Insert
+				// the bridge before running the same reconstruction orders.
 				piece = append(piece, br)
-				sort.SliceStable(piece, func(i, j int) bool { return piece[i].pos < piece[j].pos })
+				at := len(piece) - 1
+				for at > 0 && piece[at-1].pos > br.pos {
+					piece[at] = piece[at-1]
+					at--
+				}
+				piece[at] = br
 				for _, order := range fragmentOrders[k] {
 					b.Reset()
+					b.Grow(candidateBytes + len(br.text))
 					for _, o := range order {
 						b.WriteString(piece[o].text)
 					}
@@ -355,28 +563,10 @@ func bridgeFragments(ctx context.Context, det Detector, kind string, cands, brid
 			}
 		}
 	}
+	if ctx.Err() != nil {
+		return nil, scanner.ErrTextDLPIncomplete
+	}
 	return nil, nil
-}
-
-// widestBridgedSearch returns the largest size in maxSize..2 whose bridged
-// combinations fit the byte budget and the candidate count of a full 20-part
-// search, or 0 when even pairs do not fit.
-func widestBridgedSearch(cands, bridges []fragmentPiece, maxSize int) int {
-	limit, ok := combinationCandidates(scanner.SubsequenceMaxParts, scanner.SubsequenceMaxSize)
-	if !ok || limit <= 0 {
-		return 0
-	}
-	for size := maxSize; size >= 2; size-- {
-		if size-1 > len(cands) {
-			continue
-		}
-		work, wok := bridgedWork(cands, bridges, size)
-		calls, cok := bridgedCandidates(len(cands), len(bridges), size)
-		if wok && cok && work <= maxFragmentWorkBytes && calls <= limit {
-			return size
-		}
-	}
-	return 0
 }
 
 // bridgedCandidates is the number of detector calls a bridged search of sizes
@@ -455,7 +645,10 @@ func bridgedWork(cands, bridges []fragmentPiece, maxSize int) (int64, bool) {
 // 2 and 3 fragments is tried, and both directions of 4. Projection order is
 // fixed by the schema's sorted keys, so a caller choosing which field holds
 // which fragment controls the order.
-func combineFragments(ctx context.Context, det Detector, parts, paths, fields []string, maxSize int) (*Finding, error) {
+func combineFragmentsWithSkip(ctx context.Context, det Detector, parts, paths, fields []string, maxSize int, covered, alt []bool) (*Finding, error) {
+	if ctx.Err() != nil {
+		return nil, scanner.ErrTextDLPIncomplete
+	}
 	n := len(parts)
 	var b strings.Builder
 	// Repeated occurrences retain their combination positions, but equal
@@ -467,8 +660,19 @@ func combineFragments(ctx context.Context, det Detector, parts, paths, fields []
 			idx[i] = i
 		}
 		for {
+			if len(covered) == n && coversCombination(covered, idx) || len(alt) == n && coversCombination(alt, idx) {
+				if !scanner.NextSubsequence(idx, n) {
+					break
+				}
+				continue
+			}
+			var candidateBytes int
+			for _, i := range idx {
+				candidateBytes += len(parts[i])
+			}
 			for _, order := range fragmentOrders[size] {
 				b.Reset()
+				b.Grow(candidateBytes)
 				for _, o := range order {
 					b.WriteString(parts[idx[o]])
 				}
@@ -494,6 +698,9 @@ func combineFragments(ctx context.Context, det Detector, parts, paths, fields []
 				break
 			}
 		}
+	}
+	if ctx.Err() != nil {
+		return nil, scanner.ErrTextDLPIncomplete
 	}
 	return nil, nil
 }

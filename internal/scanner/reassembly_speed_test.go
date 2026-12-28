@@ -6,6 +6,7 @@ package scanner
 import (
 	"context"
 	"encoding/base64"
+	"fmt"
 	"reflect"
 	"regexp"
 	"strings"
@@ -109,23 +110,51 @@ func TestReassemblyEmptyTerminalReuse(t *testing.T) {
 func TestReassemblyEmptyRetentionBounds(t *testing.T) {
 	p := reassemblyMarkerPlan(t)
 	key := assembledEmptyKey{p, "record", textDLPAllPatterns, false}
-	p.emptyTerminalBytes = maxDecodeTotalBytes
+	targetShard := emptyTerminalShardIndex(key)
+	sh := &p.emptyShards[targetShard]
+
+	oversize := assembledEmptyKey{p, strings.Repeat("a", emptyTerminalShardBytes+1), textDLPAllPatterns, false}
+	p.emptyTerminal(oversize, true)
+	for i := range p.emptyShards {
+		if len(p.emptyShards[i].cur) != 0 {
+			t.Fatal("byte retention limit ignored")
+		}
+	}
+
+	var firstInShard, secondInShard assembledEmptyKey
+	filled := 0
+	for index := 1; filled < emptyTerminalShardCap; index++ {
+		cand := assembledEmptyKey{p, fmt.Sprintf("entry-%d", index), textDLPAllPatterns, false}
+		if emptyTerminalShardIndex(cand) != targetShard {
+			continue
+		}
+		p.emptyTerminal(cand, true)
+		switch filled {
+		case 0:
+			firstInShard = cand
+		case 1:
+			secondInShard = cand
+		}
+		filled++
+	}
+	if !p.emptyTerminal(firstInShard, false) {
+		t.Fatal("full shard lost existing proof")
+	}
 	p.emptyTerminal(key, true)
-	if len(p.emptyTerminals) != 0 {
-		t.Fatal("byte retention limit ignored")
+	if len(sh.cur) != 1 || len(sh.prev) != emptyTerminalShardCap || !p.emptyTerminal(key, false) || !p.emptyTerminal(firstInShard, false) {
+		t.Fatal("entry limit did not roll over to a new generation")
 	}
-	p.emptyTerminalBytes = 0
-	p.emptyTerminals = make(map[assembledEmptyKey]struct{}, maxDecodeCandidates)
-	for index := range maxDecodeCandidates {
-		p.emptyTerminals[assembledEmptyKey{p, string(rune(index)), textDLPAllPatterns, false}] = struct{}{}
+	if len(sh.cur) != 1 || sh.bytes != len(key.text) {
+		t.Fatal("reading the previous generation changed current retention")
 	}
-	existing := assembledEmptyKey{p, string(rune(1)), textDLPAllPatterns, false}
-	if !p.emptyTerminal(existing, true) {
-		t.Fatal("full cache lost existing proof")
+	largeText := strings.Repeat("b", emptyTerminalShardBytes)
+	large := assembledEmptyKey{p, largeText, textDLPAllPatterns, false}
+	for suffix := 0; emptyTerminalShardIndex(large) != targetShard; suffix++ {
+		large.text = fmt.Sprintf("%x", suffix) + largeText[len(fmt.Sprintf("%x", suffix)):]
 	}
-	p.emptyTerminal(key, true)
-	if len(p.emptyTerminals) != maxDecodeCandidates || p.emptyTerminal(key, false) {
-		t.Fatal("entry retention limit ignored")
+	p.emptyTerminal(large, true)
+	if !p.emptyTerminal(large, false) || p.emptyTerminal(secondInShard, false) {
+		t.Fatal("byte limit did not evict the oldest generation")
 	}
 	body := reassemblyBang(base64.RawStdEncoding.EncodeToString([]byte("MARK1234")))
 	memo := &decodingMemo{reassemblyPlan: p, reassemblyDeferred: true}
@@ -303,27 +332,30 @@ func TestSharedDecodedCoreNormalization(t *testing.T) {
 	shared := sharedDecodesFrom(ctx)
 	plain := inspectionLimitAWSKey()
 	separated := plain[:4] + "\u200b" + plain[4:]
-	first := shared.matchDecoded(decodedMatchKey{scanner: sc, text: plain, encoding: encodingBase64, core: true})
-	second := shared.matchDecoded(decodedMatchKey{scanner: sc, text: separated, encoding: encodingBase64, core: true})
+	first := shared.matchDecoded(decodedMatchKey{scanner: sc, text: plain, encoding: encodingBase64, core: true}, nil)
+	second := shared.matchDecoded(decodedMatchKey{scanner: sc, text: separated, encoding: encodingBase64, core: true}, nil)
 	if len(first) == 0 || !reflect.DeepEqual(first, second) || len(shared.store.decodedMatches) != 1 {
 		t.Fatal("core normalization changed findings or repeated matching")
 	}
 	if _, ok := (&decodingMemo{shared: shared}).cachedDecodedMatches(decodedMatchKey{scanner: sc, text: plain, encoding: encodingBase64, core: true}); ok {
 		t.Fatal("normalized cache key aliased a raw-source lookup")
 	}
-	shared.matchDecoded(decodedMatchKey{scanner: sc, text: plain, encoding: encodingBase64})
-	shared.matchDecoded(decodedMatchKey{scanner: sc, text: separated, encoding: encodingBase64})
+	shared.matchDecoded(decodedMatchKey{scanner: sc, text: plain, encoding: encodingBase64}, nil)
+	shared.matchDecoded(decodedMatchKey{scanner: sc, text: separated, encoding: encodingBase64}, nil)
 	if len(shared.store.decodedMatches) != 3 {
 		t.Fatal("configured source identity was lost")
 	}
-	// One normalization leaves a Cyrillic base letter; the next turns it into
-	// an ASCII credential byte. A normalized cache key must not skip that pass.
+	// One normalization maps the base letter that mark removal exposes to the
+	// credential byte. The raw source and that output stay different cache keys.
 	raw := plain[:4] + "\u0401" + plain[5:]
 	once := normalize.ForDLP(raw)
-	before := shared.matchDecoded(decodedMatchKey{scanner: sc, text: raw, encoding: encodingHex, core: true})
-	after := shared.matchDecoded(decodedMatchKey{scanner: sc, text: once, encoding: encodingHex, core: true})
-	if len(before) != 0 || len(after) == 0 {
-		t.Fatal("normalization depth was lost", before, after)
+	before := shared.matchDecoded(decodedMatchKey{scanner: sc, text: raw, encoding: encodingHex, core: true}, nil)
+	after := shared.matchDecoded(decodedMatchKey{scanner: sc, text: once, encoding: encodingHex, core: true}, nil)
+	if once == raw || normalize.ForDLP(once) != once {
+		t.Fatalf("precomposed letter did not settle in one pass: %q", once)
+	}
+	if len(before) == 0 || len(after) == 0 {
+		t.Fatal("precomposed letter was not matched as a credential byte", before, after)
 	}
 }
 

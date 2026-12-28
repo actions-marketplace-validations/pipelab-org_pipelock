@@ -28,9 +28,11 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/coveragecert"
 	"github.com/luckyPipewrench/pipelock/internal/evidence/endproof"
+	"github.com/luckyPipewrench/pipelock/internal/evidence/receiptinput"
 	"github.com/luckyPipewrench/pipelock/internal/evidenceview"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
+	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
 
 const (
@@ -274,6 +276,14 @@ func TestViewCmd_SingleSession_RendersHTML(t *testing.T) {
 	}
 
 	html := stdout.String()
+	for _, want := range []string{
+		"<th>Overall verdict</th>", "<td>https://api.vendor.example</td>",
+		`href="#decision-1"`, `id="decision-1"`, "Overall verdict: block", "Action ID",
+	} {
+		if !strings.Contains(html, want) {
+			t.Errorf("missing receipt lookup text %q", want)
+		}
+	}
 	// Must contain the four bounded scorecard line labels.
 	for _, label := range []string{"Authentic", "Untampered", "Anchored", "Completeness"} {
 		if !strings.Contains(html, label) {
@@ -586,7 +596,7 @@ func TestServeCmd_NoLicenseRequired(t *testing.T) {
 	var listenLine string
 	select {
 	case listenLine = <-stdout.ch:
-	case <-time.After(5 * time.Second):
+	case <-time.After(testwait.Deadline(5 * time.Second)):
 		t.Fatalf("free serve did not bind without a license; output=%s", stdout.String())
 	}
 	endpoint := strings.TrimSpace(strings.TrimPrefix(listenLine, "pipelock evidence serve listening on "))
@@ -621,7 +631,7 @@ func TestServeCmd_NoLicenseRequired(t *testing.T) {
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("serve shutdown error = %v, want context canceled", err)
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(testwait.Deadline(5 * time.Second)):
 		t.Fatal("serve did not shut down after context cancellation")
 	}
 }
@@ -896,6 +906,29 @@ func TestExpireCmd_RetentionDisabledIsNoOp(t *testing.T) {
 	}
 	if !strings.Contains(buf.String(), "retention disabled") {
 		t.Fatalf("output = %q, want disabled note", buf.String())
+	}
+}
+
+func TestExpireCmd_RefusesReceiptProfileDirectory(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	profile := filepath.Join(dir, "stream.receipt-v3.jsonl")
+	content := []byte("{\"kind\":\"example\"}\n")
+	if err := os.WriteFile(profile, content, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	cmd := Cmd()
+	cmd.SetOut(&buf)
+	cmd.SetErr(&buf)
+	cmd.SetArgs([]string{"expire", "--receipt-dir", dir, "--retention-days", "1"})
+	err := cmd.Execute()
+	if !errors.Is(err, receiptinput.ErrUnsupported) || !strings.Contains(err.Error(), "pipelock verify-receipt --chain") {
+		t.Fatalf("expire on a receipt-profile directory = %v, want the unsupported-format refusal with directory verifier guidance", err)
+	}
+	after, readErr := os.ReadFile(filepath.Clean(profile))
+	if readErr != nil || !bytes.Equal(after, content) {
+		t.Fatalf("receipt-profile file changed: %q, %v", after, readErr)
 	}
 }
 
@@ -1473,6 +1506,17 @@ func TestExpireCmd_ErrorPaths(t *testing.T) {
 			},
 			wantErr: "flight recorder",
 		},
+		{
+			name: "v3_directory",
+			args: func(t *testing.T) []string {
+				dir := t.TempDir()
+				if err := os.WriteFile(filepath.Join(dir, "stream.receipt-v3.jsonl"), nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				return []string{"expire", "--receipt-dir", dir, "--retention-days", "0"}
+			},
+			wantErr: "evidence expire: receipt v3 evidence is not supported",
+		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
@@ -1487,6 +1531,33 @@ func TestExpireCmd_ErrorPaths(t *testing.T) {
 			}
 			if !strings.Contains(err.Error(), tt.wantErr) {
 				t.Fatalf("error = %q, want substring %q", err.Error(), tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestEvidenceServeHandlerRefusesNewReceiptProfiles(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		profileAtRoot bool
+	}{{"root", true}, {"location", false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			location := filepath.Join(root, "child")
+			if err := os.Mkdir(location, 0o750); err != nil {
+				t.Fatal(err)
+			}
+			target := location
+			if tc.profileAtRoot {
+				target = root
+			}
+			if err := os.WriteFile(filepath.Join(target, "stream.receipt-v3.jsonl"), nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			response := httptest.NewRecorder()
+			evidenceServeHandler(recorder.EvidenceLocation{Root: root, Dir: location}, "session").ServeHTTP(response, httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/", nil))
+			if response.Code != http.StatusUnprocessableEntity || !strings.Contains(response.Body.String(), "receipt v3 evidence") {
+				t.Fatalf("status %d body %q", response.Code, response.Body.String())
 			}
 		})
 	}

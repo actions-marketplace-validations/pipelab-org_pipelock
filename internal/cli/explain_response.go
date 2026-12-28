@@ -72,7 +72,7 @@ func explainResponseCmd() *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:   "response",
-		Short: "Explain an HTTP response-body prompt-injection block",
+		Short: "Explain an HTTP response-body wording-rule block",
 		Long: `Read a saved HTTP response body from stdin and run ScanResponseBodyWithSuppress, the raw-body scanner used by intercept, forward, reverse, and non-HTML fetch. The report names every matching pattern and gives the matching scanner view, byte offset, length, and fingerprints for the body and match.
 
 This is not a replay of a live fetch HTML block. Fetch HTML is scanned after hidden-content extraction and readability, using the final response URL for destination-scoped suppress entries. Piping a saved HTML document can therefore disagree with a live fetch verdict. Reconstruct the extracted scan input when diagnosing a fetch HTML block.
@@ -144,6 +144,9 @@ func newResponseExplainReport(cfg *config.Config, cfgLabel string, body []byte) 
 	if !cfg.ResponseScanning.Enabled && cfg.PromptInjectionMode() == config.ActionBlock {
 		report.Notes = append(report.Notes, "response_scanning.enabled is false; only the immutable core response floor ran, and runtime treats those hits as block")
 	}
+	for _, w := range cfg.LegacyAskWarnings() {
+		report.Notes = append(report.Notes, w.Field+": "+w.Message)
+	}
 	return report
 }
 
@@ -159,6 +162,9 @@ func buildResponseExplainReport(ctx context.Context, cfg *config.Config, cfgLabe
 	}
 	for _, w := range bundleResult.Warnings {
 		report.Notes = append(report.Notes, escapeExplainEventTerminalControls("rule bundle warning: "+w))
+	}
+	if cfg.PromptInjectionMode() == config.ActionAllow {
+		report.Notes = append(report.Notes, explainNoWordingRuleNote)
 	}
 	cfg.Internal = nil
 	sc, err := scanner.New(cfg)
@@ -193,6 +199,9 @@ func buildResponseExplainReport(ctx context.Context, cfg *config.Config, cfgLabe
 		report.Error = escapeExplainEventTerminalControls(result.ScanError)
 		return report, nil
 	}
+	if len(result.Matches) > 0 || len(result.WarnedMatches) > 0 {
+		report.Notes = append(report.Notes, explainWordingTaintWarning)
+	}
 	if result.Clean {
 		return report, nil
 	}
@@ -202,8 +211,6 @@ func buildResponseExplainReport(ctx context.Context, cfg *config.Config, cfgLabe
 		report.Notes = append(report.Notes, "response_scanning.action is warn, so runtime forwards this response and logs the finding")
 	case config.ActionStrip:
 		report.Notes = append(report.Notes, "response_scanning.action is strip; runtime redacts matches when transformation is possible, otherwise blocks")
-	case config.ActionAsk:
-		report.Notes = append(report.Notes, "response_scanning.action is ask; runtime prompts an approver before releasing the response, and hard-blocks when none is configured, which is the verdict shown here")
 	}
 	if len(result.Matches) > 0 {
 		report.Notes = append(report.Notes, "Response finding kinds: "+session.DescribeFindingKinds([]session.HostileFindingKind{session.FindingWording})+".")

@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/audit"
+	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
 
 func TestSummaryRejectsFailedVerifier(t *testing.T) {
@@ -176,7 +177,7 @@ func TestFailedSignalHasBoundedWait(t *testing.T) {
 		if !p.stopped {
 			t.Fatal("cleanup did not retry termination")
 		}
-	case <-time.After(time.Second):
+	case <-time.After(testwait.Deadline(time.Second)):
 		_ = original.Kill()
 		<-done
 		t.Fatal("failed signal waited without a deadline")
@@ -258,6 +259,8 @@ func TestBundleLogReportsUndecodableRecord(t *testing.T) {
 }
 
 func TestRealBundlePathDoesNotFailIntegrity(t *testing.T) {
+	t.Parallel()
+	limitRealProxy(t)
 	bin := realPipelock(t)
 	opt := smallOptions(t, bin)
 	opt.out = filepath.Join(opt.out, "rule_bundle_review")
@@ -385,6 +388,7 @@ func TestBundleActivitySurvivesMalformedRecord(t *testing.T) {
 	}
 }
 
+// Serial: sets restartAfter > 0 and rebinds its proxyAddr without concurrent freePort calls.
 func TestRealAuditGapPathDoesNotFailIntegrity(t *testing.T) {
 	bin := realPipelock(t)
 	for _, mode := range []string{modeOff, modeBest, modeRequired} {

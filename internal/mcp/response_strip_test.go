@@ -18,6 +18,7 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/transport"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
@@ -192,7 +193,7 @@ func TestResponseStripUnhandledStrings(t *testing.T) {
 	} {
 		t.Run(fmt.Sprintf("unhandled_string_%d", i+1), func(t *testing.T) {
 			var out, log bytes.Buffer
-			_, err := fwdScanned(strings.NewReader(response+"\n"), &out, &log, testScannerWithAction(t, config.ActionStrip), nil, nil)
+			_, err := fwdScanned(strings.NewReader(response+"\n"), &out, &log, testScannerWithAction(t, config.ActionStrip), nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -204,7 +205,7 @@ func TestResponseStripUnhandledStrings(t *testing.T) {
 }
 
 func TestResponseStripScanOptions(t *testing.T) {
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	cfg.ResponseScanning.Action = config.ActionStrip
 	cfg.ResponseScanning.Patterns = []config.ResponseScanPattern{{Name: "Response marker", Regex: "RESPONSE_MARKER"}}
@@ -290,7 +291,7 @@ func TestResponseStripKeepsTypedMediaViews(t *testing.T) {
 				t.Fatal("strip mode must see the same media text as block mode")
 			}
 			var out, log bytes.Buffer
-			if _, err := fwdScanned(strings.NewReader(string(resp)+"\n"), &out, &log, sc, nil, nil); err != nil {
+			if _, err := fwdScanned(strings.NewReader(string(resp)+"\n"), &out, &log, sc, nil); err != nil {
 				t.Fatal(err)
 			}
 			if !strings.Contains(out.String(), `"error"`) || strings.Contains(out.String(), tc.data) {

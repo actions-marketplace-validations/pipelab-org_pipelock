@@ -58,7 +58,8 @@ func TestBlockingBodyFinding(t *testing.T) {
 		{name: "blocking entropy beside warn-level secret", result: blockingEntropy(BodyScanResult{DLPMatches: []scanner.TextDLPMatch{warnMatch}}), cfg: newCfg(config.ActionWarn), want: bodyBlockCauseEntropy},
 		{name: "blocking secret beside blocking entropy", result: blockingEntropy(BodyScanResult{DLPMatches: []scanner.TextDLPMatch{warnMatch}}), cfg: newCfg(config.ActionBlock), want: bodyBlockCauseDLP},
 		{name: "hard-blocking core secret", result: blockingEntropy(BodyScanResult{DLPMatches: []scanner.TextDLPMatch{coreMatch}}), cfg: newCfg(config.ActionWarn), want: bodyBlockCauseDLP},
-		{name: "injection to untrusted host", result: blockingEntropy(BodyScanResult{InjectionMatches: injection}), cfg: newCfg(config.ActionWarn), want: bodyBlockCauseInjection},
+		{name: "injection under block", result: blockingEntropy(BodyScanResult{InjectionMatches: injection}), cfg: newCfg(config.ActionBlock), want: bodyBlockCauseInjection},
+		{name: "injection under warn beside blocking entropy", result: blockingEntropy(BodyScanResult{InjectionMatches: injection}), cfg: newCfg(config.ActionWarn), want: bodyBlockCauseEntropy},
 		{name: "injection to trusted host beside blocking entropy", result: blockingEntropy(BodyScanResult{InjectionMatches: injection}), cfg: newCfg(config.ActionWarn, host), want: bodyBlockCauseEntropy},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -153,8 +154,11 @@ func assertEntropyNamedNotWarnSecret(t *testing.T, resp *http.Response) {
 	if !strings.Contains(string(respBody), "high entropy") {
 		t.Fatalf("block reason must name the blocking entropy finding; body=%q", string(respBody))
 	}
-	if strings.Contains(string(respBody), testWarnMarkerPattern) {
+	if strings.Contains(string(respBody), "contains secret") || strings.Contains(string(respBody), "DLP: ") {
 		t.Fatalf("block reason must not blame the warn-level secret; body=%q", string(respBody))
+	}
+	if !strings.Contains(string(respBody), scanner.RefusalWarningNote+testWarnMarkerPattern) {
+		t.Fatalf("block reason must keep the warn-level match as warning only; body=%q", string(respBody))
 	}
 	if got := resp.Header.Get(blockreason.HeaderReason); got != string(blockreason.BodyEntropy) {
 		t.Fatalf("structured block reason = %q, want %s; layer=%q", got, blockreason.BodyEntropy, resp.Header.Get(blockreason.HeaderLayer))
@@ -239,9 +243,10 @@ func wsScanHitLabels(t *testing.T, m *metrics.Metrics) map[string]float64 {
 func TestWSRelay_BodyBlockClassifiesByBlockingFinding(t *testing.T) {
 	entropy := &ContentEntropyFinding{Entropy: 6, Threshold: 4.5, Length: 64}
 	for _, tt := range []struct {
-		name   string
-		result BodyScanResult
-		want   string
+		name       string
+		bodyAction string
+		result     BodyScanResult
+		want       string
 	}{
 		{
 			name: "entropy beside warn-level secret",
@@ -254,7 +259,8 @@ func TestWSRelay_BodyBlockClassifiesByBlockingFinding(t *testing.T) {
 			want: scannerLabelBodyEntropy,
 		},
 		{
-			name: "hard-blocking injection beside blocking entropy",
+			name:       "blocking injection beside blocking entropy",
+			bodyAction: config.ActionBlock,
 			result: BodyScanResult{
 				Action:           config.ActionBlock,
 				EntropyFinding:   entropy,
@@ -269,6 +275,9 @@ func TestWSRelay_BodyBlockClassifiesByBlockingFinding(t *testing.T) {
 			enforce := true
 			relay.cfg.Enforce = &enforce
 			relay.cfg.RequestBodyScanning.Action = config.ActionWarn
+			if tt.bodyAction != "" {
+				relay.cfg.RequestBodyScanning.Action = tt.bodyAction
+			}
 			relay.hostname = "exfil.vendor.example"
 
 			if !relay.handleClientMessageBodyResult(audit.NewNop(), []byte(`{"payload":"x"}`), tt.result) {

@@ -48,7 +48,7 @@ uses CONNECT tunnels (see below) and does not increment request counters.
 |--------|------|--------|-------------|
 | `pipelock_requests_total` | counter | `result`, `agent` | Total HTTP requests. `result` is `allowed` or `blocked`. `agent` is the agent *profile* name (matched against the `agents` config section), not the raw `X-Pipelock-Agent` header — bounded cardinality for Prometheus. Unknown/unmatched agents fall to `_default`. For per-request raw agent identity, read the `actor` field on signed receipts. |
 | `pipelock_request_duration_seconds` | histogram | (none) | HTTP request latency. Buckets: 10ms to 10s. |
-| `pipelock_scanner_hits_total` | counter | `scanner`, `agent` | Blocks by scanner type (e.g. `dlp`, `prompt_injection`, `domain`). `agent` follows the same profile-mapping rule as `pipelock_requests_total`. |
+| `pipelock_scanner_hits_total` | counter | `scanner`, `agent` | Blocks by scanner type (e.g. `dlp`, `prompt_injection`, `domain`). Fetch and forward responses refused for lack of memory use `response_memory`. `agent` follows the same profile-mapping rule as `pipelock_requests_total`. |
 
 ## Denial-of-Wallet Metrics
 
@@ -65,7 +65,10 @@ fallback prevents unsupported input from creating unbounded labels. The per-subj
 discriminator exists only in the audit event because putting it in Prometheus
 would create a new time series for every client. Standalone `pipelock mcp
 proxy` exposes the same registry when `metrics_listen` is configured, even when
-session profiling is disabled.
+session profiling is disabled. If the config includes `containment.metrics_exposure`,
+the standalone proxy refuses to open the listener because it cannot enforce the
+managed source restrictions and expiry. Pass `--metrics-listen=` to start
+without the listener and keep the managed config unchanged.
 
 ## CONNECT Tunnel Metrics
 
@@ -79,7 +82,7 @@ traffic metrics for forward-proxy deployments.
 | `pipelock_tunnel_duration_seconds` | histogram | (none) | Tunnel lifetime. Buckets: 1s to 300s. |
 | `pipelock_tunnel_bytes_total` | counter | (none) | Total bytes transferred through all tunnels. |
 | `pipelock_active_tunnels` | gauge | (none) | Currently open CONNECT tunnels. |
-| `pipelock_sni_total` | counter | `category`, `agent` | SNI verification results. `category` is `match`, `mismatch`, `not_tls`, `no_extension`, `malformed_tls`, or `timeout`. |
+| `pipelock_sni_total` | counter | `category`, `agent` | SNI verification results. `category` is `match`, `mismatch`, `address` (the client asked for an IP address and named a host, so the host is checked next), `address_mismatch` (that host doesn't resolve to the address), `not_tls`, `no_extension`, `malformed_tls`, or `timeout`. |
 
 ## TLS Interception Metrics
 
@@ -92,7 +95,7 @@ handshake latency, and per-request/response blocking.
 | `pipelock_tls_intercept_total` | counter | `outcome` | Total TLS-intercepted CONNECT tunnels. `outcome` is `intercepted` or `handshake_error`. |
 | `pipelock_tls_handshake_duration_seconds` | histogram | `side` | TLS handshake latency. `side` is `client` or `upstream`. Buckets: 1ms to 500ms. |
 | `pipelock_tls_request_blocked_total` | counter | `reason` | Requests blocked inside intercepted tunnels. `reason` is `authority_mismatch`, `body_dlp`, `body_prompt_injection`, or `header_dlp`. |
-| `pipelock_tls_response_blocked_total` | counter | `reason` | Responses blocked inside intercepted tunnels. `reason` is `compressed`, `read_error`, `oversized`, or `injection`. |
+| `pipelock_tls_response_blocked_total` | counter | `reason` | Responses blocked inside intercepted tunnels. `reason` is `compressed`, `read_error`, `oversized`, `response_memory`, or `injection`. |
 | `pipelock_tls_cert_cache_size` | gauge | (none) | Current number of cached forged leaf certificates. |
 
 ## URL Check Decisions
@@ -122,27 +125,29 @@ These counts cover the URL pipeline only. They don't count body, header, respons
 
 ## Request Scanning Metrics
 
-Request body and header scanning detects secrets and prompt injection in POST/PUT/PATCH bodies,
-form data, multipart uploads, and HTTP headers on forward-proxy traffic.
+Request body and header scanning detects secrets in POST/PUT/PATCH bodies,
+form data, multipart uploads, and HTTP headers on forward-proxy traffic. Request bodies are also
+checked by any wording rules that are on.
 
 | Metric | Type | Labels | Description |
 |--------|------|--------|-------------|
-| `pipelock_body_dlp_hits_total` | counter | `action`, `agent` | Request body DLP detections. `action` is `warn` or `block`. |
-| `pipelock_body_prompt_injection_hits_total` | counter | `action`, `agent` | Request body prompt-injection detections. `action` is `warn` or `block`. |
-| `pipelock_body_redactions_total` | counter | `transport`, `agent`, `provider`, `parser`, `class` | Request body redactions by transport surface, agent profile, provider format, parser, and redaction class. Incremented once per redacted field (not per request), so a single request body can produce several counts. |
+| `pipelock_body_dlp_hits_total` | counter | `action`, `agent` | Request body DLP observations, including incomplete inspections. `action` is `warn` or `block`. |
+| `pipelock_body_prompt_injection_hits_total` | counter | `action`, `agent` | Request body matches from wording rules that are on. `action` is `warn` or `block`. |
+| `pipelock_body_redactions_total` | counter | `transport`, `agent`, `provider`, `parser`, `class` | Request body redactions by transport surface, agent profile, provider format, parser, and redaction class. Counts each distinct redacted value once per class within a request body. |
 | `pipelock_dlp_warn_matches_total` | counter | `pattern`, `transport` | Warn-mode DLP matches by pattern name and transport. Only incremented when the configured DLP action is `warn`; blocked matches are reflected in `pipelock_body_dlp_hits_total` instead. |
-| `pipelock_dlp_dropped_matches_total` | counter | `pattern`, `surface`, `reason` | DLP matches deliberately not enforced. `surface` is `body`, `header`, `mcp_sse`, or `mcp_stdio`; `reason` is `suppressed`, `disabled`, or `low_confidence`. WebSocket upgrade headers count as `header`; matches dropped inside WebSocket frames are not counted. |
+| `pipelock_dlp_dropped_matches_total` | counter | `pattern`, `surface`, `reason` | DLP matches deliberately not enforced. `surface` is `body`, `header`, `mcp_sse`, or `mcp_stdio`; `reason` is `suppressed`, `disabled`, or `low_confidence`. WebSocket upgrade headers count as `header` and WebSocket frames as `body`. |
 | `pipelock_dlp_credential_audience_allows_total` | counter | `pattern`, `surface` | Compiled credential DLP matches allowed at their declared audience (see [Provider-Key DLP Coverage](security/provider-key-dlp-coverage.md)). |
 | `pipelock_issuer_id_blocks_total` | counter | `scope` | New destination learning freezes (`destination`), caller-wide unknown-destination freezes (`session`), and permanent closure of new-bucket admission (`capacity`). Known exact IDs remain usable after history freezes. No identity, address, host or ID labels. Only a restart discards history, and it also discards known IDs. Disabling evidence discards known IDs but keeps history; enabled reloads preserve both. |
-| `pipelock_header_dlp_hits_total` | counter | `action`, `agent` | Request header DLP detections. `action` is `warn` or `block`. |
-| `pipelock_response_scan_exempt_total` | counter | `reason`, `transport` | Response scanning exemptions. `reason` is `exempt_domain` (a skipped scan, counted once per response), `suppress` (a suppressed finding, counted once per finding), or `core_observed` (a core finding withheld from blocking by a declared observe exception, counted once per finding; the scan still ran); current emitters use transports such as `fetch`, `forward`, `connect`, `reverse`, and `websocket`. Together they show how much traffic skipped injection scanning and how many findings were not enforced. |
+| `pipelock_header_dlp_hits_total` | counter | `action`, `agent` | Request header DLP observations, including incomplete inspections. `action` is `warn` or `block`. |
+| `pipelock_response_scan_exempt_total` | counter | `reason`, `transport` | Response scanning exemptions. `reason` is `exempt_domain` (a response from an exempt host, counted once per response, or on WebSocket once per message with a match; depending on the transport it streamed unscanned or its wording matches only warned), `suppress` (a suppressed finding, counted once per finding), or `core_observed` (a core finding withheld from blocking by a declared observe exception, counted once per finding; the scan still ran); current emitters use transports such as `fetch`, `forward`, `connect`, `reverse`, and `websocket`. Together they show how many responses used an exemption and how many findings were not enforced. |
 | `pipelock_response_suppressed_matches_total` | counter | `pattern`, `surface`, `reason` | Individual response-scan findings withheld from enforcement. `reason` is `suppressed` (dropped by a non-core `suppress` entry) or `core_observed` (immutable-floor finding withheld by a declared `core_observe_exceptions` entry). |
 
 ## WebSocket Proxy Metrics
 
 WebSocket connections are upgraded from CONNECT tunnels when the target
-matches a known WebSocket API host. Unlike opaque tunnels, pipelock can
-inspect WebSocket frames for DLP and prompt injection.
+matches a known WebSocket API host. The WebSocket proxy checks outgoing
+text frames for secrets and checks text frames in either direction against
+wording rules that are on.
 
 | Metric | Type | Labels | Description |
 |--------|------|--------|-------------|
@@ -355,7 +360,7 @@ integrations. Disabled by default; set `scan_api.listen` to enable.
 | Metric | Type | Labels | Description |
 |--------|------|--------|-------------|
 | `pipelock_reverse_proxy_requests_total` | counter | `method`, `status` | Total reverse proxy requests by method and status. |
-| `pipelock_reverse_proxy_scan_blocked_total` | counter | `direction`, `reason` | Reverse proxy requests blocked by scanning. `direction` is `request` (DLP on inbound body) or `response` (injection on response). |
+| `pipelock_reverse_proxy_scan_blocked_total` | counter | `direction`, `reason` | Reverse proxy requests blocked by scanning. `direction` is `request` (DLP on inbound body) or `response` (injection on response). Responses refused for lack of memory use `reason="response_memory"`. |
 
 ## Mediation Envelope Metrics
 
@@ -367,7 +372,7 @@ integrations. Disabled by default; set `scan_api.listen` to enable.
 
 | Metric | Type | Labels | Description |
 |--------|------|--------|-------------|
-| `pipelock_receipt_emit_failures_total` | counter | `reason` | Signed action-receipt emission failures. A non-zero rate means receipts are not being recorded; check the flight-recorder signing key and chain state. `reason` values are `chain_init`, `sign`, `hash`, `marshal`, `record`, `ael`, `sync`, `durability_inherited`, `sealed`, `unavailable`, or `unknown`. `durability_inherited` is a receipt refused because an earlier sync on the same chain failed. |
+| `pipelock_receipt_emit_failures_total` | counter | `reason` | Signed action-receipt emission and native reservation failures. A non-zero rate signals degraded recording. Check the flight-recorder signing key, storage, and chain state. `reason` values are `chain_init`, `sign`, `hash`, `marshal`, `record`, `ael`, `ael_admission`, `sync`, `durability_inherited`, `sealed`, `unavailable`, or `unknown`. `ael_admission` counts failed reservations on an unavailable native writer separately from record writes. `durability_inherited` counts a receipt refused after an earlier sync failed on the same chain. |
 
 ## Capture System Metrics
 
@@ -397,21 +402,70 @@ on observation-pipeline health independent of core proxy alerts.
 ## Conductor Metrics (enterprise build, `pipelock_conductor_*`)
 
 These metrics are only registered in the enterprise build
-(`-tags enterprise`). They are absent from the standard binary. Each metric
-name appears once in `/metrics` output regardless of how many followers are
-enrolled; the per-follower audit transport emits into the same time series via
-labels.
+(`-tags enterprise`). They are absent from the standard binary. Scrape the
+follower for its audit queue and delivery outcomes. Use the scrape target
+to distinguish followers. These metrics carry no follower or session ID.
 
 | Metric | Type | Labels | Description |
 |--------|------|--------|-------------|
-| `pipelock_conductor_audit_queue_pending` | gauge | (none) | Current pending audit batches in the durable queue awaiting first delivery. |
-| `pipelock_conductor_audit_queue_inflight` | gauge | (none) | Current claimed audit batches awaiting ack, retry, or dead-letter. |
-| `pipelock_conductor_audit_queue_dead` | gauge | (none) | Current dead-lettered audit batches (delivery attempts exhausted). |
-| `pipelock_conductor_audit_deliveries_total` | counter | `outcome`, `reason` | Total audit batch delivery outcomes. `outcome` is `ok`, `retry`, or `dead`. |
+| `pipelock_conductor_audit_queue_pending` | gauge | (none) | Last sampled count of batches waiting for delivery, including retries and batches recovered after a restart. |
+| `pipelock_conductor_audit_queue_inflight` | gauge | (none) | Last sampled count of claimed batches awaiting a local disposition. |
+| `pipelock_conductor_audit_queue_dead` | gauge | (none) | Last sampled count of dead letters, including terminal refusals, exhausted retries and quarantined records that failed a corruption check. |
+| `pipelock_conductor_audit_deliveries_total` | counter | `outcome`, `reason` | Delivery outcomes. `outcome` is `success`, `retry`, or `drop`. A `drop` can occur before enqueue, for example when a batch is too large. It need not increase the dead-letter count. |
 | `pipelock_conductor_server_requests_total` | counter | `route`, `method`, `status` | Total Conductor server HTTP requests by route, method, and HTTP status code. |
 | `pipelock_conductor_server_request_duration_seconds` | histogram | `route`, `method` | Conductor server HTTP request duration by route and method. Default Prometheus buckets. |
 | `pipelock_conductor_server_audit_ingest_total` | counter | `outcome`, `reason` | Total Conductor server audit ingest outcomes. |
 | `pipelock_conductor_server_audit_queries_total` | counter | `outcome`, `reason` | Total Conductor server audit query outcomes. |
+| `pipelock_conductor_audit_queue_unresolved` | gauge | (none) | 1 if the follower has set aside an unfinished record since opening this queue. 0 if it has observed none. |
+| `pipelock_conductor_audit_queue_errors_total` | counter | (none) | Failed local attempts to claim a batch or save a delivery result. Repeated failures on the same batch each count once. |
+| `pipelock_conductor_audit_queue_last_sample_timestamp_seconds` | gauge | (none) | Unix time of the last complete queue sample in this process. Zero until the first sample. |
+| `pipelock_conductor_audit_worker_running` | gauge | (none) | 1 while the follower delivery loop runs, including waits. 0 before it starts, after it stops and during the separate shutdown drain. |
+| `pipelock_conductor_audit_last_success_timestamp_seconds` | gauge | (none) | Unix time of the last confirmed delivery settled locally in this process. Zero until the first success. |
+
+Check the worker and queue sample time together. A worker can be running
+while an upload waits or storage is unavailable. A failed directory
+inventory leaves the last sample time in place. It can also pause during
+an upload for up to 30 seconds per attempt. Allow for that before
+alerting on its age.
+
+A fresh directory inventory says nothing about whether the worker can read
+the files. If `pipelock_conductor_audit_queue_errors_total` keeps rising
+while the last success time stands still, check access to the original
+queue and its storage. An I/O error on one record, or an upload result that
+can't be saved, can stall the batches behind it without setting the
+unresolved gauge. This counter excludes
+uploads, producer writes, empty polls and repeated warnings about records
+already set aside. It can't tell you how many records are missing.
+
+Pending and in-flight counts can change between complete samples. During
+a burst, the follower checks the dead-letter directory on the first sample
+after a second has elapsed and when the active queue empties. It can reuse
+a count while directory metadata stays unchanged. After one minute it
+recounts on the next complete sample even if the metadata still matches.
+Moving a corrupt file to `dead/` can raise the count without a delivery
+event.
+
+The last success time can advance on a duplicate acknowledgment or
+during a shutdown drain. Use the receiver's own timestamps to check
+when it first stored the batch.
+
+Check `pipelock_conductor_audit_queue_unresolved` even when all three file
+counts are zero. A missing file leaves nothing to count. A later success
+does not clear this warning. A newly opened queue starts a new observation
+period. Preserve local evidence and compare it with the receiver's records
+before drawing conclusions about earlier deliveries.
+
+Check `outcome="drop"` by reason even when all three file counts are zero.
+One event can affect several records. A dead letter can also refer to a
+batch the receiver already stored if the acknowledgment was lost. Keep
+these event counters separate from receipt counts and compare retained
+evidence on both sides before estimating a gap.
+
+`outcome="retry",reason="enqueue_sync"` means the producer installed a
+batch in `pending/` but could not confirm the directory write. Check the
+queue volume. The worker must sync the move before uploading the batch.
+This local error costs no delivery attempt. If the host crashes before
+that sync, the file may be missing on restart.
 
 ## Counter Initialization
 
@@ -459,11 +513,88 @@ curl http://localhost:9091/stats | jq .
     "claude-code": {"allowed": 35, "blocked": 1, "tunnels": 1200},
     "cursor": {"allowed": 5, "blocked": 1, "tunnels": 323}
   },
+  "secret_egress": {
+    "body_hits": 2,
+    "header_hits": 0,
+    "body_redactions": 3,
+    "warn_matches": 0,
+    "dropped_matches": 0,
+    "credential_audience_allows": 0,
+    "local_recorder_operational": null,
+    "recorder_fault_observed": false,
+    "coverage": "unavailable"
+  },
   "evidence_health": null
 }
 ```
 
 The `agents` field is omitted when no agent-scoped traffic has been recorded.
+
+### Reading secret-egress activity
+
+The `secret_egress` object sums observations across labels since this process started. Each counter covers only the checks that report to it. Don't use these totals to infer activity across all transports.
+
+`body_hits` counts results from the forward proxy's request body check. `header_hits` counts results from the shared request header check. Each result adds one hit if it contains at least one DLP match, even if part of the inspection was incomplete. An incomplete inspection alone adds no hit. The Prometheus counters `pipelock_body_dlp_hits_total` and `pipelock_header_dlp_hits_total` also count incomplete inspections without a match, so their totals can be higher.
+
+A single request can trigger several counters. Within one body and redaction class, three distinct redacted values add three to `body_redactions`. Redacting the same value three times adds one. The totals can't tell you how many requests carried secrets or what reached a destination.
+
+`local_recorder_operational` mirrors the current `evidence_health` reading. A null value means there's no measurement. If it's false, check `evidence_health` for the recorder's current state. If `recorder_fault_observed` is true, check `receipts.emit_failures` and the evidence health counters for emission failures, sequence gaps, sync errors, torn tails or confirmed self-audit failures. A temporary measurement error alone doesn't set the flag. That flag covers all receipts and stays true after recovery until the process restarts.
+
+`coverage` stays `unavailable` because process counters can't verify collection across a time window. A zero count doesn't rule out activity. Older versions may omit the whole object.
+
+### Reading local check results
+
+In `/stats`, read `egress_collection.status` before interpreting a zero. The
+scope is `local_checks` on this process. One request can start several checks.
+A check contributes at most one finding, even if it reports several matches.
+A check that rescans retained data can report the same warning again.
+Counts describe checks with findings, including allowed exemptions. They
+do not count unique values or requests. Other policy
+alerts do not count as secret detections. A finding does not imply a block.
+
+| Status | Meaning |
+|---|---|
+| `checked_no_findings` | At least one check started. All checks in this scope finished without a finding. |
+| `findings` | All checks in scope finished and at least one reported a finding. |
+| `unverified` | No checks started, a result is missing, an inspection was incomplete, or collection crossed a transition. Keep any reported findings. |
+
+The outer object covers the run since the collector started. After the first
+minute, `previous_minute` shows the most recently closed minute using the same
+fields. Windows start at collector startup and include the start time but
+exclude the end time. Times are UTC. Restarting starts a new run.
+
+For example, a completed check and an outstanding check give this snapshot:
+
+```json
+{
+  "scope": "local_checks",
+  "start": "2026-01-01T00:00:00Z",
+  "end": "2026-01-01T00:00:15Z",
+  "checks_started": 2,
+  "checks_finished": 1,
+  "findings": 0,
+  "incomplete": 0,
+  "interrupted": false,
+  "status": "unverified"
+}
+```
+
+`incomplete` counts returned results that could not confirm a full inspection.
+Each check belongs to the minute it started. If it finishes after that
+minute closes, the closed minute stays unverified. The run stays unverified
+while the check is pending, then includes the result. An incomplete result
+keeps the run unverified until restart.
+
+A configuration handoff sets `interrupted` for every minute it touches and
+for the rest of the run. Each later minute reports independently, even while
+the run remains unverified. A minute groups checks by start time. Existing
+connections can keep using an earlier configuration, so a completed minute
+cannot confirm that every check used the latest configuration.
+
+This local summary describes checks registered with the collector. It cannot
+establish that every required site ran, that a receipt was saved, or that
+bytes reached a destination. Use `secret_egress.coverage` for the separate
+coverage claim. An absent report on an older process means unverified.
 
 ### OTLP export
 

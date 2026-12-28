@@ -58,6 +58,12 @@ func (h *Handler) executeScan(ctx context.Context, req *Request) (Response, int)
 	case KindDLP:
 		return h.scanDLP(ctx, cfg, sc, req)
 	case KindPromptInjection:
+		// A wording check can't be answered when no wording rule is on. Refuse
+		// it rather than report text that nothing read as allowed. Ask the
+		// scanner that would run, because a reload can land after admission.
+		if sc.PromptInjectionMode() == config.ActionAllow {
+			return h.refuseWordingScan(ctx, cfg, sc, req)
+		}
 		return h.scanPromptInjection(ctx, cfg, sc, req)
 	case KindToolCall:
 		return h.scanToolCall(ctx, cfg, sc, policyCfg, req)
@@ -109,14 +115,14 @@ func (h *Handler) scanDLP(ctx context.Context, cfg *config.Config, sc *scanner.S
 		Kind:   req.Kind,
 		ScanID: generateScanID(),
 	}
-	if len(result.Matches) == 0 && len(urlResults.results) == 0 && !urlResults.truncated {
+	if len(result.Findings()) == 0 && len(urlResults.results) == 0 && !urlResults.truncated {
 		resp.Decision = DecisionAllow
 	} else {
 		resp.Decision = DecisionDeny
 		if len(urlResults.results) == 0 && !urlResults.truncated {
-			resp.Decision = cardDLPDecision(result.Matches)
+			resp.Decision = cardDLPDecision(result.Findings())
 		}
-		if len(result.Matches) > 0 {
+		if len(result.Findings()) > 0 {
 			resp.Findings = append(resp.Findings, dlpFindings(result, req.Options)...)
 		}
 		for _, urlResult := range urlResults.results {
@@ -303,6 +309,29 @@ func embeddedURLTruncatedFinding() Finding {
 	}
 }
 
+// refuseWordingScan answers a prompt_injection request that no wording rule can
+// read. Split-secret detection doesn't depend on wording, so the text still
+// takes part in it. A match that must be denied is the answer. Anything less
+// stays a refusal, because allow or warn would say the wording was read.
+func (h *Handler) refuseWordingScan(ctx context.Context, cfg *config.Config, sc *scanner.Scanner, req *Request) (Response, int) {
+	if err := ctx.Err(); err != nil {
+		return h.contextErrorResponse(req.Kind, err), h.contextErrorStatus(err)
+	}
+	refusal := errorResponse(req.Kind, "kind_disabled", noWordingRulesMessage, false)
+	resp := Response{
+		Status:     StatusCompleted,
+		Kind:       req.Kind,
+		ScanID:     refusal.ScanID,
+		Assessment: &scanner.InjectionAssessment{Checker: scanner.InjectionCheckerBasic, Status: scanner.AssessmentOff},
+	}
+	applyCrossRequestOutcome(&resp, h.runCrossRequest(ctx, cfg, sc, req, []byte(req.Input.Content), resp.ScanID), "prompt_injection")
+	if resp.Decision == DecisionDeny {
+		return resp, http.StatusOK
+	}
+	refusal.Findings = resp.Findings
+	return refusal, http.StatusBadRequest
+}
+
 func (h *Handler) scanPromptInjection(ctx context.Context, cfg *config.Config, sc *scanner.Scanner, req *Request) (Response, int) {
 	if err := ctx.Err(); err != nil {
 		return h.contextErrorResponse(req.Kind, err), h.contextErrorStatus(err)
@@ -419,10 +448,11 @@ func (h *Handler) scanToolCall(
 					return h.contextErrorResponse(req.Kind, err), h.contextErrorStatus(err)
 				}
 				leaf := sc.ScanTextForDLPWithCardView(ctx, atom.Text, atom.Card)
-				if len(leaf.Matches) > 0 {
+				if len(leaf.Findings()) > 0 {
+					dlpResult.InformationalMatches = appendNewDLPMatches(dlpResult.InformationalMatches, leaf.InformationalMatches)
 					dlpResult.Matches = appendNewDLPMatches(dlpResult.Matches, leaf.Matches)
 					dlpResult.Clean = !scanner.HasEnforcingMatch(dlpResult.Matches)
-					if !scanner.OnlyInformational(leaf.Matches) {
+					if scanner.HasEnforcingMatch(leaf.Matches) {
 						break
 					}
 				}
@@ -431,8 +461,8 @@ func (h *Handler) scanToolCall(
 		if err := ctx.Err(); err != nil {
 			return h.contextErrorResponse(req.Kind, err), h.contextErrorStatus(err)
 		}
-		if len(dlpResult.Matches) > 0 {
-			dlpMatches = dlpResult.Matches
+		if len(dlpResult.Findings()) > 0 {
+			dlpMatches = dlpResult.Findings()
 		}
 
 		injResult = sc.ScanResponse(ctx, scanText)
@@ -561,8 +591,8 @@ func urlFindings(result scanner.Result) []Finding {
 }
 
 func dlpFindings(result scanner.TextDLPResult, opts *RequestOptions) []Finding {
-	findings := make([]Finding, 0, len(result.Matches))
-	for _, m := range result.Matches {
+	findings := make([]Finding, 0, len(result.Findings()))
+	for _, m := range result.Findings() {
 		f := Finding{
 			Scanner:  "dlp",
 			RuleID:   "DLP-" + m.PatternName,
@@ -570,7 +600,7 @@ func dlpFindings(result scanner.TextDLPResult, opts *RequestOptions) []Finding {
 			Message:  "Secret-like token detected (" + m.PatternName + ")",
 		}
 		if m.IsInformational() {
-			f.Message = "Informational JSON card run detected (action=warn)"
+			f.Message = "Informational DLP match detected (" + m.PatternName + ", action=warn)"
 		}
 		if opts != nil && opts.IncludeEvidence {
 			encoding := m.Encoded
@@ -714,13 +744,14 @@ func appendNewDLPMatches(existing, incoming []scanner.TextDLPMatch) []scanner.Te
 		name          string
 		encoded       string
 		informational bool
+		nonSecret     bool
 	}
 	seen := make(map[matchKey]struct{}, len(existing)+len(incoming))
 	for _, match := range existing {
-		seen[matchKey{name: match.PatternName, encoded: match.Encoded, informational: match.IsInformational()}] = struct{}{}
+		seen[matchKey{name: match.PatternName, encoded: match.Encoded, informational: match.IsInformational(), nonSecret: match.IsNonSecretEvidence()}] = struct{}{}
 	}
 	for _, match := range incoming {
-		key := matchKey{name: match.PatternName, encoded: match.Encoded, informational: match.IsInformational()}
+		key := matchKey{name: match.PatternName, encoded: match.Encoded, informational: match.IsInformational(), nonSecret: match.IsNonSecretEvidence()}
 		if _, ok := seen[key]; ok {
 			continue
 		}

@@ -8,8 +8,10 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"html"
+	"iter"
 	"net/url"
 	"regexp"
 	"slices"
@@ -17,18 +19,18 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/luckyPipewrench/pipelock/internal/carddlp"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/extract"
 	"github.com/luckyPipewrench/pipelock/internal/jsonnumber"
 	"github.com/luckyPipewrench/pipelock/internal/normalize"
-	"github.com/luckyPipewrench/pipelock/internal/seedprotect"
 )
 
 // textURLTokenRe matches URL tokens (http/https/ws/wss/ftp) so their hostnames
 // can be run through the pre-DNS structural exfil check. Conservative on
 // purpose: only scheme-prefixed URLs are extracted, so arbitrary dotted text
 // is not treated as a hostname.
-var textURLTokenRe = regexp.MustCompile(`(?i)\b(?:https?|wss?|ftp)://[^\s"'<>\\]+`)
+var textURLTokenRe = regexp.MustCompile(carddlp.URLPattern)
 
 // textURLTokenSeparator is a literal every textURLTokenRe match contains.
 // Text without it holds no URL token, so callers skip the regex.
@@ -83,9 +85,9 @@ func extractHostsFromOneText(view spanTextView, seen map[string]struct{}, hosts 
 	if !strings.Contains(text, textURLTokenSeparator) {
 		return
 	}
-	locs := textURLTokenRe.FindAllStringIndex(text, -1)
-	for i, loc := range locs {
-		tok := text[loc[0]:loc[1]]
+	locs := textURLTokens(text)
+	for _, loc := range locs {
+		tok := text[loc.start:loc.end]
 		u, err := url.Parse(tok)
 		if err != nil {
 			continue
@@ -102,7 +104,7 @@ func extractHostsFromOneText(view spanTextView, seen map[string]struct{}, hosts 
 			continue
 		}
 		seen[host] = struct{}{}
-		start := locs[i][0] + hostStart
+		start := loc.start + hostStart
 		*hosts = append(*hosts, textHostView{
 			host:      host,
 			start:     start,
@@ -226,6 +228,10 @@ func PartitionInboundTextDLPMatches(text string, matches []TextDLPMatch) (enforc
 	haveAWSCtx := false
 	enforceable = make([]TextDLPMatch, 0, len(matches))
 	for _, match := range matches {
+		// Contiguous AWS-shaped tokens remain enforceable even inside longer
+		// alphanumeric runs: a tool result can wrap a real key in an ID or slug
+		// without any credential context. Shape alone cannot establish that the
+		// embedded value is non-secret; relaxing it would admit wrapped keys.
 		if isInboundAWSAccessIDWhitespaceMatch(match) {
 			if !haveAWSCtx {
 				awsCtx = newInboundAWSAccessIDContext(text)
@@ -318,18 +324,22 @@ func isLowConfidenceInboundAWSAccessID(ctx inboundAWSAccessIDContext, match Text
 
 // TextDLPMatch describes a single DLP pattern match in arbitrary text.
 type TextDLPMatch struct {
-	keywordGated      bool
-	genericCard       bool
-	cardPrefixRetry   bool
-	numberOnlyCardRun bool
-	informational     bool
-	PatternName       string `json:"pattern_name"`
-	Severity          string `json:"severity"`
-	Encoded           string `json:"encoded,omitempty"` // Encoding of the matched view; empty for plaintext.
-	Bundle            string `json:"bundle,omitempty"`
-	BundleVersion     string `json:"bundle_version,omitempty"`
-	Warn              bool   `json:"warn,omitempty"`            // true for warn-mode patterns (informational only)
-	ProviderOpaque    bool   `json:"provider_opaque,omitempty"` // true when proxy scoped this match to trusted provider opaque ciphertext
+	partialPattern        bool // Strict substring of the actual matching view, including after decoding.
+	keywordGated          bool
+	genericCard           bool
+	cardPrefixRetry       bool
+	numberOnlyCardRun     bool
+	nonSecretEvidence     bool
+	inspectionCompression compressionIssue
+	informational         bool
+	CardConfidence        string `json:"card_confidence,omitempty"`
+	PatternName           string `json:"pattern_name"`
+	Severity              string `json:"severity"`
+	Encoded               string `json:"encoded,omitempty"` // Encoding of the matched view; empty for plaintext.
+	Bundle                string `json:"bundle,omitempty"`
+	BundleVersion         string `json:"bundle_version,omitempty"`
+	Warn                  bool   `json:"warn,omitempty"`            // true for warn-mode patterns (informational only)
+	ProviderOpaque        bool   `json:"provider_opaque,omitempty"` // true when proxy scoped this match to trusted provider opaque ciphertext
 	// PartialLen is the number of contiguous bytes of a known value (canary or
 	// environment/file secret) found when the whole value was absent. Zero
 	// means a whole-value match. It lives in its own field so PatternName stays
@@ -374,7 +384,32 @@ func (m TextDLPMatch) IsNumberOnlyCardRun() bool { return m.numberOnlyCardRun }
 // IsInformational reports retained evidence that cannot trigger enforcement.
 // Generic cards reconstructed only by deleting scalar boundaries and runs of
 // two or more JSON numbers belong to this class. Other detectors keep their policy.
-func (m TextDLPMatch) IsInformational() bool { return m.informational }
+func (m TextDLPMatch) IsInformational() bool { return m.informational || m.Warn }
+
+// IsNonSecretEvidence reports whether the detector identified this match as a
+// published example or identifier, or as a reconstructed number-only card run.
+func (m TextDLPMatch) IsNonSecretEvidence() bool { return m.nonSecretEvidence }
+
+// OnlyNonSecretEvidence reports a nonempty set of matches that the detector
+// itself classed as not a secret: a card number put together from separate
+// numbers, or an identifier its issuer publishes. It is narrower than
+// OnlyInformational. A rule the operator set to warn still found what it looks
+// for, and a partial inspection left content unread.
+func OnlyNonSecretEvidence(matches []TextDLPMatch) bool {
+	for _, m := range matches {
+		if !m.nonSecretEvidence || !m.informational || m.PatternName == PartialEncodedContentPattern || m.IsInspectionLimit() {
+			return false
+		}
+	}
+	return len(matches) > 0
+}
+
+// IsAuditFinding keeps a pattern match visible when policy only warns.
+// Inspection limits and scanner-generated informational notices alone
+// do not establish a content finding.
+func (m TextDLPMatch) IsAuditFinding() bool {
+	return !m.informational && !m.IsInspectionLimit()
+}
 
 // OnlyInformational reports a nonempty set containing no enforcing finding.
 func OnlyInformational(matches []TextDLPMatch) bool {
@@ -387,6 +422,18 @@ func OnlyInformational(matches []TextDLPMatch) bool {
 		}
 	}
 	return true
+}
+
+// TextDLPMatchViews returns the distinct non-plaintext scanner view labels.
+func TextDLPMatchViews(matches []TextDLPMatch) []string {
+	var views []string
+	for _, match := range matches {
+		if match.Encoded != "" && !slices.Contains(views, match.Encoded) {
+			views = append(views, match.Encoded)
+		}
+	}
+	slices.Sort(views)
+	return views
 }
 
 // HasEnforcingMatch reports whether any retained finding can enforce.
@@ -456,11 +503,15 @@ func CardRunAction(matches []TextDLPMatch, action string) string {
 
 // TextDLPResult describes the outcome of scanning text for DLP patterns.
 type TextDLPResult struct {
-	// Clean means no enforcing finding. Matches may still contain
-	// informational evidence, including a partial inbound encoded scan.
+	// Clean means no enforcing finding and a complete inspection.
+	// Matches contains enforcing findings only; all other evidence is in
+	// InformationalMatches, including a partial inbound encoded scan.
 	Clean                bool           `json:"clean"`
 	Matches              []TextDLPMatch `json:"matches,omitempty"`
 	InformationalMatches []TextDLPMatch `json:"informational_matches,omitempty"` // warn-mode matches (non-blocking)
+	// SigV4Allowed reports a structurally valid SigV4 credential left out of the
+	// scan copy under an operator route.
+	SigV4Allowed bool `json:"-"`
 	// Incomplete reports that the scan context had ended by the time the
 	// scan returned. Findings already collected are preserved, but Clean is
 	// false because canceled component scans may have stopped early. Callers
@@ -492,6 +543,9 @@ func (r TextDLPResult) Err() error {
 // (regex patterns, seed phrases, canary tokens, hostname-exfil) are unaffected
 // and run in both directions.
 type textDLPOptions struct {
+	protocolPair    string
+	protocolSuffix  string
+	receiptCards    bool // strict card floor on every decoded receipt view
 	skipURLUserinfo bool // component recursion stays within one text scan
 	typedCardView   bool // only extractor-produced boundaries carry numeric provenance
 	emitWarns       bool
@@ -501,6 +555,11 @@ type textDLPOptions struct {
 	// over one text. Each class keeps its own decode early stop and its own
 	// result tail, so the findings equal two separate passes' findings.
 	mergedClasses bool
+	// fullDecode keeps the segment and split-hex stages running after an
+	// enforced finding, so a caller that may excuse one finding still sees
+	// every rule that matches only a decoded segment. The decode budget
+	// still bounds the walk.
+	fullDecode bool
 }
 
 // textDLPSinglePass lets the parity test run the two-pass scan on the same
@@ -585,7 +644,7 @@ func (s *Scanner) ScanRequestBodyTextPartsWithCardAtoms(ctx context.Context, par
 	scrubbedParts := make([]string, 0, len(parts))
 	for _, atom := range atoms {
 		card, _ := scrubEmbeddedSigV4Credentials(atom.Card)
-		scrubbedCards = append(scrubbedCards, extract.DLPAtom{Card: card, Number: atom.Number, Key: atom.Key})
+		scrubbedCards = append(scrubbedCards, extract.DLPAtom{Text: atom.Text, Card: card, Number: atom.Number, Key: atom.Key, ContextKey: atom.ContextKey})
 	}
 	var detections []sigV4Detection
 	for _, part := range parts {
@@ -594,6 +653,51 @@ func (s *Scanner) ScanRequestBodyTextPartsWithCardAtoms(ctx context.Context, par
 		detections = append(detections, partDetections...)
 	}
 	result := s.scanTextDLPViews(ctx, strings.Join(scrubbedParts, separator), extract.JoinCardAtoms(scrubbedCards, separator), textDLPOptions{emitWarns: true, scanSecretLeak: true, typedCardView: true})
+
+	for i, atom := range scrubbedCards {
+		if atom.Key {
+			continue
+		}
+		// A singleton has no typed join marker. Scan its original numeric
+		// spelling so omitted fraction/exponent syntax retains strict policy.
+		if atom.Number && strings.ContainsAny(atom.Text, ".eE") {
+			for _, match := range s.ScanJSONCardRuns(ctx, atom.Text) {
+				if match.IsInformational() {
+					result.InformationalMatches = append(result.InformationalMatches, match)
+				} else {
+					result.Matches = append(result.Matches, match)
+				}
+			}
+		}
+		key := atom.ContextKey
+		// Preserve compatibility for callers supplying explicit key atoms.
+		if key == "" && i > 0 && scrubbedCards[i-1].Key {
+			key = scrubbedCards[i-1].Card
+		}
+		if key == "" {
+			continue
+		}
+		source := atom.Card
+		if atom.Number {
+			source = atom.Text
+		}
+		for _, match := range s.scanCorroboratedCardView(source, key) {
+			if match.IsInformational() {
+				result.InformationalMatches = append(result.InformationalMatches, match)
+			} else {
+				result.Matches = append(result.Matches, match)
+			}
+		}
+	}
+	if HasEnforcingMatch(result.Matches) {
+		result.Clean = false
+	}
+	// The supplemental card scans above share ctx. A cancel that lands after
+	// the first pass leaves them unfinished, so the merged result is unverified.
+	if ctx.Err() != nil {
+		result.Incomplete = true
+		result.Clean = false
+	}
 
 	for _, detection := range detections {
 		if detection.Expires <= sigV4LongExpiryThreshold {
@@ -604,7 +708,14 @@ func (s *Scanner) ScanRequestBodyTextPartsWithCardAtoms(ctx context.Context, par
 		s.emitDLPWarns(ctx, []WarnMatch{{PatternName: match.PatternName, Severity: match.Severity}})
 		break
 	}
+	result.SigV4Allowed = len(detections) > 0
 	return result
+}
+
+// ScanTextForReceiptDLP quietly applies strict card policy to plaintext and
+// every decoded view, independently of the traffic bare-card warning setting.
+func (s *Scanner) ScanTextForReceiptDLP(ctx context.Context, text string) TextDLPResult {
+	return ApplyReceiptCardPolicy(text, s.scanTextForDLP(ctx, text, textDLPOptions{scanSecretLeak: true, receiptCards: true}))
 }
 
 // ScanTextForDLPQuiet runs the same text-DLP detection logic as ScanTextForDLP
@@ -673,12 +784,22 @@ func (s *Scanner) ScanTextForDLPInboundWithCardView(ctx context.Context, text, c
 // ScanTextForDLPWithTypedCardView accepts only extractor-produced card joins.
 // Raw content must use WithCardView: control bytes in input are not type evidence.
 func (s *Scanner) ScanTextForDLPWithTypedCardView(ctx context.Context, text, cardView string) TextDLPResult {
-	return s.scanTextDLPViews(ctx, text, cardView, textDLPOptions{emitWarns: true, scanSecretLeak: true, typedCardView: true})
+	return s.scanTypedField(ctx, text, cardView, textDLPOptions{emitWarns: true, scanSecretLeak: true, typedCardView: true})
+}
+
+// ScanTextForDLPWithProtocolSuffix checks a synthetic field pair for split
+// credentials. Fixed protocol metadata cannot extend a URL in the first field.
+func (s *Scanner) ScanTextForDLPWithProtocolSuffix(ctx context.Context, field, suffix string) TextDLPResult {
+	pair := field + suffix
+	return s.scanTypedField(ctx, pair, "", textDLPOptions{
+		emitWarns: true, scanSecretLeak: true, typedCardView: true,
+		protocolPair: pair, protocolSuffix: suffix,
+	})
 }
 
 // ScanTextForDLPInboundWithTypedCardView preserves inbound known-value semantics.
 func (s *Scanner) ScanTextForDLPInboundWithTypedCardView(ctx context.Context, text, cardView string) TextDLPResult {
-	return s.scanTextDLPViews(ctx, text, cardView, textDLPOptions{emitWarns: true, typedCardView: true})
+	return s.scanTypedField(ctx, text, cardView, textDLPOptions{emitWarns: true, typedCardView: true})
 }
 
 // ScanTextForDLPQuietWithTypedCardView compares extractor-produced joins quietly.
@@ -699,7 +820,7 @@ func (s *Scanner) ScanJSONCardRunsWithDepth(ctx context.Context, text string, ma
 	if !s.hasGenericCardPatterns() {
 		return nil
 	}
-	var matches []TextDLPMatch
+	matches := s.corroboratedCardMatches(text)
 	runs, limit := jsonnumber.CardRunsWithLimit(text, maxDepth)
 	if limit != jsonnumber.CardRunWithinBudget {
 		trimmed := strings.TrimSpace(text)
@@ -710,7 +831,7 @@ func (s *Scanner) ScanJSONCardRunsWithDepth(ctx context.Context, text string, ma
 		runs = jsonnumber.ScalarIntegerCardRuns(trimmed)
 	}
 	for _, run := range runs {
-		var memo decodingMemo
+		memo := decodingMemo{cardPolicyStrict: run.Reconstructed || run.DerivedNumber}
 		result := s.scanTextForDLPWithDecodes(ctx, run.Digits, textDLPOptions{patterns: textDLPCardPatterns}, &memo)
 		for i := range result.Matches {
 			if run.RetryOnly && !result.Matches[i].cardPrefixRetry {
@@ -719,6 +840,13 @@ func (s *Scanner) ScanJSONCardRunsWithDepth(ctx context.Context, text string, ma
 			s.classifyCardRun(&result.Matches[i], run)
 			matches = append(matches, result.Matches[i])
 		}
+		for i := range result.InformationalMatches {
+			if run.RetryOnly && !result.InformationalMatches[i].cardPrefixRetry {
+				continue
+			}
+			result.InformationalMatches[i].span.ViewLabel = spanViewLabel("json_number_run", result.InformationalMatches[i].span.ViewLabel)
+			matches = append(matches, result.InformationalMatches[i])
+		}
 	}
 	return matches
 }
@@ -726,11 +854,15 @@ func (s *Scanner) ScanJSONCardRunsWithDepth(ctx context.Context, text string, ma
 func (s *Scanner) classifyCardRun(match *TextDLPMatch, run jsonnumber.CardRun) {
 	match.span.ViewLabel = spanViewLabel("json_number_run", match.span.ViewLabel)
 	match.numberOnlyCardRun = run.NumberOnly
+	if run.NumberOnly && match.CardConfidence != "public_example" {
+		match.CardConfidence = "medium"
+	}
 	// Configured luhn rules decide whether there is a finding; the shared
 	// shipped-rule UNION decides whether typed reconstruction can enforce it.
 	informational := !run.EnforcesShippedRule()
 	match.informational = informational
 	match.Warn = match.Warn || informational
+	match.nonSecretEvidence = informational && run.NumberOnly
 }
 
 // UninspectableJSONNumberPattern identifies a valid JSON document that exceeds
@@ -751,13 +883,134 @@ func uninspectableEncodedContentMatch() TextDLPMatch {
 	return TextDLPMatch{PatternName: UninspectableEncodedContentPattern, Severity: config.SeverityCritical}
 }
 
+func uninspectableEncodedContentMatchForIssue(issue compressionIssue) TextDLPMatch {
+	match := uninspectableEncodedContentMatch()
+	match.inspectionCompression = issue
+	return match
+}
+
+// InspectionDetail is the format or output limit behind an encoded-content
+// finding. It contains no material from the inspected payload.
+func (m TextDLPMatch) InspectionDetail() string { return m.inspectionCompression.reason() }
+
+// WithCompressionInspectionDetail adds the reason to existing transport text
+// while leaving pattern names and their enforcement identity unchanged.
+func WithCompressionInspectionDetail(reason string, matches []TextDLPMatch) string {
+	var issue compressionIssue
+	for _, match := range matches {
+		if match.IsInspectionLimit() && match.inspectionCompression.kind != "" {
+			issue.record(match.inspectionCompression)
+		}
+	}
+	detail := issue.reason()
+	if detail == "" || strings.Contains(reason, detail) {
+		return reason
+	}
+	if reason == "" {
+		return detail
+	}
+	return reason + "; " + detail
+}
+
 func (s *Scanner) scanTextDLPViews(ctx context.Context, text, cardView string, opts textDLPOptions) TextDLPResult {
-	shared := sharedDecodesFrom(ctx)
-	terminalInbound := !opts.scanSecretLeak || inboundDirection(ctx)
+	return s.scanTextDLPViewsWithAllowance(ctx, text, cardView, opts, &assembledAllowance{})
+}
+
+func (s *Scanner) scanTextDLPViewsWithAllowance(ctx context.Context, text, cardView string, opts textDLPOptions, allowance *assembledAllowance) TextDLPResult {
+	live := !scanContextDone(ctx)
+	if !s.textProofsOff && !opts.receiptCards && allowance.used == 0 && opts.protocolSuffix == "" && s.hasGenericCardPatterns() {
+		switch s.proveAnyField(ctx, text, cardView, cleanTextPolicy{inbound: !opts.scanSecretLeak || inboundDirection(ctx)}) {
+		case provedClean:
+			return TextDLPResult{Clean: true}
+		case provedReadable:
+			// Deferred URL card work can spend allowance before the readable
+			// pass discovers a limit. Keep the full fallback's allowance fresh.
+			var readableAllowance assembledAllowance
+			if result, whole := s.scanTextDLPParts(ctx, text, cardView, opts, &readableAllowance, true); whole {
+				*allowance = readableAllowance
+				return result
+			}
+		}
+	}
+	if live && (len(text) >= largeTextMinBytes || len(cardView) >= largeTextMinBytes) && scanContextDone(ctx) {
+		// The stop came during the proof. The full scan would take it for one that
+		// was there from the start, which it ignores, and read everything. That is
+		// quick for a short text, and can find something.
+		return TextDLPResult{Incomplete: true}
+	}
+	return s.scanTextDLPViewsFull(ctx, text, cardView, opts, allowance)
+}
+
+// proveAnyField proves a text of any size. The proof for short texts is the cheaper
+// one where it applies. It does not cover the fields of a request body, which are
+// scanned with a record of the attachments in it. The other one starts once the
+// scanner has seen enough text for it.
+func (s *Scanner) proveAnyField(ctx context.Context, text, cards string, policy cleanTextPolicy) textProof {
+	if len(text) < largeTextMinBytes && httpUploadCompressionFrom(ctx) == nil {
+		message := contextDecodes(ctx, true)
+		if message != nil {
+			defer message.endScan()
+		}
+		if s.newInertVerdicts(text, false, message).cleanField(ctx, text, cards, policy) {
+			return provedClean
+		}
+	}
+	if c := s.inertSegmentsFor(""); c == nil || !c.paysOff(len(text)) {
+		return unproved
+	}
+	return s.proveLargeField(ctx, text, cards, policy)
+}
+
+// scanTextDLPViewsFull runs every detector over every view.
+func (s *Scanner) scanTextDLPViewsFull(ctx context.Context, text, cardView string, opts textDLPOptions, allowance *assembledAllowance) TextDLPResult {
+	result, _ := s.scanTextDLPParts(ctx, text, cardView, opts, allowance, false)
+	return result
+}
+
+// scanTextDLPParts runs both halves of the scan, or the readable one alone. That
+// half matches the rules on the text itself, on what its escapes and encodings as a
+// whole spell, and on the hostnames and card numbers in its URLs. The other half
+// looks for what is hidden: the decodes of each segment, split hex, values put back
+// together from their pieces, seed phrases, canary tokens and the values of known
+// secrets. A caller leaves that half out when it is proved to find nothing, so the
+// findings are those of the whole scan. It reports false when the readable half ran
+// into a limit, which only the whole scan may judge.
+func (s *Scanner) scanTextDLPParts(ctx context.Context, text, cardView string, opts textDLPOptions, allowance *assembledAllowance, readableOnly bool) (TextDLPResult, bool) {
+	borrowed := contextDecodes(ctx, true)
+	if borrowed != nil {
+		defer borrowed.endScan()
+	}
+	shared := borrowed
+	if opts.receiptCards {
+		shared = nil
+	}
+	terminalInbound := !opts.receiptCards && (!opts.scanSecretLeak || inboundDirection(ctx))
+	var inert *inertVerdicts
+	if httpUploadCompressionFrom(ctx) == nil {
+		inert = s.newInertVerdicts(text, opts.receiptCards, borrowed)
+	}
+	// A protocol pair can trim its suffix before the hostname check, and
+	// a partially spent allowance can stop even a short walk. Neither is
+	// represented by the field proof.
+	if !readableOnly && allowance.used == 0 && opts.protocolSuffix == "" && s.hasGenericCardPatterns() && inert.cleanField(ctx, text, cardView, cleanTextPolicy{receipt: opts.receiptCards, inbound: terminalInbound}) {
+		return TextDLPResult{Clean: true}, true
+	}
+	arenaHeld := shared.tryAcquireArena()
+	if arenaHeld {
+		defer shared.arenaMu.Unlock()
+	}
 	kindInsensitive := s.reassemblyPlan != nil && s.reassemblyPlan.kindInsensitive
-	allowance := &assembledAllowance{}
 	originalDecodes := textDecodingMemo(shared, terminalInbound, allowance, kindInsensitive)
+	originalDecodes.arenaAllowed = arenaHeld
+	originalDecodes.limitTo(readableOnly)
 	defer originalDecodes.releaseTextDecodingMemo()
+	if opts.receiptCards {
+		originalDecodes.receiptDecodes = borrowed
+	}
+	originalDecodes.scanCtx = ctx
+	originalDecodes.compressionSource = &compressionSourceRef{text: text}
+	originalDecodes.scanStop = !originalDecodes.terminalCanceled()
+	originalDecodes.inert, originalDecodes.inertTextLen = inert, len(text)
 	if !s.hasGenericCardPatterns() {
 		emit := opts.emitWarns
 		opts.emitWarns = false
@@ -769,12 +1022,13 @@ func (s *Scanner) scanTextDLPViews(ctx context.Context, text, cardView string, o
 			result.Incomplete = true
 			result.Clean = false
 		}
-		return result
+		return result, true
 	}
 	// Partition even literal inputs: an early card match must not stop
 	// segment decoding for unrelated credentials that callers still enforce
 	// after destination-specific card suppression.
 	emit := opts.emitWarns
+	origScanSecretLeak := opts.scanSecretLeak
 	opts.emitWarns = false
 	var original TextDLPResult
 	terminalMemos := []*decodingMemo{originalDecodes}
@@ -784,9 +1038,45 @@ func (s *Scanner) scanTextDLPViews(ctx context.Context, text, cardView string, o
 	// transforms the memo has registered so far, and the second pass used to
 	// see the first pass's transforms; keep two passes for them.
 	if textDLPSinglePass && text == cardView && !s.hasDLPKeywords() {
-		opts.patterns = textDLPAllPatterns
-		opts.mergedClasses = true
-		original = s.scanTextForDLPWithDecodes(ctx, text, opts, originalDecodes)
+		usedCardOnlyShortcut := false
+		if shared != nil && !opts.receiptCards && opts.protocolSuffix == "" && len(s.canaryTokens) == 0 &&
+			httpUploadCompressionFrom(ctx) == nil && !originalDecodes.inspectionIncomplete() {
+			// The merged scan charges shared decodes once. A separate card
+			// pass can charge them again, so replay only zero-cost proofs.
+			if assemB, ok := shared.checkNonCardClean(s, text, terminalInbound, origScanSecretLeak, opts.skipURLUserinfo); ok && assemB == 0 {
+				cardAllowance := &assembledAllowance{used: assemB}
+				cardMemo := textDecodingMemo(shared, terminalInbound, cardAllowance, kindInsensitive)
+				cardMemo.arenaAllowed = arenaHeld
+				cardMemo.limitTo(readableOnly)
+				cardMemo.receiptDecodes = originalDecodes.receiptDecodes
+				cardMemo.scanCtx = ctx
+				cardMemo.scanStop = originalDecodes.scanStop
+				cardMemo.compressionSource = originalDecodes.compressionSource
+				cardMemo.cardSource = true
+				cardMemo.reassemblyPatternLimit = textDLPCardPatterns
+				cardMemo.assembledBytes = assemB
+				cardOpts := opts
+				cardOpts.patterns = textDLPCardPatterns
+				cardOpts.mergedClasses = false
+				cardOpts.scanSecretLeak = false
+				cards := s.scanTextForDLPWithDecodes(ctx, text, cardOpts, cardMemo)
+				cards = finishAssembled(cards, cardMemo)
+				cardShortcutOK := !cards.Incomplete && !cardMemo.inspectionIncomplete() && !cardMemo.reassemblyIncomplete && ctx.Err() == nil
+				cardMemo.releaseTextDecodingMemo()
+				if cardShortcutOK {
+					allowance.used = cardAllowance.used
+					original = cards
+					terminalMemos = nil
+					usedCardOnlyShortcut = true
+				}
+			}
+		}
+		if !usedCardOnlyShortcut {
+			opts.patterns = textDLPAllPatterns
+			opts.mergedClasses = true
+			originalDecodes.cardSource = true
+			original = s.scanTextForDLPWithDecodes(ctx, text, opts, originalDecodes)
+		}
 		opts.mergedClasses = false
 		opts.patterns = textDLPCardPatterns
 		opts.scanSecretLeak = false
@@ -794,23 +1084,51 @@ func (s *Scanner) scanTextDLPViews(ctx context.Context, text, cardView string, o
 		opts.patterns = textDLPNonCardPatterns
 		// Separate text/card memos never widen their pattern sets. A shared memo
 		// retains the all-pattern upper bound until both passes have finished.
-		if text != cardView {
+		if text != cardView || s.hasGenericCardPatterns() {
 			originalDecodes.reassemblyPatternLimit = textDLPNonCardPatterns
 		}
 		original = s.scanTextForDLPWithDecodes(ctx, text, opts, originalDecodes)
-		cardDecodes := originalDecodes
-		if text != cardView {
-			typedDecodes := textDecodingMemo(shared, terminalInbound, allowance, kindInsensitive)
-			defer typedDecodes.releaseTextDecodingMemo()
-			typedDecodes.reassemblyPatternLimit = textDLPCardPatterns
-			cardDecodes = typedDecodes
-			terminalMemos = append(terminalMemos, typedDecodes)
-		}
 		opts.patterns = textDLPCardPatterns
 		opts.scanSecretLeak = false
+		if arenaHeld && shared != nil && text != cardView && len(cardView) >= 2048 {
+			shared.syncMatchingArenaHeld(s, "__card_view__", 2, cardView)
+		}
+		cardDecodes := originalDecodes
+		if text != cardView || s.hasGenericCardPatterns() {
+			typedDecodes := textDecodingMemo(shared, terminalInbound, allowance, kindInsensitive)
+			typedDecodes.arenaAllowed = arenaHeld
+			typedDecodes.limitTo(readableOnly)
+			defer typedDecodes.releaseTextDecodingMemo()
+			typedDecodes.receiptDecodes = originalDecodes.receiptDecodes
+			typedDecodes.scanCtx = ctx
+			typedDecodes.scanStop = originalDecodes.scanStop
+			typedDecodes.compressionSource = originalDecodes.compressionSource
+			if text != cardView {
+				typedDecodes.compressionSource = &compressionSourceRef{text: cardView}
+			}
+			typedDecodes.reassemblyPatternLimit = textDLPCardPatterns
+			cardDecodes = typedDecodes
+			cardDecodes.cardText = true
+			terminalMemos = append(terminalMemos, typedDecodes)
+		}
 		cards := s.scanTextForDLPWithDecodes(ctx, cardView, opts, cardDecodes)
 		original.Matches = append(original.Matches, cards.Matches...)
 		original.InformationalMatches = append(original.InformationalMatches, cards.InformationalMatches...)
+	}
+	if readableOnly && slices.ContainsFunc(terminalMemos, (*decodingMemo).inspectionIncomplete) {
+		return TextDLPResult{}, false
+	}
+	if !opts.receiptCards && (text != cardView || json.Valid([]byte(text))) {
+		for _, match := range s.corroboratedCardMatches(text) {
+			if match.IsInformational() {
+				original.InformationalMatches = append(original.InformationalMatches, match)
+			} else {
+				original.Matches = append(original.Matches, match)
+			}
+		}
+		if HasEnforcingMatch(original.Matches) {
+			original.Clean = false
+		}
 	}
 	for i := range original.Matches {
 		if text != cardView && original.Matches[i].genericCard {
@@ -850,7 +1168,7 @@ func (s *Scanner) scanTextDLPViews(ctx context.Context, text, cardView string, o
 			runs = jsonnumber.ScalarIntegerCardRuns(trimmed)
 		}
 	}
-	boundaryRuns := jsonnumber.BoundaryCardRuns(cardView)
+	boundaryRuns := shared.boundaryCardRuns(cardView)
 	for i := range boundaryRuns {
 		if !opts.typedCardView {
 			boundaryRuns[i].NumberOnly = false
@@ -858,15 +1176,51 @@ func (s *Scanner) scanTextDLPViews(ctx context.Context, text, cardView string, o
 		}
 	}
 	for _, run := range append(runs, boundaryRuns...) {
+		if originalDecodes.stopRequested() {
+			break
+		}
 		if _, seen := seenRuns[run]; seen {
 			continue
 		}
 		seenRuns[run] = struct{}{}
-		runDecodes := textDecodingMemo(shared, terminalInbound, allowance, kindInsensitive)
-		runDecodes.reassemblyPatternLimit = textDLPCardPatterns
-		runResult := s.scanTextForDLPWithDecodes(ctx, run.Digits, opts, runDecodes)
-		runResult = finishAssembled(runResult, runDecodes)
-		runDecodes.releaseTextDecodingMemo()
+		cardStrict := run.Reconstructed || run.DerivedNumber
+		var runResult TextDLPResult
+		cacheableRun := shared != nil && !opts.receiptCards && !s.hasDLPKeywords() && len(run.Digits) <= 64 && httpUploadCompressionFrom(ctx) == nil
+		cacheKey := cardRunCacheKey{digits: run.Digits, cardPolicyStrict: cardStrict, inbound: terminalInbound}
+		cacheHit := false
+		if cacheableRun && ctx.Err() == nil && allowance.used < maxDecodeTotalBytes/2 {
+			if entry, ok := shared.lookupCardRun(s, cacheKey); ok && allowance.used+entry.allowanceDelta < maxDecodeTotalBytes/2 {
+				allowance.used += entry.allowanceDelta
+				runResult = TextDLPResult{
+					Clean:                len(entry.matches) == 0,
+					Matches:              slices.Clone(entry.matches),
+					InformationalMatches: slices.Clone(entry.informational),
+				}
+				cacheHit = true
+			}
+		}
+		if !cacheHit {
+			beforeUsed := allowance.used
+			runDecodes := textDecodingMemo(shared, terminalInbound, allowance, kindInsensitive)
+			runDecodes.arenaAllowed = arenaHeld
+			runDecodes.cardPolicyStrict = cardStrict
+			runDecodes.scanCtx = ctx
+			runDecodes.scanStop = originalDecodes.scanStop
+			runDecodes.compressionSource = &compressionSourceRef{text: run.Digits}
+			runDecodes.reassemblyPatternLimit = textDLPCardPatterns
+			runResult = s.scanTextForDLPWithDecodes(ctx, run.Digits, opts, runDecodes)
+			runResult = finishAssembled(runResult, runDecodes)
+			cleanCache := cacheableRun && !runResult.Incomplete && !runDecodes.inspectionIncomplete() && !runDecodes.reassemblyIncomplete && ctx.Err() == nil
+			runDecodes.releaseTextDecodingMemo()
+			if cleanCache {
+				deltaUsed := max(0, allowance.used-beforeUsed)
+				shared.putCardRun(s, cacheKey, cardRunCacheEntry{
+					matches:        slices.Clone(runResult.Matches),
+					informational:  slices.Clone(runResult.InformationalMatches),
+					allowanceDelta: deltaUsed,
+				})
+			}
+		}
 		for i := range runResult.Matches {
 			if run.RetryOnly && !runResult.Matches[i].cardPrefixRetry {
 				continue
@@ -883,7 +1237,39 @@ func (s *Scanner) scanTextDLPViews(ctx context.Context, text, cardView string, o
 		}
 	}
 	original = finishAssembled(original, terminalMemos...)
-	original.Clean = !HasEnforcingMatch(original.Matches)
+	// Numeric runs and deferred URL card views can report limits after the
+	// first check of terminalMemos. Only the full scan can return those results.
+	if readableOnly && (HasInspectionLimit(original.Matches) || slices.ContainsFunc(original.InformationalMatches, func(match TextDLPMatch) bool {
+		return match.PatternName == PartialEncodedContentPattern
+	})) {
+		return TextDLPResult{}, false
+	}
+	if shared != nil && !readableOnly && !s.hasDLPKeywords() && !opts.receiptCards &&
+		opts.protocolSuffix == "" && len(s.canaryTokens) == 0 && !original.Incomplete && ctx.Err() == nil &&
+		httpUploadCompressionFrom(ctx) == nil && !originalDecodes.inspectionIncomplete() && !originalDecodes.reassemblyIncomplete {
+		if text != cardView {
+			allCard := true
+			for i := range original.Matches {
+				if !original.Matches[i].genericCard {
+					allCard = false
+					break
+				}
+			}
+			if allCard {
+				for i := range original.InformationalMatches {
+					if !original.InformationalMatches[i].genericCard {
+						allCard = false
+						break
+					}
+				}
+			}
+			if allCard && len(originalDecodes.reassemblyProduced) == 0 {
+				shared.recordNonCardClean(s, text, terminalInbound, origScanSecretLeak, opts.skipURLUserinfo, originalDecodes.assembledBytes)
+			}
+		}
+	}
+	original.Matches, original.InformationalMatches = partitionTextDLPMatches(original.Matches, original.InformationalMatches)
+	original.Clean = len(original.Matches) == 0 && !original.Incomplete
 	if emit {
 		s.EmitTextDLPWarnMatches(ctx, append(original.InformationalMatches[:len(original.InformationalMatches):len(original.InformationalMatches)], original.Matches...))
 	}
@@ -893,12 +1279,15 @@ func (s *Scanner) scanTextDLPViews(ctx context.Context, text, cardView string, o
 		original.Incomplete = true
 		original.Clean = false
 	}
-	return original
+	return original, true
 }
 
 func (s *Scanner) scanTextForDLPWithDecodes(ctx context.Context, text string, opts textDLPOptions, decodes *decodingMemo) TextDLPResult {
 	if decodes != nil {
 		decodes.scanCtx = ctx
+		decodes.receiptCards = decodes.receiptCards || opts.receiptCards
+		// A later pass must not reset a stop inherited from its enclosing scan.
+		decodes.scanStop = decodes.scanStop || !decodes.terminalCanceled()
 	}
 	result := s.scanTextForDLPDetectors(ctx, text, opts, decodes)
 	if ctx.Err() != nil {
@@ -914,13 +1303,21 @@ func (s *Scanner) scanTextForDLPWithDecodes(ctx context.Context, text string, op
 // large legitimate downloads must keep their delivery contract.
 func (s *Scanner) scanTextForDLPDetectors(ctx context.Context, text string, opts textDLPOptions, decodes *decodingMemo) TextDLPResult {
 	if decodes == nil && s.hasDLPKeywords() {
-		decodes = &decodingMemo{}
+		decodes = &decodingMemo{scanCtx: ctx, compressionSource: &compressionSourceRef{text: text}}
 	}
 	if decodes != nil {
-		decodes.inbound = !opts.scanSecretLeak || inboundDirection(ctx)
+		decodes.inbound = !opts.receiptCards && (!opts.scanSecretLeak || inboundDirection(ctx))
 	}
 	if decodes != nil {
-		decodes.reassemblyPlan = s.reassemblyPlan
+		if opts.scanSecretLeak && (len(s.envSecrets) > 0 || len(s.fileSecrets) > 0) {
+			minimum := min(minKnownSecretSubstringLen, s.minEnvSecretLen)
+			if minimum > 0 && minimum <= minKnownSecretSubstringLen {
+				decodes.knownPrefixMinimum = uint8(minimum)
+			}
+		}
+		if !decodes.readableOnly {
+			decodes.reassemblyPlan = s.reassemblyPlan
+		}
 		if !decodes.reassemblyPatternSelected {
 			decodes.reassemblyPatterns = opts.patterns
 			decodes.reassemblyPatternSelected = true
@@ -941,23 +1338,32 @@ func (s *Scanner) scanTextForDLPDetectors(ctx context.Context, text string, opts
 		}
 	}
 	if opts.scanSecretLeak && !inboundDirection(ctx) && decodes.inspectionIncomplete() && !HasInspectionLimit(result.Matches[:at]) {
-		result.Matches = slices.Insert(result.Matches, at, uninspectableEncodedContentMatch())
+		result.Matches = slices.Insert(result.Matches, at, uninspectableEncodedContentMatchForIssue(decodes.compressionIssue))
 		result.Clean = false
 	}
 	return result
 }
 
 func (s *Scanner) scanTextForDLPDetectorsInner(ctx context.Context, text string, opts textDLPOptions, decodes *decodingMemo) TextDLPResult {
+	readableOnly := decodes != nil && decodes.readableOnly
+	if !readableOnly {
+		if res, ok := s.tryDLPDeltaClean(ctx, text, opts, decodes); ok {
+			return res
+		}
+	}
 	// Pattern matching stops at the first enforced credential. That skip must
 	// not drop a later segment whose decode hits a work bound: the outer
 	// refusal reads the memo after this function returns, and an audience
 	// allow can remove the credential that stopped the match.
 	var budgetViews []string
-	if decodes != nil && !decodes.inbound {
+	var positions *matchingView
+	if decodes != nil && !decodes.inbound && !readableOnly {
 		defer func() {
-			noteTextSegmentDecodeBudget(budgetViews, decodes)
+			notePositionedTextSegmentDecodeBudget(budgetViews, decodes, positions)
 		}()
 	}
+	// Bind the pair before image and documentation transforms change its text.
+	isProtocolPair := opts.protocolSuffix != "" && text == opts.protocolPair
 	imageSource := text
 	text = exciseImagesRetainingDecodedForDLP(text)
 	if text != imageSource && decodes != nil {
@@ -978,11 +1384,21 @@ func (s *Scanner) scanTextForDLPDetectorsInner(ctx context.Context, text string,
 			decodes.reassemblyObserve(text)
 		}
 	}
+
 	beforeRedaction := text
 	text = redactOfficialAWSExampleCredentialsForDocs(text)
 	text = decodes.rememberGraphTransform(beforeRedaction, text, assembledPayloadRedactExamples)
 	decodes.reassemblyDerive(beforeRedaction, text)
 	cleaned := decodes.normalize(text)
+	if decodes != nil && decodes.cardText && decodes.arenaAllowed && decodes.shared != nil && cleaned != text && len(cleaned) >= 2048 {
+		decodes.shared.syncMatchingArenaHeld(s, "__card_norm__", 2, cleaned)
+	}
+	// A stopped scan ends here or at a later stage with what it has found. The
+	// caller marks it incomplete.
+	if decodes.stopRequested() {
+		return TextDLPResult{}
+	}
+	positions = newMatchingView(cleaned, s.dlpMatchingLiterals)
 	if decodes != nil {
 		priorKeywordUnit, priorKeywordInput := decodes.keywordUnit, decodes.keywordInput
 		defer func() { decodes.keywordUnit, decodes.keywordInput = priorKeywordUnit, priorKeywordInput }()
@@ -1001,6 +1417,9 @@ func (s *Scanner) scanTextForDLPDetectorsInner(ctx context.Context, text string,
 		}
 		return views
 	}
+	if decodes.stopRequested() {
+		return TextDLPResult{}
+	}
 	segmentViews := segmentViewsFor(cleaned)
 	segmentDecodeViews := segmentViews
 	// Decode before normalization can erase the tag alphabet. Segment the
@@ -1011,6 +1430,9 @@ func (s *Scanner) scanTextForDLPDetectorsInner(ctx context.Context, text string,
 				segmentDecodeViews = appendUniqueTextDLPViews(segmentDecodeViews, segmentViewsFor(decodes.normalize(d.text))...)
 			}
 		}
+	}
+	if decodes.stopRequested() {
+		return TextDLPResult{}
 	}
 	htmlDecoded := decodes.decodeHTML(cleaned)
 	if htmlDecoded != cleaned {
@@ -1025,15 +1447,20 @@ func (s *Scanner) scanTextForDLPDetectorsInner(ctx context.Context, text string,
 	// prepended to results; main scanner also runs to capture additional
 	// findings (env leaks, seed phrases, non-core patterns).
 	var coreMatches []TextDLPMatch
+	var bodyRuns bodyDecodeRuns
 	if opts.patterns != textDLPCardPatterns {
-		coreMatches = s.scanCoreDLPWithDecodes(text, decodes)
+		coreMatches = s.scanCoreDLPWithPositions(text, cleaned, decodes, positions, &bodyRuns)
 	}
 
 	var userinfoMatches []TextDLPMatch
 	if !opts.skipURLUserinfo {
 		userinfoMatches = s.textURLUserinfoMatches(ctx, text, decodes, opts)
 	}
-	if len(s.dlpPatterns) == 0 &&
+	if decodes.stopRequested() {
+		enforced, informational := finishTextDLPMatches(userinfoMatches, coreMatches, nil)
+		return TextDLPResult{Matches: enforced, InformationalMatches: informational}
+	}
+	if !opts.receiptCards && len(s.dlpPatterns) == 0 &&
 		len(s.canaryTokens) == 0 &&
 		len(s.envSecrets) == 0 &&
 		len(s.fileSecrets) == 0 &&
@@ -1052,57 +1479,17 @@ func (s *Scanner) scanTextForDLPDetectorsInner(ctx context.Context, text string,
 	// so seed detection must win the race.
 	// Uses ForMatching() normalization (preserves whitespace for word boundaries)
 	// instead of ForDLP() (strips whitespace, destroying word boundaries).
-	if s.seedEnabled && opts.patterns != textDLPCardPatterns {
+	if s.seedEnabled && opts.patterns != textDLPCardPatterns && !readableOnly {
 		seedText := normalize.ForMatching(text)
-		type seedCandidate struct {
-			text      string
-			encoded   string
-			viewLabel string
-		}
-		// Detection depends only on candidate text, and the first matching
-		// candidate wins. A repeated text was already judged at an earlier
-		// position, so it is listed once; repeated decodes of the same token
-		// otherwise rerun tokenization and normalization for no new verdict.
-		candidates := []seedCandidate{{seedText, "", ViewForMatching}}
-		listed := map[string]struct{}{seedText: {}}
-		addSeedCandidate := func(c seedCandidate) {
-			if _, ok := listed[c.text]; ok {
-				return
-			}
-			listed[c.text] = struct{}{}
-			candidates = append(candidates, c)
-		}
-		spacedFrom := make(map[string]struct{})
-		appendInvisibleSpacedSeedCandidate := func(candidateText, encoded, viewLabel string) {
-			// The spaced view is a function of candidateText alone.
-			if _, ok := spacedFrom[candidateText]; ok {
-				return
-			}
-			spacedFrom[candidateText] = struct{}{}
-			// Invisible-separator reassembly: ForMatching STRIPS zero-width chars, so
-			// a seed whose inter-word spaces are zero-width (U+200B, U+1160, U+3164)
-			// collapses to one merged token with no word boundaries and evades
-			// DetectSpans. Replace invisibles with spaces FIRST to restore the
-			// boundaries. Mirrors scanCoreResponse's spaced pass. (Space-LIKE
-			// separators such as NBSP/en-dash survive ForMatching already; this
-			// covers the zero-width class they do not.) Compatibility folding can
-			// also produce an invisible separator, so the check covers both.
-			if !normalize.ContainsInvisible(candidateText) {
-				return
-			}
-			matching := normalize.ForMatching(candidateText)
-			spaced := normalize.ForMatchingSpaced(candidateText)
-			if spaced != matching {
-				addSeedCandidate(seedCandidate{spaced, encoded, spanViewLabel("invisible_spaced", viewLabel)})
-			}
-		}
-		appendInvisibleSpacedSeedCandidate(text, "", ViewForMatching)
+		search := newSeedSearch(s.seedMinWords, s.seedVerifyChecksum, decodes.stopRequested)
+		search.add(seedText, "", ViewForMatching)
+		search.addSpaced(text, "", ViewForMatching)
 		// Character-code lists and fully escaped quoted-printable text can
 		// lose their word boundaries when split into individual segments.
 		for _, view := range appendTextEncodingViews(nil, text) {
 			label := spanViewLabel(view.encoding+"_decoded", ViewForMatching)
-			addSeedCandidate(seedCandidate{view.text, view.encoding, label})
-			appendInvisibleSpacedSeedCandidate(view.text, view.encoding, label)
+			search.add(view.text, view.encoding, label)
+			search.addSpaced(view.text, view.encoding, label)
 			if view.encoding == encodingQuotedPrintable {
 				// Binary padding must not attach to a phrase's first or last
 				// word. Keep each decoded text run separate; joining across a
@@ -1111,15 +1498,15 @@ func (s *Scanner) scanTextForDLPDetectorsInner(ctx context.Context, text string,
 					return !isPrintableResponseRune(r, 1)
 				}) {
 					runLabel := spanViewLabel(label, "text_run")
-					addSeedCandidate(seedCandidate{run, view.encoding, runLabel})
-					appendInvisibleSpacedSeedCandidate(run, view.encoding, runLabel)
+					search.add(run, view.encoding, runLabel)
+					search.addSpaced(run, view.encoding, runLabel)
 				}
 			}
 		}
 		// URL-decoded variant
 		if decoded := IterativeDecode(seedText); decoded != seedText {
-			addSeedCandidate(seedCandidate{decoded, "url", spanViewLabel("url_decoded", ViewForMatching)})
-			appendInvisibleSpacedSeedCandidate(decoded, "url", spanViewLabel("url_decoded", ViewForMatching))
+			search.add(decoded, "url", spanViewLabel("url_decoded", ViewForMatching))
+			search.addSpaced(decoded, "url", spanViewLabel("url_decoded", ViewForMatching))
 		}
 		// Base64-decoded variant
 		for _, enc := range []*base64.Encoding{
@@ -1128,34 +1515,61 @@ func (s *Scanner) scanTextForDLPDetectorsInner(ctx context.Context, text string,
 		} {
 			if decoded, err := enc.DecodeString(strings.TrimSpace(seedText)); err == nil && len(decoded) > 0 {
 				decodedText := string(decoded)
-				addSeedCandidate(seedCandidate{decodedText, "base64", spanViewLabel("base64_decoded", ViewForMatching)})
-				appendInvisibleSpacedSeedCandidate(decodedText, "base64", spanViewLabel("base64_decoded", ViewForMatching))
+				search.add(decodedText, "base64", spanViewLabel("base64_decoded", ViewForMatching))
+				search.addSpaced(decodedText, "base64", spanViewLabel("base64_decoded", ViewForMatching))
 			}
 		}
 		// Hex-decoded variant
 		if decoded, err := hex.DecodeString(strings.TrimSpace(seedText)); err == nil && len(decoded) > 0 {
 			decodedText := string(decoded)
-			addSeedCandidate(seedCandidate{decodedText, "hex", spanViewLabel("hex_decoded", ViewForMatching)})
-			appendInvisibleSpacedSeedCandidate(decodedText, "hex", spanViewLabel("hex_decoded", ViewForMatching))
+			search.add(decodedText, "hex", spanViewLabel("hex_decoded", ViewForMatching))
+			search.addSpaced(decodedText, "hex", spanViewLabel("hex_decoded", ViewForMatching))
 		}
 		// Base32-decoded variant. Same alphabets and case fold as decodeEncodings:
 		// RFC 4648 base32 and base32hex, padded or not, any ASCII case.
 		for _, decodedText := range decodeBase32Strings(seedText) {
-			addSeedCandidate(seedCandidate{decodedText, "base32", spanViewLabel("base32_decoded", ViewForMatching)})
-			appendInvisibleSpacedSeedCandidate(decodedText, "base32", spanViewLabel("base32_decoded", ViewForMatching))
+			search.add(decodedText, "base32", spanViewLabel("base32_decoded", ViewForMatching))
+			search.addSpaced(decodedText, "base32", spanViewLabel("base32_decoded", ViewForMatching))
 		}
 		// Segment-level decoding: use the shared text-encoding delimiters
 		// to maintain parity. Catches encoded seed phrases embedded in URLs within
 		// MCP tool arguments (e.g., "visit https://evil/<base64-seed> now").
-		segments := textDLPSegments(seedText)
-		for _, seg := range segments {
+
+		var segCleanCheck []string
+		// A segment's decoded seed candidates are a pure function of the
+		// segment. One that an earlier scan of this message proved free of
+		// tags and seed phrases adds no candidate that could match, so its
+		// decodes are not repeated. Receipt scans and scans sharing one
+		// message's decodes keep the same record.
+		seedClean := decodes.seedCleanStore()
+		seedVisit := func(seg string, _ int) bool {
+			if decodes.stopRequested() {
+				return false
+			}
 			if len(seg) < 20 { // seed phrases are long; skip short segments
-				continue
+				return true
 			}
+			if decodes != nil && len(seg) < decodes.inertTextLen && decodes.inert.inert(ctx, seg) {
+				return true
+			}
+			if seedClean != nil && !normalize.ContainsTags(seg) && seedClean.hasSeedCleanSeg(seg, s.seedMinWords, s.seedVerifyChecksum) {
+				return true
+			}
+			hadTags := normalize.ContainsTags(seg)
 			for _, d := range decodeEncodings(seg) {
-				addSeedCandidate(seedCandidate{d.text, d.encoding, spanViewLabel(d.encoding+"_decoded", "text_segment")})
-				appendInvisibleSpacedSeedCandidate(d.text, d.encoding, spanViewLabel(d.encoding+"_decoded", "text_segment"))
+				if !hadTags && normalize.ContainsTags(d.text) {
+					hadTags = true
+				}
+				search.add(d.text, d.encoding, spanViewLabel(d.encoding+"_decoded", "text_segment"))
+				search.addSpaced(d.text, d.encoding, spanViewLabel(d.encoding+"_decoded", "text_segment"))
 			}
+			if seedClean != nil && !hadTags {
+				segCleanCheck = append(segCleanCheck, seg)
+			}
+			return true
+		}
+		if w, ok := decodes.lookupArenaWindow(seedText); !ok || !w.arena.WalkLongSegments(seedText, w.rawL, w.rawR, 20, seedVisit) {
+			walkTextDLPSegments(seedText, seedVisit)
 		}
 		// Seed matching preserves word boundaries. Expand tag-bearing raw and
 		// existing decoded candidates through the shared bounded graph, without
@@ -1170,39 +1584,24 @@ func (s *Scanner) scanTextForDLPDetectorsInner(ctx context.Context, text string,
 					label = ViewUnicodeTagsDecoded
 					for _, segment := range textDLPSegments(d.text) {
 						for _, nested := range decodes.decode(segment, true) {
-							addSeedCandidate(seedCandidate{normalize.ForMatching(nested.text), nested.encoding, spanViewLabel(nested.encoding+"_decoded", "text_segment")})
+							search.add(normalize.ForMatching(nested.text), nested.encoding, spanViewLabel(nested.encoding+"_decoded", "text_segment"))
 						}
 					}
 				}
-				addSeedCandidate(seedCandidate{normalize.ForMatching(d.text), d.encoding, label})
-				appendInvisibleSpacedSeedCandidate(d.text, d.encoding, label)
+				search.add(normalize.ForMatching(d.text), d.encoding, label)
+				search.addSpaced(d.text, d.encoding, label)
 			}
 		}
 		appendTagSeedCandidates(text)
-		for _, candidate := range candidates {
-			appendTagSeedCandidates(candidate.text)
+		for _, tagged := range search.takeTagged() {
+			appendTagSeedCandidates(tagged)
 		}
-		for _, c := range candidates {
-			if seedMatches := seedprotect.DetectSpans(c.text, s.seedMinWords, s.seedVerifyChecksum); len(seedMatches) > 0 {
-				span := seedMatches[0]
-				matches = append(matches, TextDLPMatch{
-					PatternName: "BIP-39 Seed Phrase",
-					Severity:    "critical",
-					Encoded:     c.encoded,
-					span: newMatchSpan(
-						span.Start,
-						span.End,
-						c.viewLabel,
-						"BIP-39 Seed Phrase",
-						"",
-						"",
-					),
-					// Distinct phrases need distinct identities, or drop
-					// accounting collapses two phrases into one finding.
-					valueIdentity:    sha256.Sum256([]byte(c.text[span.Start:span.End])),
-					hasValueIdentity: true,
-				})
-				break // one seed match per scan is sufficient
+		if search.found != nil {
+			matches = append(matches, *search.found) // one seed match per scan is sufficient
+		}
+		if search.found == nil && len(segCleanCheck) > 0 && !decodes.terminalCanceled() {
+			for _, seg := range segCleanCheck {
+				seedClean.addSeedCleanSeg(seg, s.seedMinWords, s.seedVerifyChecksum)
 			}
 		}
 	}
@@ -1212,56 +1611,39 @@ func (s *Scanner) scanTextForDLPDetectorsInner(ctx context.Context, text string,
 	// Must match response scanning depth - otherwise attackers use homoglyphs
 	// in key prefixes (e.g., sk-օnt-... with Armenian օ U+0585 for 'a').
 	var canaryMatches []TextDLPMatch
-	if opts.patterns != textDLPCardPatterns {
+	if decodes.stopRequested() {
+		enforced, informational := finishTextDLPMatches(matches, coreMatches, nil)
+		return TextDLPResult{Matches: enforced, InformationalMatches: informational}
+	}
+	if opts.patterns != textDLPCardPatterns && !readableOnly {
 		canaryMatches = s.scanCanaryTextWithDecodes(text, decodes)
 		matches = append(matches, canaryMatches...)
 	}
 
 	// Check raw text against DLP patterns (before URL decoding).
 	// This catches secrets that aren't URL-encoded.
-	for _, idx := range s.dlpPreFilter.patternsToCheck(cleaned) {
-		p := s.dlpPatterns[idx]
-		if !opts.patterns.includes(p.genericCard) {
-			continue
-		}
-		if start, end, ok := p.matchSpanWithDecodes(cleaned, text, decodes); ok {
-			matches = append(matches, TextDLPMatch{
-				keywordGated:                        p.keywords != nil,
-				genericCard:                         p.genericCard,
-				cardPrefixRetry:                     p.cardPrefixRetry,
-				PatternName:                         p.name,
-				Severity:                            p.severity,
-				Bundle:                              p.bundle,
-				BundleVersion:                       p.bundleVersion,
-				Warn:                                p.warn,
-				credentialAudienceHosts:             p.credentialAudienceHosts,
-				credentialAudienceAuthorizationOnly: p.credentialAudienceAuthorizationOnly,
-				credentialAudienceCarrierMask:       p.credentialAudienceCarrierMask,
-				credentialAudienceGitHosts:          p.credentialAudienceGitHosts,
-				credentialAudienceRegistryHosts:     p.credentialAudienceRegistryHosts,
-				valueIdentity:                       sha256.Sum256([]byte(cleaned[start:end])),
-				hasValueIdentity:                    true,
-				span:                                newMatchSpan(start, end, ViewDLPNormalized, p.name, p.bundle, p.bundleVersion),
-			})
-		}
-	}
+	lowered := positions.loweredSummary(cleaned)
+	lowered.positions = positions
+	matches = append(matches, s.matchDLPPatternsLoweredWithDecodes(cleaned, "", text, &lowered, opts.patterns, decodes)...)
 	// Iterative URL-decode and re-check DLP patterns (catches %2D → - etc.).
 	// Uses IterativeDecode to defeat multi-layer encoding.
-	if decoded := IterativeDecode(cleaned); decoded != cleaned {
-		decodes.registerKeywordTransform(cleaned, decoded, encodingURL)
-		matches = append(matches, opts.patterns.selectMatches(s.matchDLPPatternsWithDecodes(decoded, encodingURL, decoded, decodes))...)
+	if !decodes.stopRequested() {
+		if decoded := IterativeDecode(cleaned); decoded != cleaned {
+			decodes.registerKeywordTransform(cleaned, decoded, encodingURL)
+			matches = append(matches, opts.patterns.selectMatches(s.matchDLPPatternsWithDecodes(decoded, encodingURL, decoded, decodes, positions, matchingURL))...)
+		}
 	}
 
-	if htmlDecoded != cleaned {
+	if !decodes.stopRequested() && htmlDecoded != cleaned {
 		decodes.registerKeywordTransform(cleaned, htmlDecoded, encodingHTML)
-		matches = append(matches, opts.patterns.selectMatches(s.matchDLPPatternsWithDecodes(htmlDecoded, encodingHTML, htmlDecoded, decodes))...)
-		matches = append(matches, s.decodeAndMatchWithDecodes(htmlDecoded, decodes, opts.patterns)...)
+		matches = append(matches, opts.patterns.selectMatches(s.matchDLPPatternsWithDecodes(htmlDecoded, encodingHTML, htmlDecoded, decodes, positions, matchingHTML))...)
+		matches = append(matches, s.decodeAndMatchWithDecodes(htmlDecoded, decodes, opts.patterns, decodedRun{})...)
 	}
 
 	// Junk percent escapes inside a credential ("AKIA%zz%49OSF...") make
 	// percent-decoding give up on the whole token. A receiver that drops the
 	// invalid escapes recovers the credential, so match that view too.
-	if strings.Contains(cleaned, "%") {
+	if !decodes.stopRequested() && strings.Contains(cleaned, "%") {
 		for i, dropped := range invalidPercentEscapeViews(cleaned) {
 			if dropped != cleaned {
 				encoding := keywordPercentDrop
@@ -1271,7 +1653,7 @@ func (s *Scanner) scanTextForDLPDetectorsInner(ctx context.Context, text string,
 				decodes.registerKeywordTransform(cleaned, dropped, encoding)
 				decoded := IterativeDecode(dropped)
 				decodes.registerKeywordTransform(dropped, decoded, encodingURL)
-				matches = append(matches, opts.patterns.selectMatches(s.matchDLPPatternsWithDecodes(decoded, encodingURL, cleaned, decodes))...)
+				matches = append(matches, opts.patterns.selectMatches(s.matchDLPPatternsWithDecodes(decoded, encodingURL, cleaned, decodes, nil, matchingURL))...)
 			}
 		}
 	}
@@ -1279,17 +1661,17 @@ func (s *Scanner) scanTextForDLPDetectorsInner(ctx context.Context, text string,
 	// Dot-collapse check: catches secrets split across DNS subdomains
 	// (e.g. "sk-ant-api03.AABBCCDD.EEFFGGHH.evil.com" → "sk-ant-api03AABBCCDDEEFFGGHH...").
 	// Only applied when text contains dots that could be subdomain separators.
-	if strings.Contains(cleaned, ".") {
+	if !decodes.stopRequested() && opts.patterns != textDLPCardPatterns && strings.Contains(cleaned, ".") {
 		dotless := removeHostnameDots(cleaned)
 		if dotless != cleaned {
-			matches = append(matches, opts.patterns.selectMatches(s.matchDLPPatternsWithDecodes(dotless, "subdomain", cleaned, decodes))...)
+			matches = append(matches, textDLPNonCardPatterns.selectMatches(s.matchDLPPatternsWithDecodes(dotless, "subdomain", cleaned, decodes, positions, matchingSubdomain))...)
 		}
 	}
 
-	if len(segmentViews) > 1 {
-		compacted, offsets := decodes.compactWhitespace(cleaned)
+	if !decodes.stopRequested() && opts.patterns != textDLPCardPatterns && len(segmentViews) > 1 {
+		compacted, joined := decodes.compactWhitespaceLazyWithView(cleaned, positions)
 		decodes.registerKeywordTransform(cleaned, compacted, "projection")
-		matches = append(matches, opts.patterns.selectMatches(s.matchDLPPatternsInWhitespaceView(compacted, cleaned, offsets))...)
+		matches = append(matches, textDLPNonCardPatterns.selectMatches(s.matchDLPPatternsInWhitespaceView(compacted, cleaned, nil, decodes, joined))...)
 	}
 
 	// Hostname exfiltration: extract URL hostnames from the text and run the
@@ -1297,19 +1679,32 @@ func (s *Scanner) scanTextForDLPDetectorsInner(ctx context.Context, text string,
 	// DNS-tunneling payloads). This gives MCP tool arguments and A2A content the
 	// same hostname-exfil coverage as the URL scanner without resolving DNS —
 	// the decoded labels need not be a known DLP secret to be flagged.
+	hostText, hostCleaned := text, cleaned
+	if isProtocolPair {
+		hostText = strings.TrimSuffix(text, opts.protocolSuffix)
+		hostCleaned = strings.TrimSuffix(cleaned, opts.protocolSuffix)
+	}
 	for _, host := range extractHostsFromTextViews(
-		spanTextView{text: text, viewLabel: "raw_text"},
-		spanTextView{text: cleaned, viewLabel: ViewDLPNormalized},
+		spanTextView{text: hostText, viewLabel: "raw_text"},
+		spanTextView{text: hostCleaned, viewLabel: ViewDLPNormalized},
 	) {
-		if opts.patterns == textDLPCardPatterns {
+		if decodes.stopRequested() || opts.patterns == textDLPCardPatterns {
 			break
 		}
 		if res := s.checkSubdomainEntropy(host.host); !res.Allowed {
+			// Resolving such a name is what leaks. Reading a tool result that
+			// lists one doesn't, and ordinary pages do, so it is only recorded.
+			// The agent opening it is scanned as sent text and still refused.
+			// A streamed reply (scanSecretLeak set) can be written by the model
+			// and rendered by its client, so it keeps enforcing.
+			received := decodes.receivedText() && !opts.scanSecretLeak
 			matches = append(matches, TextDLPMatch{
-				PatternName: textDLPHostnameExfil,
-				Severity:    "high",
-				Encoded:     "subdomain",
-				span:        newMatchSpan(host.start, host.end, host.viewLabel, textDLPHostnameExfil, "", ""),
+				PatternName:       textDLPHostnameExfil,
+				Severity:          "high",
+				Encoded:           "subdomain",
+				informational:     received,
+				nonSecretEvidence: received,
+				span:              newMatchSpan(host.start, host.end, host.viewLabel, textDLPHostnameExfil, "", ""),
 			})
 			break // one hostname-exfil finding is sufficient
 		}
@@ -1318,9 +1713,14 @@ func (s *Scanner) scanTextForDLPDetectorsInner(ctx context.Context, text string,
 	// Fixpoint encoding decode: try base64, hex, base32, and URL decoding
 	// until no new bounded candidates appear. Catches base64(secret),
 	// hex(secret), and nested chains (e.g., base64(hex(secret))).
-	matches = append(matches, s.decodeAndMatchWithDecodes(cleaned, decodes, opts.patterns)...)
-	if normalize.ContainsTags(text) || (hasTextEncoding(text) && text != cleaned) {
-		matches = append(matches, s.decodeAndMatchWithDecodes(text, decodes, opts.patterns)...)
+	wholeCleanedClean := false
+	if !decodes.stopRequested() {
+		before := len(matches)
+		matches = append(matches, s.decodeAndMatchWithDecodes(cleaned, decodes, opts.patterns, bodyRuns.cleaned)...)
+		wholeCleanedClean = len(matches) == before && !decodes.stopRequested()
+	}
+	if !decodes.stopRequested() && (normalize.ContainsTags(text) || (text != cleaned && hasTextEncoding(text))) {
+		matches = append(matches, s.decodeAndMatchWithDecodes(text, decodes, opts.patterns, bodyRuns.raw)...)
 	}
 
 	// Segment-level encoding detection: split text on URL/path delimiters and
@@ -1332,14 +1732,23 @@ func (s *Scanner) scanTextForDLPDetectorsInner(ctx context.Context, text string,
 	// segment. noteTextSegmentDecodeBudget still decodes every segment, so
 	// this stop cannot hide a walk that reached its bound.
 	gate := newTextDLPDecodeGate(opts, matches)
-	for _, view := range segmentDecodeViews {
-		if gate.done() {
-			break
+	if !readableOnly && !decodes.stopRequested() {
+		for i, view := range segmentDecodeViews {
+			if gate.done() {
+				break
+			}
+			var viewPositions *matchingView
+			if i == 0 {
+				viewPositions = positions
+			}
+			matches = append(matches, s.decodePositionedTextSegmentsSkip(view.text, decodes, opts.patterns, gate, viewPositions, wholeCleanedClean && view.text == cleaned)...)
 		}
-		matches = append(matches, s.decodeTextSegmentsWithDecodes(view.text, decodes, opts.patterns, gate)...)
-	}
-	if !gate.done() {
-		matches = append(matches, s.decodeSplitHexRunsWithDecodes(text, decodes, opts.patterns, gate)...)
+		if !gate.done() {
+			if !decodes.stopRequested() && decodes != nil && decodes.reassemblyDeferred {
+				budgetViews = nil
+			}
+			matches = append(matches, s.decodeSplitHexRunsWithDecodes(text, decodes, opts.patterns, gate)...)
+		}
 	}
 
 	// Check for env + file secret leaks (raw + encoded forms). These detect a
@@ -1349,12 +1758,11 @@ func (s *Scanner) scanTextForDLPDetectorsInner(ctx context.Context, text string,
 	// gate lives INSIDE the scan, not as a post-hoc filter on the result, so it
 	// cannot create a masking bypass: a disabled check never runs rather than
 	// running and being filtered away.
-	if opts.scanSecretLeak {
-		matches = append(matches, s.checkSecretsInTextWithDecodes(s.envSecrets, cleaned, "Environment Variable Leak", "env", decodes)...)
-		matches = append(matches, s.checkSecretsInTextWithDecodes(s.fileSecrets, cleaned, "Known Secret Leak", "", decodes)...)
-		if normalize.ContainsTags(text) || (hasTextEncoding(text) && text != cleaned) {
-			matches = append(matches, s.checkSecretsInTextWithDecodes(s.envSecrets, text, "Environment Variable Leak", "env", decodes)...)
-			matches = append(matches, s.checkSecretsInTextWithDecodes(s.fileSecrets, text, "Known Secret Leak", "", decodes)...)
+	if opts.scanSecretLeak && !readableOnly && !decodes.stopRequested() {
+		decodes.releaseDetectorCache()
+		matches = append(matches, s.checkSecretLeaks(cleaned, text, decodes)...)
+		if decodes != nil {
+			matches = append(matches, decodes.knownPrefixFindings...)
 		}
 	}
 
@@ -1373,7 +1781,10 @@ func (s *Scanner) scanTextForDLPDetectorsInner(ctx context.Context, text string,
 		enforced, informational = finishTextDLPMatches(matches, coreMatches, canaryMatches)
 	}
 	if len(enforced) == 0 && len(informational) == 0 {
-		return TextDLPResult{Clean: true}
+		if !readableOnly {
+			s.recordDLPDeltaParent(ctx, text, imageSource, beforeRedaction, cleaned, htmlDecoded, opts, decodes)
+		}
+		return TextDLPResult{Clean: !decodes.terminalCanceled()}
 	}
 
 	// Emit warn events through the shared helper so warn-hook behavior stays centralized.
@@ -1398,9 +1809,15 @@ func (s *Scanner) scanTextForDLPDetectorsInner(ctx context.Context, text string,
 
 // decodeAndMatchWithDecodes runs DLP patterns over every bounded fixpoint
 // decode candidate, reusing views within the calling scan.
-func (s *Scanner) decodeAndMatchWithDecodes(text string, decodes *decodingMemo, patterns textDLPPatternSet) []TextDLPMatch {
+func (s *Scanner) decodeAndMatchWithDecodes(text string, decodes *decodingMemo, patterns textDLPPatternSet, run decodedRun) []TextDLPMatch {
+	if decodes.stopRequested() {
+		return nil
+	}
 	var matches []TextDLPMatch
-	for _, d := range decodes.decode(text, true) {
+	for _, d := range decodes.decodeWithRun(text, true, &run) {
+		if decodes.stopRequested() {
+			return matches
+		}
 		matches = append(matches, decodes.matchDecodedFor(s, d.text, d.encoding, patterns)...)
 	}
 	return matches
@@ -1432,15 +1849,64 @@ func (s *Scanner) matchDLPPatternsLowered(text, encoding, proseSource string, lo
 	return s.matchDLPPatternsLoweredWithDecodes(text, encoding, proseSource, lowered, patterns, nil)
 }
 
-func (s *Scanner) matchDLPPatternsWithDecodes(text, encoding, source string, decodes *decodingMemo) []TextDLPMatch {
-	text = normalize.ForDLP(text)
-	var lowered dlpLoweredBytes
+func (s *Scanner) matchDLPPatternsWithDecodes(text, encoding, source string, decodes *decodingMemo, parent *matchingView, kind matchingTransform) []TextDLPMatch {
+	cardInput := text
+	if decodes != nil && decodes.cardText {
+		text = decodes.normalizeCard(text)
+	} else {
+		text = normalize.ForDLP(text)
+	}
+	lowered := dlpLoweredBytes{positions: parent.transformed(kind, text)}
 	lowered.add(text)
-	return s.matchDLPPatternsLoweredWithDecodes(text, encoding, source, &lowered, textDLPAllPatterns, decodes)
+	patterns := textDLPAllPatterns
+	if decodes != nil && decodes.cardText {
+		patterns = textDLPCardPatterns
+	} else if kind == matchingSubdomain || decodes != nil && decodes.cardSource {
+		patterns = textDLPNonCardPatterns
+	}
+	matches := s.matchDLPPatternsLoweredWithDecodes(text, encoding, source, &lowered, patterns, decodes)
+	if decodes != nil && decodes.cardSource && kind != matchingSubdomain {
+		// A transform's prose context can precede that transform. Cards instead
+		// inspect the actual decoded candidate before ordinary control stripping.
+		cardText := decodes.normalizeCard(cardInput)
+		var cardLowered dlpLoweredBytes
+		cardLowered.add(cardText)
+		matches = append(matches, s.matchDLPPatternsLoweredWithDecodes(cardText, encoding, cardInput, &cardLowered, textDLPCardPatterns, decodes)...)
+	}
+	return matches
 }
 
 func (s *Scanner) matchDLPPatternsLoweredWithDecodes(text, encoding, proseSource string, lowered *dlpLoweredBytes, patterns textDLPPatternSet, decodes *decodingMemo) []TextDLPMatch {
 	var matches []TextDLPMatch
+	var localFoldedInput asciiFoldedInput
+	var positions *matchingView
+	foldedInput := &localFoldedInput
+	if lowered != nil {
+		positions = lowered.positions
+		if lowered.preparedASCII != nil {
+			foldedInput = lowered.preparedASCII
+		}
+	}
+	// Raw matching and URL reconstruction consume the same card projection.
+	// Keep it local to this exact source and normalization depth.
+	var projected string
+	projectionReady := false
+	cardProjection := func() string {
+		if !projectionReady {
+			projected = text
+			if patterns != textDLPCardPatterns && strings.ContainsAny(proseSource, "\t\n\r") {
+				projected = decodes.normalizeCard(proseSource)
+			}
+			projectionReady = true
+		}
+		return projected
+	}
+	if decodes != nil && decodes.receiptCards && patterns != textDLPNonCardPatterns {
+		if match, found := strictReceiptCardMatch(cardProjection(), encoding); found {
+			matches = append(matches, match)
+		}
+	}
+
 	var shape dlpShapeSummary
 	var candidates []int
 	if patterns == textDLPCardPatterns {
@@ -1448,17 +1914,95 @@ func (s *Scanner) matchDLPPatternsLoweredWithDecodes(text, encoding, proseSource
 		// admission and validator instead of screening unrelated prefixes.
 		candidates = s.dlpCardPatternIndices
 	} else {
-		candidates = s.dlpPreFilter.patternsToCheckWith(text, lowered)
+		candidates = s.dlpPreFilter.patternsToCheckWith(text, lowered, decodes)
 	}
 	for _, idx := range candidates {
+		if decodes.stopRequested() {
+			return matches
+		}
 		p := s.dlpPatterns[idx]
+		receiptCard := decodes != nil && decodes.receiptCards && p.genericCard
 		if !patterns.includes(p.genericCard) {
 			continue
 		}
-		if s.dlpPreFilter.shapeRejects(p.shapeGate, text, &shape) {
+		if receiptCard && p.cardPrefixRetry && !p.cardURL {
+			// The strict floor above owns generic receipt card enumeration.
 			continue
 		}
-		if start, end, ok := p.matchSpanWithDecodes(text, proseSource, decodes); ok {
+		if !p.cardPrefixRetry && s.dlpPreFilter.shapeRejects(p.shapeGate, text, &shape) {
+			continue
+		}
+		var projectedFolded asciiFoldedInput
+		matchText, matchPositions, matchFolded := text, positions, foldedInput
+		if p.genericCard && decodes != nil && decodes.cardSource {
+			// Every card validator needs at least MinDigits decimal digits.
+			// Preserving controls cannot add digits to the ordinary folded view.
+			if !hasMinimumASCIIDigits(text, carddlp.MinDigits) {
+				continue
+			}
+			matchText = cardProjection()
+			if matchText != text {
+				matchPositions, matchFolded = nil, &projectedFolded
+			}
+		}
+		if p.cardPrefixRetry && !p.cardURL {
+			if p.cardReceipt {
+				// The strict receipt floor above owns generic card admission.
+				// Ordinary enumeration would re-admit numeric identifier tails.
+				continue
+			}
+			var proof *cardLiteralProof
+			seenInfo := make(map[string]bool)
+			carddlp.VisitCorroborated(matchText, func(c carddlp.Candidate) bool {
+				if !p.accepts(matchText, c.Start, c.End) {
+					return false
+				}
+				publicExample := c.PublicExample && p.isPublicExample(matchText, c.Start, c.End)
+				corroborated := carddlp.Corroborated(matchText, c)
+				bare := c.End-c.Start == len(c.Digits)
+				// Only literal, uncorroborated contiguous text is eligible.
+				// Any normalization or actual decoding retains enforcement.
+				medium := (decodes == nil || !decodes.cardPolicyStrict) && !publicExample && bare && !corroborated && encoding == ""
+				if medium {
+					if proof == nil {
+						proof = newCardLiteralProof(proseSource, matchText)
+					}
+					medium = proof.literal(c)
+				}
+				warn := medium && s.cardBareAction == config.ActionWarn
+				m := p.textDLPFinding(matchText, encoding, c.Start, c.End, publicExample || warn)
+				m.CardConfidence = "high"
+				if publicExample {
+					m.CardConfidence = "public_example"
+				} else if medium {
+					m.CardConfidence = "medium"
+				}
+				m.keywordGated = m.keywordGated || corroborated
+				if m.IsInformational() {
+					if seenInfo[m.CardConfidence] {
+						return false
+					}
+					seenInfo[m.CardConfidence] = true
+				}
+				matches = append(matches, m)
+				return !m.IsInformational()
+			})
+			continue
+		}
+		if receiptCard {
+			p = p.forReceipt()
+		}
+		pattern := p
+		var example *textByteSpan
+		if p.genericCard {
+			example = &textByteSpan{}
+			pattern = p.withPublicExamples(matchText, example)
+		}
+		start, end, ok := pattern.matchPositionedSpanInPreparedView(matchText, proseSource, matchFolded, decodes, matchPositions)
+		if example != nil && example.end > 0 {
+			matches = append(matches, p.textDLPFinding(matchText, encoding, example.start, example.end, true))
+		}
+		if ok {
 			matches = append(matches, TextDLPMatch{
 				keywordGated:                        p.keywords != nil,
 				genericCard:                         p.genericCard,
@@ -1469,17 +2013,39 @@ func (s *Scanner) matchDLPPatternsLoweredWithDecodes(text, encoding, proseSource
 				Bundle:                              p.bundle,
 				BundleVersion:                       p.bundleVersion,
 				Warn:                                p.warn,
+				informational:                       p.publicIdentifier && decodes.receivedText(),
+				nonSecretEvidence:                   p.publicIdentifier && decodes.receivedText(),
 				credentialAudienceHosts:             p.credentialAudienceHosts,
 				credentialAudienceAuthorizationOnly: p.credentialAudienceAuthorizationOnly,
 				credentialAudienceCarrierMask:       p.credentialAudienceCarrierMask,
 				credentialAudienceGitHosts:          p.credentialAudienceGitHosts,
 				credentialAudienceRegistryHosts:     p.credentialAudienceRegistryHosts,
-				valueIdentity:                       sha256.Sum256([]byte(text[start:end])),
+				partialPattern:                      start != 0 || end != len(matchText),
+				valueIdentity:                       sha256.Sum256([]byte(matchText[start:end])),
 				hasValueIdentity:                    true,
 				span:                                newMatchSpan(start, end, dlpViewLabel(encoding), p.name, p.bundle, p.bundleVersion),
 			})
 		}
 	}
+	urlText := text
+	if decodes != nil && decodes.cardSource && patterns != textDLPNonCardPatterns && strings.Contains(text, textURLTokenSeparator) && strings.ContainsAny(proseSource, "\t\n\r") {
+		urlText = cardProjection()
+	}
+	if (patterns == textDLPCardPatterns || patterns == textDLPAllPatterns && decodes != nil && decodes.cardSource) && strings.Contains(urlText, textURLTokenSeparator) {
+		ctx := context.Background()
+		if decodes != nil && decodes.scanCtx != nil {
+			ctx = decodes.scanCtx
+		}
+		urlMatches := s.textURLCardMatches(ctx, urlText, decodes)
+		for i := range urlMatches {
+			if encoding != "" {
+				urlMatches[i].Encoded = encoding
+				urlMatches[i].span.ViewLabel = spanViewLabel(urlMatches[i].span.ViewLabel, encoding)
+			}
+		}
+		matches = append(matches, urlMatches...)
+	}
+
 	return matches
 }
 
@@ -1487,15 +2053,39 @@ func (s *Scanner) matchDLPPatternsLoweredWithDecodes(text, encoding, proseSource
 // its spans for every pattern. The built-in Credential in URL grammar alone
 // rejects a match that compaction manufactured from a spaced line-start
 // assignment; this is intentionally not an operator-configurable behavior.
-func (s *Scanner) matchDLPPatternsInWhitespaceView(text, proseSource string, offsets []int) []TextDLPMatch {
+func (s *Scanner) matchDLPPatternsInWhitespaceView(text, proseSource string, offsets []int, decodes *decodingMemo, view *matchingView) []TextDLPMatch {
 	// text is already compacted from normalize.ForDLP(proseSource). Do not
 	// transform it again: offsets index this exact emitted view.
+	candidates := s.dlpPreFilter.patternsToCheckInView(text, view)
+	if len(candidates) == 0 {
+		return nil
+	}
+	var ensureOffsets func() []int
+	if offsets == nil && text != proseSource {
+		ensureOffsets = func() []int {
+			if offsets == nil {
+				offsets = decodes.ensureCompactOffsets(proseSource)
+			}
+			return offsets
+		}
+	}
 	var matches []TextDLPMatch
-	for _, idx := range s.dlpPreFilter.patternsToCheck(text) {
+	for _, idx := range candidates {
+		if decodes.stopRequested() {
+			return matches
+		}
 		p := s.dlpPatterns[idx]
-		if start, end, ok := p.matchSpanInJoinedView(text, proseSource, offsets); ok {
-			if p.credentialURLWhitespaceGrammar && !credentialURLWhitespaceMatchAllowed(text, proseSource, offsets, start, end) {
-				continue
+		if p.genericCard {
+			continue
+		}
+		if start, end, ok := p.matchSpanInPositionedJoinLazy(text, proseSource, offsets, ensureOffsets, view); ok {
+			if p.credentialURLWhitespaceGrammar {
+				if offsets == nil && ensureOffsets != nil {
+					offsets = ensureOffsets()
+				}
+				if !credentialURLWhitespaceMatchAllowed(text, proseSource, offsets, start, end) {
+					continue
+				}
 			}
 			matches = append(matches, TextDLPMatch{
 				keywordGated:                        p.keywords != nil,
@@ -1507,11 +2097,14 @@ func (s *Scanner) matchDLPPatternsInWhitespaceView(text, proseSource string, off
 				Bundle:                              p.bundle,
 				BundleVersion:                       p.bundleVersion,
 				Warn:                                p.warn,
+				informational:                       p.publicIdentifier && decodes.receivedText(),
+				nonSecretEvidence:                   p.publicIdentifier && decodes.receivedText(),
 				credentialAudienceHosts:             p.credentialAudienceHosts,
 				credentialAudienceAuthorizationOnly: p.credentialAudienceAuthorizationOnly,
 				credentialAudienceCarrierMask:       p.credentialAudienceCarrierMask,
 				credentialAudienceGitHosts:          p.credentialAudienceGitHosts,
 				credentialAudienceRegistryHosts:     p.credentialAudienceRegistryHosts,
+				partialPattern:                      start != 0 || end != len(text),
 				valueIdentity:                       sha256.Sum256([]byte(text[start:end])),
 				hasValueIdentity:                    true,
 				span:                                newMatchSpan(start, end, dlpViewLabel("whitespace"), p.name, p.bundle, p.bundleVersion),
@@ -1555,18 +2148,105 @@ func hasWhitespaceAdjacentToByte(text string, at int) bool {
 
 //pipelock:provenance-transform whitespace_compact
 func compactTextDLPWhitespace(text string) string {
+	// Preserve the original no-whitespace identity case, including malformed
+	// bytes. Once a space is present strings.Map also repairs malformed UTF-8.
 	if !strings.ContainsFunc(text, unicode.IsSpace) {
 		return text
 	}
-	return strings.Map(func(r rune) rune {
+	var b strings.Builder
+	b.Grow(len(text))
+	left := 0
+	for i, r := range text {
 		if unicode.IsSpace(r) {
-			return -1
+			b.WriteString(text[left:i])
+			left = i + utf8.RuneLen(r)
+		} else if r == utf8.RuneError {
+			if _, size := utf8.DecodeRuneInString(text[i:]); size == 1 {
+				b.WriteString(text[left:i])
+				b.WriteRune(r)
+				left = i + 1
+			}
 		}
-		return r
-	}, text)
+	}
+	b.WriteString(text[left:])
+	return b.String()
 }
 
 func compactTextDLPWhitespaceWithOffsets(text string) (string, []int) {
+	return compactTextDLPWhitespaceWithEdits(text, nil)
+}
+
+func compactTextDLPWhitespaceOnlyWithEdits(text string, edits *[]matchingEdit) string {
+	if !strings.ContainsFunc(text, unicode.IsSpace) {
+		return text
+	}
+	var out strings.Builder
+	out.Grow(len(text))
+	left := 0
+	for i := 0; i < len(text); {
+		b := text[i]
+		if b < utf8.RuneSelf {
+			if b == ' ' || (b >= '\t' && b <= '\r') {
+				if left < i {
+					out.WriteString(text[left:i])
+				}
+				if edits != nil {
+					last := len(*edits) - 1
+					if last >= 0 && (*edits)[last].sourceEnd == i {
+						(*edits)[last].sourceEnd++
+					} else if len(*edits) == matchingMaxEdits {
+						*edits, edits = nil, nil
+					} else {
+						*edits = append(*edits, matchingEdit{i, i + 1, out.Len(), out.Len()})
+					}
+				}
+				i++
+				left = i
+				continue
+			}
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(text[i:])
+		if r == utf8.RuneError && size == 1 {
+			if left < i {
+				out.WriteString(text[left:i])
+			}
+			if edits != nil {
+				*edits, edits = nil, nil
+			}
+			out.WriteRune(utf8.RuneError)
+			i++
+			left = i
+			continue
+		}
+		if unicode.IsSpace(r) {
+			if left < i {
+				out.WriteString(text[left:i])
+			}
+			if edits != nil {
+				last := len(*edits) - 1
+				if last >= 0 && (*edits)[last].sourceEnd == i {
+					(*edits)[last].sourceEnd += size
+				} else if len(*edits) == matchingMaxEdits {
+					*edits, edits = nil, nil
+				} else {
+					*edits = append(*edits, matchingEdit{i, i + size, out.Len(), out.Len()})
+				}
+			}
+			i += size
+			left = i
+			continue
+		}
+		i += size
+	}
+	if left < len(text) {
+		out.WriteString(text[left:])
+	}
+	return out.String()
+}
+
+func compactTextDLPWhitespaceWithEdits(text string, edits *[]matchingEdit) (string, []int) {
 	if !strings.ContainsFunc(text, unicode.IsSpace) {
 		offsets := make([]int, len(text))
 		for i := 0; i < len(text); i++ {
@@ -1579,6 +2259,22 @@ func compactTextDLPWhitespaceWithOffsets(text string) (string, []int) {
 	out.Grow(len(text))
 	offsets := make([]int, 0, len(text))
 	for i, r := range text {
+		if edits != nil {
+			switch {
+			case r == utf8.RuneError && !strings.HasPrefix(text[i:], string(utf8.RuneError)):
+				// A malformed byte is replaced rather than copied.
+				*edits, edits = nil, nil
+			case unicode.IsSpace(r):
+				last := len(*edits) - 1
+				if last >= 0 && (*edits)[last].sourceEnd == i {
+					(*edits)[last].sourceEnd += utf8.RuneLen(r)
+				} else if len(*edits) == matchingMaxEdits {
+					*edits, edits = nil, nil
+				} else {
+					*edits = append(*edits, matchingEdit{i, i + utf8.RuneLen(r), out.Len(), out.Len()})
+				}
+			}
+		}
 		if unicode.IsSpace(r) {
 			continue
 		}
@@ -1668,19 +2364,98 @@ func decodeHTMLEntitiesChecked(text string) (string, bool) {
 }
 
 func decodeHTMLEntitiesBounded(text string) (decoded string, passes int, converged bool) {
-	if !strings.Contains(text, "&") {
+	if !strings.Contains(text, "&") || !htmlEntityChanges(text) {
 		return text, 0, true
 	}
 	decoded = text
 	for range maxHTMLEntityDecodePasses {
-		next := html.UnescapeString(decoded)
-		if next == decoded {
+		// A previous pass may leave only literal ampersands. Reuse the
+		// same admission proof instead of copying the whole text to learn
+		// that the fixed point has already been reached.
+		if passes > 0 && !htmlEntityChanges(decoded) {
 			return decoded, passes, true
 		}
+		decoded = html.UnescapeString(decoded)
 		passes++
-		decoded = next
 	}
-	return decoded, passes, html.UnescapeString(decoded) == decoded
+	return decoded, passes, !htmlEntityChanges(decoded)
+}
+
+// htmlEntityChanges reports whether html.UnescapeString would rewrite text.
+// An ampersand that is not a character reference is left untouched, and the
+// original string is reused. A reference that does change falls through to
+// the existing bounded unescape, which owns nested passes.
+func htmlEntityChanges(text string) bool {
+	for i := 0; i < len(text); i++ {
+		if text[i] != '&' {
+			continue
+		}
+		end, maybe := htmlEntityCandidate(text, i)
+		if !maybe {
+			i = end - 1
+			continue
+		}
+		slice := text[i:end]
+		if html.UnescapeString(slice) != slice {
+			return true
+		}
+		i = end - 1
+	}
+	return false
+}
+
+// htmlEntityCandidate is the span html.UnescapeString would consume starting
+// at an ampersand, and whether that span is long enough to be a reference.
+// Named references need at least two characters. Numeric references ending
+// at a semicolon still go to the standard library without digits: its HTML
+// error recovery rewrites the empty hexadecimal reference.
+func htmlEntityCandidate(text string, at int) (int, bool) {
+	rest := text[at:]
+	if len(rest) < 3 {
+		return at + 1, false
+	}
+	if rest[1] == '#' {
+		i := 2
+		hex := false
+		if rest[i] == 'x' || rest[i] == 'X' {
+			hex = true
+			i++
+		}
+		start := i
+		for i < len(rest) {
+			c := rest[i]
+			digit := c >= '0' && c <= '9'
+			hexDigit := hex && (digit || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))
+			if digit && !hex || hexDigit {
+				i++
+				continue
+			}
+			break
+		}
+		if i == start && (i == len(rest) || rest[i] != ';') {
+			return at + 1, false
+		}
+		if i < len(rest) && rest[i] == ';' {
+			i++
+		}
+		return at + i, true
+	}
+	i := 1
+	for i < len(rest) {
+		c := rest[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') {
+			i++
+			continue
+		}
+		break
+	}
+	if i-1 < 2 {
+		return at + 1, false
+	}
+	if i < len(rest) && rest[i] == ';' {
+		i++
+	}
+	return at + i, true
 }
 
 // checkSecretsInText scans text for leaked secrets (env vars or file-based).
@@ -1695,71 +2470,109 @@ func (s *Scanner) checkSecretsInTextWithDecodes(secrets []string, text, patternN
 	if len(secrets) == 0 {
 		return nil
 	}
+	return s.checkSecretsInRoots(secrets, newKnownSecretRoots(text), patternName, encodedOverride, decodes)
+}
 
-	original := text
-	text = decodes.normalize(text)
+// checkSecretLeaks runs the env and file secret checks over the cleaned text
+// and, when it carries tags or an encoding cleaning changed, the raw text, in
+// that order. Each pair shares its immediate root transforms; decoded graphs
+// continue to use the memo's existing retention budget.
+func (s *Scanner) checkSecretLeaks(cleaned, text string, decodes *decodingMemo) []TextDLPMatch {
+	var matches []TextDLPMatch
+	check := func(original string) {
+		if decodes.stopRequested() || len(s.envSecrets) == 0 && len(s.fileSecrets) == 0 {
+			return
+		}
+		roots := decodes.knownRoots(original)
+		if len(s.envSecrets) > 0 && !decodes.stopRequested() {
+			matches = append(matches, s.checkSecretsInRoots(s.envSecrets, roots, "Environment Variable Leak", "env", decodes)...)
+		}
+		if len(s.fileSecrets) > 0 && !decodes.stopRequested() {
+			matches = append(matches, s.checkSecretsInRoots(s.fileSecrets, roots, "Known Secret Leak", "", decodes)...)
+		}
+	}
+	check(cleaned)
+	if !decodes.stopRequested() && (normalize.ContainsTags(text) || (text != cleaned && hasTextEncoding(text))) {
+		check(text)
+	}
+	return matches
+}
+
+func (s *Scanner) checkSecretsInRoots(secrets []string, roots knownSecretRoots, patternName, encodedOverride string, decodes *decodingMemo) []TextDLPMatch {
+	if decodes.stopRequested() {
+		return nil
+	}
+	original := roots.original
+	// The memo's normalization records the scan's view ancestry; its value
+	// equals the planned root.
+	text := decodes.normalize(original)
 	texts := []spanTextView{{text: text, viewLabel: ViewDLPNormalized}}
-	lowerTexts := []spanTextView{{text: strings.ToLower(text), viewLabel: lowerViewLabel(ViewDLPNormalized)}}
+	lowerTexts := []spanTextView{{text: normalize.LowerText(text), viewLabel: lowerViewLabel(ViewDLPNormalized)}}
 	// Form decoding turns an escaped '+' into a space; the RFC 3986 view keeps
 	// a known value that contains '+' whole.
-	decoded := IterativeDecode(text)
-	percent := iterativePercentDecode(text)
+	decoded, percent := roots.decoded, roots.percent
 	if percent != text && percent != decoded {
 		percentLabel := spanViewLabel(ViewDLPNormalized, "percent_decoded")
 		texts = append(texts, spanTextView{text: percent, viewLabel: percentLabel})
 		lowerTexts = append(lowerTexts, spanTextView{text: strings.ToLower(percent), viewLabel: lowerViewLabel(percentLabel)})
 	}
 
-	for phase := range 2 {
-		if phase == 1 {
-			texts = s.decodedKnownSecretViews(text, decodes)
-			if original != text && (hasTextEncoding(original) || normalize.ContainsTags(original)) {
-				texts = append(texts, s.decodedKnownSecretViews(original, decodes)...)
-			}
-			// URL serialization can escape a separator into path data. Split
-			// the decoded view too, as known-value URL scanning already does.
-			if decoded != text {
-				texts = append(texts, relabelKnownSecretViews(s.decodedKnownSecretViews(decoded, decodes), "url_decoded")...)
-			}
-			// Form decoding turns an escaped '+' into a space; the RFC 3986
-			// view keeps it as data.
-			if percent != text && percent != decoded {
-				texts = append(texts, relabelKnownSecretViews(s.decodedKnownSecretViews(percent, decodes), "percent_decoded")...)
+	found := func(match knownSecretMatch, start, end int, viewLabel string) []TextDLPMatch {
+		m := TextDLPMatch{PatternName: patternName, Severity: "critical", PartialLen: match.partialLen, Encoded: encodedOverride}
+		if encodedOverride == "" {
+			m.Encoded = match.encoding
+			// A decoded view's source names where the text came from, not an
+			// encoding.
+			for _, source := range []string{"url_decoded:", "percent_decoded:"} {
+				m.Encoded = strings.TrimPrefix(m.Encoded, source)
 			}
 		}
-
-		hits := newKnownValueWindowHits(texts)
-		for _, secret := range secrets {
-			var match knownSecretMatch
-			var start, end int
-			var viewLabel string
-			var matched bool
-			if phase == 0 {
-				match, start, end, viewLabel, matched = matchSecretEncodingSpanWithHits(secret, s.knownSecretWindows[secret], s.knownSecretEncodings[secret], texts, lowerTexts, hits)
-			} else {
-				match, start, end, viewLabel, matched = matchDecodedKnownSecret(secret, s.knownSecretWindows[secret], texts, hits)
-			}
-			if matched {
-				m := TextDLPMatch{PatternName: patternName, Severity: "critical", PartialLen: match.partialLen}
-				if encodedOverride != "" {
-					m.Encoded = encodedOverride
-				} else {
-					m.Encoded = match.encoding
-					if m.Encoded == "" && phase == 1 {
-						m.Encoded = strings.TrimPrefix(viewLabel, ViewDLPNormalized+":")
-					}
-					// The view's source names where the text came from, not
-					// an encoding.
-					for _, source := range []string{"url_decoded:", "percent_decoded:"} {
-						m.Encoded = strings.TrimPrefix(m.Encoded, source)
-					}
-				}
-				m.span = newMatchSpan(start, end, viewLabel, patternName, "", "")
-				return []TextDLPMatch{m}
-			}
+		m.span = newMatchSpan(start, end, viewLabel, patternName, "", "")
+		return []TextDLPMatch{m}
+	}
+	if decodes.stopRequested() {
+		return nil
+	}
+	hits := newKnownValueWindowHits(texts)
+	if len(secrets) >= 16 && len(s.knownSecretEncodings) != 0 {
+		hits.projection = newKnownTextProjection(texts, lowerTexts)
+	}
+	for _, secret := range secrets {
+		if decodes.stopRequested() {
+			return nil
+		}
+		if match, start, end, viewLabel, ok := matchSecretEncodingSpanWithHits(secret, s.knownSecretWindows[secret], s.knownSecretEncodings[secret], texts, lowerTexts, hits); ok {
+			return found(match, start, end, viewLabel)
 		}
 	}
-	return nil
+
+	if decodes.stopRequested() {
+		return nil
+	}
+	search := &decodedSecretSearch{scanner: s, secrets: secrets, decodes: decodes}
+	// The roots below differ in a few bytes, so most of their segments
+	// repeat; each repeated input is walked once.
+	walked := make(knownViewInputs)
+	s.visitDecodedKnownSecretViews(text, decodes, walked, search.add)
+	if original != text && (hasTextEncoding(original) || normalize.ContainsTags(original)) {
+		s.visitDecodedKnownSecretViews(original, decodes, walked, search.add)
+	}
+	// URL serialization can escape a separator into path data. Split the
+	// decoded view too, as known-value URL scanning already does.
+	if decoded != text {
+		s.visitDecodedKnownSecretViews(decoded, decodes, walked, search.addFrom("url_decoded"))
+	}
+	// Form decoding turns an escaped '+' into a space; the RFC 3986 view keeps
+	// it as data.
+	if percent != text && percent != decoded {
+		s.visitDecodedKnownSecretViews(percent, decodes, walked, search.addFrom("percent_decoded"))
+	}
+	search.flush()
+	// A stopped search may have missed a better match, but this one is real.
+	if !search.matched {
+		return nil
+	}
+	return found(search.match, search.start, search.end, search.viewLabel)
 }
 
 // deduplicateMatches removes duplicate matches with the same pattern name and
@@ -1773,14 +2586,26 @@ func deduplicateMatches(matches []TextDLPMatch) []TextDLPMatch {
 	}
 
 	type key struct {
-		name    string
-		encoded string
+		name          string
+		encoded       string
+		partialNotice bool
+		nonSecret     bool
 	}
 	index := make(map[key]int, len(matches))
 	result := make([]TextDLPMatch, 0, len(matches))
 	for _, m := range matches {
-		k := key{name: m.PatternName, encoded: m.Encoded}
+		// Inspection notices carry independent evidence even when a configured
+		// enforcing pattern happens to use the reserved notice name.
+		k := key{name: m.PatternName, encoded: m.Encoded, partialNotice: m.informational && m.PatternName == PartialEncodedContentPattern, nonSecret: m.nonSecretEvidence}
 		if i, ok := index[k]; ok {
+			if result[i].IsInformational() && !m.IsInformational() {
+				result[i] = m
+			}
+			if !result[i].IsInformational() && m.IsInformational() {
+				continue
+			}
+			// A whole match in any view wins over a partial match.
+			result[i].partialPattern = result[i].partialPattern && m.partialPattern
 			if !slices.Equal(result[i].credentialAudienceHosts, m.credentialAudienceHosts) ||
 				result[i].credentialAudienceAuthorizationOnly != m.credentialAudienceAuthorizationOnly ||
 				result[i].credentialAudienceCarrierMask != m.credentialAudienceCarrierMask ||
@@ -1797,13 +2622,23 @@ func deduplicateMatches(matches []TextDLPMatch) []TextDLPMatch {
 		index[k] = len(result)
 		result = append(result, m)
 	}
-	return result
+	// A match that is no secret adds nothing beside an enforcing one of its rule.
+	enforcing := make(map[key]struct{})
+	for _, m := range result {
+		if !m.IsInformational() {
+			enforcing[key{name: m.PatternName, encoded: m.Encoded}] = struct{}{}
+		}
+	}
+	return slices.DeleteFunc(result, func(m TextDLPMatch) bool {
+		_, beside := enforcing[key{name: m.PatternName, encoded: m.Encoded}]
+		return beside && m.nonSecretEvidence && m.IsInformational()
+	})
 }
 
 // hasEnforcedMatch reports whether any match in the slice is non-warn (enforced).
 func hasEnforcedMatch(matches []TextDLPMatch) bool {
 	for _, m := range matches {
-		if !m.Warn {
+		if !m.IsInformational() {
 			return true
 		}
 	}
@@ -1826,7 +2661,7 @@ func finishTextDLPMatches(matches, coreMatches, canaryMatches []TextDLPMatch) (e
 	}
 	// Warn-only results are Clean=true so transports take no enforcement action.
 	for _, m := range matches {
-		if m.Warn {
+		if m.IsInformational() {
 			informational = append(informational, m)
 		} else {
 			enforced = append(enforced, m)
@@ -1843,8 +2678,9 @@ func finishTextDLPMatches(matches, coreMatches, canaryMatches []TextDLPMatch) (e
 // separate passes would each have stopped. The walk continues while either
 // class is open.
 type textDLPDecodeGate struct {
-	perClass bool
-	open     [2]bool // indexed by textDLPClass
+	perClass   bool
+	fullDecode bool
+	open       [2]bool // indexed by textDLPClass
 }
 
 func textDLPClass(genericCard bool) int {
@@ -1855,7 +2691,7 @@ func textDLPClass(genericCard bool) int {
 }
 
 func newTextDLPDecodeGate(opts textDLPOptions, prior []TextDLPMatch) *textDLPDecodeGate {
-	g := &textDLPDecodeGate{perClass: opts.mergedClasses}
+	g := &textDLPDecodeGate{perClass: opts.mergedClasses, fullDecode: opts.fullDecode}
 	g.open[textDLPClass(false)] = opts.patterns.includes(false)
 	g.open[textDLPClass(true)] = opts.patterns.includes(true)
 	g.close(prior)
@@ -1873,8 +2709,11 @@ func (g *textDLPDecodeGate) keep(found []TextDLPMatch) []TextDLPMatch {
 }
 
 func (g *textDLPDecodeGate) close(found []TextDLPMatch) {
+	if g.fullDecode {
+		return
+	}
 	for _, m := range found {
-		if m.Warn {
+		if m.IsInformational() {
 			continue
 		}
 		if !g.perClass {
@@ -1890,12 +2729,30 @@ func (g *textDLPDecodeGate) close(found []TextDLPMatch) {
 // sticks on the memo and the caller refuses outbound text. Inbound scans keep
 // the partial-view policy and do not call it.
 func noteTextSegmentDecodeBudget(views []string, decodes *decodingMemo) {
+	notePositionedTextSegmentDecodeBudget(views, decodes, nil)
+}
+
+func notePositionedTextSegmentDecodeBudget(views []string, decodes *decodingMemo, positions *matchingView) {
 	if decodes == nil || decodes.inbound {
 		return
 	}
-	for _, text := range views {
+	for i, text := range views {
+		if decodes.stopRequested() {
+			return
+		}
 		source := decodes.reassemblySegmentSource(text)
-		walkTextDLPSegments(text, func(seg string, start int) bool {
+		var viewPositions *matchingView
+		if i == 0 {
+			viewPositions = positions
+		}
+		seen := make(map[string]struct{})
+		viewPositions.walkSegments(text, func(seg string, start int) bool {
+			if decodes.stopRequested() {
+				return false
+			}
+			if _, dup := seen[seg]; dup {
+				return true
+			}
 			source.observeAt(seg, start)
 			if decodes.inspectionIncomplete() {
 				return false
@@ -1903,6 +2760,7 @@ func noteTextSegmentDecodeBudget(views []string, decodes *decodingMemo) {
 			if len(seg) >= 10 {
 				decodes.decode(seg, true)
 			}
+			seen[seg] = struct{}{}
 			return true
 		})
 		source.release()
@@ -1917,6 +2775,14 @@ func noteTextSegmentDecodeBudget(views []string, decodes *decodingMemo) {
 // embedded in URLs (e.g., "https://evil.com/<hex-encoded-key>/data") where
 // whole-string decode fails because the surrounding text isn't valid encoding.
 func (s *Scanner) decodeTextSegmentsWithDecodes(text string, decodes *decodingMemo, patterns textDLPPatternSet, gate *textDLPDecodeGate) []TextDLPMatch {
+	return s.decodePositionedTextSegments(text, decodes, patterns, gate, nil)
+}
+
+func (s *Scanner) decodePositionedTextSegments(text string, decodes *decodingMemo, patterns textDLPPatternSet, gate *textDLPDecodeGate, positions *matchingView) []TextDLPMatch {
+	return s.decodePositionedTextSegmentsSkip(text, decodes, patterns, gate, positions, false)
+}
+
+func (s *Scanner) decodePositionedTextSegmentsSkip(text string, decodes *decodingMemo, patterns textDLPPatternSet, gate *textDLPDecodeGate, positions *matchingView, wholeMatchedClean bool) []TextDLPMatch {
 	if gate == nil {
 		gate = newTextDLPDecodeGate(textDLPOptions{patterns: patterns}, nil)
 	}
@@ -1926,21 +2792,55 @@ func (s *Scanner) decodeTextSegmentsWithDecodes(text string, decodes *decodingMe
 	source := decodes.reassemblySegmentSource(text)
 	defer source.release()
 	var matches []TextDLPMatch
-	walkTextDLPSegments(text, func(seg string, start int) bool {
-		source.observeAt(seg, start)
-		if len(seg) < 10 {
+	var seenClean map[string]struct{}
+	skipShort := decodes == nil || (!decodes.reassemblyDeferred && decodes.reassemblyPlan != nil && decodes.reassemblyPlan.assembled.nestedMinimum >= dlpMinSegmentLen)
+	visitSeg := func(seg string, start int) bool {
+		if decodes.stopRequested() {
+			return false
+		}
+		if skipShort && len(seg) < dlpMinSegmentLen {
 			return true
 		}
+		if seenClean != nil {
+			if _, dup := seenClean[seg]; dup {
+				return true
+			}
+		}
+		source.observeAt(seg, start)
+		if len(seg) < dlpMinSegmentLen || (wholeMatchedClean && seg == text) {
+			if seenClean == nil {
+				seenClean = make(map[string]struct{})
+			}
+			seenClean[seg] = struct{}{}
+			return true
+		}
+		matched := false
 		for _, d := range decodes.decode(seg, true) {
+			if decodes.stopRequested() {
+				return false
+			}
 			if m := decodes.matchDecodedFor(s, d.text, d.encoding, patterns); len(m) > 0 {
+				matched = true
 				matches = append(matches, gate.keep(m)...)
 				if gate.done() {
 					return false
 				}
 			}
 		}
+		if !matched {
+			if seenClean == nil {
+				seenClean = make(map[string]struct{})
+			}
+			seenClean[seg] = struct{}{}
+		}
 		return true
-	})
+	}
+	if !skipShort || !func() bool {
+		w, ok := decodes.lookupArenaWindow(text)
+		return ok && w.arena.WalkLongSegments(text, w.rawL, w.rawR, dlpMinSegmentLen, visitSeg)
+	}() {
+		positions.walkSegments(text, visitSeg)
+	}
 	return matches
 }
 
@@ -1960,6 +2860,9 @@ func (s *Scanner) decodeSplitHexRunsWithDecodes(text string, decodes *decodingMe
 	}
 	var matches []TextDLPMatch
 	for _, run := range adjacentHexRuns(textDLPFlatSegments(text)) {
+		if decodes.stopRequested() {
+			return matches
+		}
 		for offset := 0; offset < 2; offset++ {
 			body := run[offset:]
 			body = body[:len(body)-len(body)%2]
@@ -1984,7 +2887,7 @@ func (s *Scanner) decodeSplitHexRunsWithDecodes(text string, decodes *decodingMe
 
 // adjacentHexRuns joins each maximal run of two or more consecutive hex-only
 // segments.
-func adjacentHexRuns(segments []string) []string {
+func adjacentHexRuns(segments iter.Seq[string]) []string {
 	var runs []string
 	var b strings.Builder
 	n := 0
@@ -1995,7 +2898,7 @@ func adjacentHexRuns(segments []string) []string {
 		b.Reset()
 		n = 0
 	}
-	for _, seg := range segments {
+	for seg := range segments {
 		if !isHexText(seg) {
 			flush()
 			continue
@@ -2055,7 +2958,7 @@ func walkTextDLPSegments(text string, visit func(string, int) bool) {
 			return visit(piece, start+a)
 		})
 	}
-	if !walkDelimitedTextSpans(text, isTextDLPEncodingDelimiter, emit) {
+	if !walkEncodingSpans(text, emit) {
 		return
 	}
 	if strings.Contains(text, "/") {
@@ -2088,14 +2991,38 @@ func walkDelimitedTextSpans(text string, delimiter func(rune) bool, visit func(i
 // '#' together, keeping every piece in order. Hex-run joining needs pieces
 // that sit next to each other, which the whole segments textDLPSegments adds
 // would separate.
-func textDLPFlatSegments(text string) []string {
-	return strings.FieldsFunc(text, func(r rune) bool {
+func textDLPFlatSegments(text string) iter.Seq[string] {
+	return strings.FieldsFuncSeq(text, func(r rune) bool {
 		return isTextDLPEncodingDelimiter(r) || isURLFragmentDelimiter(r)
 	})
 }
 
 func isURLFragmentDelimiter(r rune) bool {
 	return r == '#'
+}
+
+// The delimiter set is ASCII. Every byte of a multibyte rune and every
+// malformed non-ASCII byte is part of the field, as in the rune walk.
+var encodingDelimiters = func() (table [256]bool) {
+	for i := range table {
+		table[i] = isTextDLPEncodingDelimiter(rune(i))
+	}
+	return table
+}()
+
+func walkEncodingSpans(text string, visit func(int, int) bool) bool {
+	start := -1
+	for i := range len(text) {
+		if encodingDelimiters[text[i]] {
+			if start >= 0 && !visit(start, i) {
+				return false
+			}
+			start = -1
+		} else if start < 0 {
+			start = i
+		}
+	}
+	return start < 0 || visit(start, len(text))
 }
 
 //pipelock:provenance-transform text_segment
@@ -2110,9 +3037,14 @@ func isTextDLPEncodingDelimiter(r rune) bool {
 	}
 }
 
+var (
+	officialAWSExampleKey    = rot13ASCII("NXVNVBFSBQAA7RKNZCYR")
+	officialAWSExampleSecret = rot13ASCII("jWnyeKHgaSRZV/X7ZQRAT/oCkEsvPLRKNZCYRXRL")
+)
+
 func redactOfficialAWSExampleCredentialsForDocs(text string) string {
-	key := rot13ASCII("NXVNVBFSBQAA7RKNZCYR")
-	secret := rot13ASCII("jWnyeKHgaSRZV/X7ZQRAT/oCkEsvPLRKNZCYRXRL")
+	key := officialAWSExampleKey
+	secret := officialAWSExampleSecret
 	if !strings.Contains(text, key) && !strings.Contains(text, secret) {
 		return text
 	}
@@ -2269,8 +3201,11 @@ func rot13ASCII(s string) string {
 // lone '%' only, and the '%' with up to two following bytes. Each view is one
 // linear pass.
 func invalidPercentEscapeViews(text string) []string {
-	return []string{dropInvalidPercent(text, 0), dropInvalidPercentEscapes(text)}
+	return []string{dropInvalidPercent(text, invalidPercentExtras[0]), dropInvalidPercent(text, invalidPercentExtras[1])}
 }
+
+// invalidPercentExtras is how many bytes after the '%' each of those views drops.
+var invalidPercentExtras = [...]int{0, 2}
 
 // dropInvalidPercentEscapes removes each '%' that does not start a valid
 // two-digit hex escape, together with the up to two bytes that follow it.
@@ -2306,4 +3241,51 @@ func dropInvalidPercent(text string, extra int) string {
 
 func isHexByte(c byte) bool {
 	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+// scanTypedField reuses only complete, finding-free scans with a fresh
+// assembly allowance. The two views and suffix are length-framed separately:
+// neither a different join nor a different protocol boundary inherits proof.
+// Both the leak policy and the context direction affect the walk. Untyped
+// fields use separate variants in ScanRequestFieldForDLP.
+func (s *Scanner) scanTypedField(ctx context.Context, text, cards string, opts textDLPOptions) TextDLPResult {
+	scope, ok := cleanScanContext(ctx)
+	if !ok || scope.body != nil { // only a bound requester's results outlive a scan
+		return s.scanTextDLPViews(ctx, text, cards, opts)
+	}
+	variant := byte(0x80)
+	if opts.scanSecretLeak {
+		variant |= 1
+	}
+	if inboundDirection(ctx) {
+		variant |= 2
+	}
+	key := s.cleanFieldDLP.key(variant, scope.requester, text, cards, opts.protocolPair, opts.protocolSuffix)
+	if flags, hit := s.cleanFieldDLP.lookup(key); hit && ctx.Err() == nil {
+		r := TextDLPResult{Clean: true}
+		if flags&cleanScanNilMatches == 0 {
+			r.Matches = []TextDLPMatch{}
+		}
+		if flags&cleanScanNilSecondary == 0 {
+			r.InformationalMatches = []TextDLPMatch{}
+		}
+		return r
+	}
+	scanCtx, touched := withCleanScanCompressionObserver(ctx)
+	r := s.scanTextDLPViews(scanCtx, text, cards, opts)
+	if touched.Load() {
+		markCleanScanCompressionTouched(ctx)
+		return r
+	}
+	if r.Clean && !r.Incomplete && len(r.Matches) == 0 && len(r.InformationalMatches) == 0 && ctx.Err() == nil {
+		var flags uint8
+		if r.Matches == nil {
+			flags |= cleanScanNilMatches
+		}
+		if r.InformationalMatches == nil {
+			flags |= cleanScanNilSecondary
+		}
+		s.cleanFieldDLP.remember(key, flags)
+	}
+	return r
 }

@@ -7,10 +7,12 @@ import (
 	"context"
 	"encoding/base64"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/luckyPipewrench/pipelock/internal/cardtest"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/normalize"
 )
@@ -980,4 +982,231 @@ func TestHasCoreFragmentMatch(t *testing.T) {
 	if !HasCoreFragmentMatch([]DLPMatch{{PatternName: "Vendor Token"}, {PatternName: "AWS Access ID"}}) {
 		t.Fatal("a core credential after another match was not reported")
 	}
+}
+
+func TestFragmentBuffer_OverlappingCardContributors(t *testing.T) {
+	for _, withImage := range []bool{false, true} {
+		for _, sharedStart := range []bool{false, true} {
+			t.Run(fmt.Sprint(sharedStart, withImage), func(t *testing.T) {
+				sc := testFragmentScanner()
+				t.Cleanup(sc.Close)
+				fb := NewFragmentBuffer(65536, 1000, testWindowSecs)
+				t.Cleanup(fb.Close)
+				first := cardtest.Issuer("400000005191", 16)
+				second := cardtest.Issuer(first[8:]+"0000000", 16)
+				suffix := second[8:]
+				if sharedStart {
+					first = cardtest.Issuer("4019", 16)
+					second = cardtest.Issuer(first+"00", 19)
+					suffix = second[16:]
+				}
+				owner, stream := testCEEIdentity(testSessionA), testCEEStream(testSessionA)
+				firstBody := cardtest.Grouped(first, " ")
+				if withImage {
+					firstBody = dataURLForPNGBytes(t, randomPNG(t, 21)) + " " + firstBody
+				}
+				appendFragmentWithSource(t, fb, owner, stream, []byte("first"), []byte(firstBody), sc)
+				matches := appendFragmentWithSource(t, fb, owner, stream, []byte("second"), []byte(" "+cardtest.Grouped(suffix, " ")), sc)
+				for _, m := range matches {
+					if m.PatternName == "Credit Card Number" && len(m.Contributors) == 2 && string(m.Contributors[0]) == "first" && string(m.Contributors[1]) == "second" {
+						return
+					}
+				}
+				t.Fatalf("overlapping card lost contributors: %+v", matches)
+			})
+		}
+	}
+}
+
+func TestFragmentCardCandidatePublicExampleExclusion(t *testing.T) {
+	sc := testFragmentScanner()
+	t.Cleanup(sc.Close)
+	public := strings.Repeat("4242", 4)
+	ranges := []fragmentRange{{start: 0, end: 8}, {start: 8, end: 16}}
+	if match, found := crossFragmentCardCandidate(sc, public, "Credit Card Number", ranges, nil); found {
+		t.Fatalf("published test card became a cross-fragment finding: %+v", match)
+	}
+}
+
+func TestFragmentBuffer_SinglePassAndCardWhitespaceParity(t *testing.T) {
+	sc := testFragmentScanner()
+	t.Cleanup(sc.Close)
+
+	card := cardtest.Issuer("4019", 16)
+	aws := "AKIA" + testAWSKeySuffix
+
+	t.Run("clean_plain_fragments_memoize_both_views_in_one_pass", func(t *testing.T) {
+		memo := &fragmentCleanMemo{limit: 4096}
+		frags := []fragment{
+			{data: []byte("benign-part-one-"), continuity: []byte("c1")},
+			{data: []byte("benign-part-two"), continuity: []byte("c1")},
+		}
+		if got := (fragmentScanView{memo: memo, stream: "s1"}).scanView(context.Background(), sc, frags); len(got) != 0 {
+			t.Fatalf("unexpected matches on clean fragments: %+v", got)
+		}
+		joined := "benign-part-one-benign-part-two"
+		nonCardKey := fragmentCleanKey{scanner: sc, stream: "s1", continuity: "c1", cardText: false}
+		cardKey := fragmentCleanKey{scanner: sc, stream: "s1", continuity: "c1", cardText: true}
+		if !memo.lookup(nonCardKey, joined) || !memo.lookup(cardKey, joined) {
+			t.Fatal("expected both non-card and card clean keys to be memoized after single pass")
+		}
+	})
+
+	t.Run("plain_split_non_card_and_card_both_detected", func(t *testing.T) {
+		frags := []fragment{
+			{data: []byte("k=" + aws[:8]), sourceRequestID: []byte("f1"), continuity: []byte("c1")},
+			{data: []byte(aws[8:] + " c=" + card[:8]), sourceRequestID: []byte("f2"), continuity: []byte("c1")},
+			{data: []byte(card[8:]), sourceRequestID: []byte("f3"), continuity: []byte("c1")},
+		}
+		got := (fragmentScanView{stream: "s1"}).scanView(context.Background(), sc, frags)
+		var sawAWS, sawCard bool
+		for _, m := range got {
+			if strings.Contains(m.PatternName, "AWS") {
+				sawAWS = true
+			}
+			if m.PatternName == "Credit Card Number" {
+				sawCard = true
+			}
+		}
+		if !sawAWS || !sawCard {
+			t.Fatalf("expected both AWS and Credit Card Number matches, got: %+v", got)
+		}
+	})
+
+	t.Run("newline_keeps_card_boundary_while_catching_non_card_split", func(t *testing.T) {
+		frags := []fragment{
+			{data: []byte(aws[:8] + "\n"), sourceRequestID: []byte("f1"), continuity: []byte("c1")},
+			{data: []byte(aws[8:] + " " + card[:8] + "\n"), sourceRequestID: []byte("f2"), continuity: []byte("c1")},
+			{data: []byte(card[8:]), sourceRequestID: []byte("f3"), continuity: []byte("c1")},
+		}
+		got := (fragmentScanView{stream: "s1"}).scanView(context.Background(), sc, frags)
+		var sawAWS, sawCard bool
+		for _, m := range got {
+			if strings.Contains(m.PatternName, "AWS") {
+				sawAWS = true
+			}
+			if m.PatternName == "Credit Card Number" {
+				sawCard = true
+			}
+		}
+		if !sawAWS {
+			t.Fatalf("expected split AWS credential across newline to be detected, got: %+v", got)
+		}
+		if sawCard {
+			t.Fatalf("expected newline-separated card fragments not to fuse in card view, got: %+v", got)
+		}
+	})
+
+	t.Run("double_base64_split_card_detected_end_to_end", func(t *testing.T) {
+		// The odd last character makes this invalid base64. Only recovery for known
+		// values decodes it, so the scanner needs to know one.
+		t.Setenv("FRAGMENT_TEST_KNOWN_VALUE", "Zq7Rk2"+"Vw9Lm4Xc8Tb3Nd6")
+		sc := testFragmentScanner()
+		t.Cleanup(sc.Close)
+		fb := NewFragmentBuffer(65536, 1000, testWindowSecs)
+		t.Cleanup(fb.Close)
+		inner := base64.StdEncoding.EncodeToString([]byte(card))
+		outer := base64.StdEncoding.EncodeToString([]byte(inner)) + "x"
+		mid := len(outer) / 2
+		owner, stream := testCEEIdentity(testSessionB), testCEEStream(testSessionB)
+		fb.Append(owner, []byte(outer[:mid]))
+		fb.Append(owner, []byte(outer[mid:]))
+		got := fb.ScanForSecrets(context.Background(), stream, sc)
+		for _, m := range got {
+			if m.PatternName == "Credit Card Number" {
+				return
+			}
+		}
+		t.Fatalf("expected double-base64 split card to be detected, got: %+v", got)
+	})
+
+	t.Run("fewer_than_min_fragments_returns_nil", func(t *testing.T) {
+		frags := []fragment{{data: []byte("only-one"), continuity: []byte("c1")}}
+		if got := (fragmentScanView{stream: "s1"}).scanView(context.Background(), sc, frags); got != nil {
+			t.Fatalf("expected nil for single fragment, got: %+v", got)
+		}
+	})
+
+	t.Run("join_normalized_fragments_reports_unstable_normalizer", func(t *testing.T) {
+		frags := []fragment{{data: []byte("a")}, {data: []byte("b")}}
+		if _, ok := joinNormalizedFragments(frags, func([]byte) ([]byte, bool) { return nil, false }); ok {
+			t.Fatal("expected unstable normalizer to report ok=false")
+		}
+	})
+
+	t.Run("no_generic_card_patterns_skips_card_view", func(t *testing.T) {
+		cfg := config.Defaults()
+		cfg.Internal = nil
+		cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
+		cfg.DLP.Patterns = []config.DLPPattern{
+			{Name: "Custom Secret", Regex: `CSECRET_[A-Z0-9]{12}`, Severity: config.SeverityHigh},
+		}
+		noCardSC := MustNew(cfg)
+		t.Cleanup(noCardSC.Close)
+		if noCardSC.hasGenericCardPatterns() {
+			t.Fatal("expected scanner without generic card patterns")
+		}
+		frags := []fragment{
+			{data: []byte("CSECRET_ABCD"), sourceRequestID: []byte("f1"), continuity: []byte("c1")},
+			{data: []byte("EFGH1234"), sourceRequestID: []byte("f2"), continuity: []byte("c1")},
+		}
+		got := (fragmentScanView{stream: "s1"}).scanView(context.Background(), noCardSC, frags)
+		if len(got) != 1 || got[0].PatternName != "Custom Secret" {
+			t.Fatalf("expected Custom Secret match without card patterns, got: %+v", got)
+		}
+	})
+
+	t.Run("partial_memo_hit_scans_only_unmemoized_view", func(t *testing.T) {
+		memo := &fragmentCleanMemo{limit: 4096}
+		frags := []fragment{
+			{data: []byte("plain-a-"), continuity: []byte("c1")},
+			{data: []byte("plain-b"), continuity: []byte("c1")},
+		}
+		joined := "plain-a-plain-b"
+		nonCardKey := fragmentCleanKey{scanner: sc, stream: "s1", continuity: "c1", cardText: false}
+		cardKey := fragmentCleanKey{scanner: sc, stream: "s1", continuity: "c1", cardText: true}
+		memo.store(nonCardKey, joined)
+		if got := (fragmentScanView{memo: memo, stream: "s1"}).scanView(context.Background(), sc, frags); len(got) != 0 {
+			t.Fatalf("unexpected matches on clean partial-memo scan: %+v", got)
+		}
+		if !memo.lookup(cardKey, joined) {
+			t.Fatal("expected unmemoized card view to be scanned and memoized")
+		}
+		// Reciprocal case: seed only cardKey and verify nonCardKey is scanned and memoized.
+		cardOnlyMemo := &fragmentCleanMemo{limit: 4096}
+		cardOnlyMemo.store(cardKey, joined)
+		if got := (fragmentScanView{memo: cardOnlyMemo, stream: "s1"}).scanView(context.Background(), sc, frags); len(got) != 0 {
+			t.Fatalf("unexpected matches on clean reciprocal partial-memo scan: %+v", got)
+		}
+		if !cardOnlyMemo.lookup(nonCardKey, joined) {
+			t.Fatal("expected unmemoized non-card view to be scanned and memoized")
+		}
+		// Calling scanFragmentViewPrepared directly on an already-memoized view returns nil immediately.
+		if got := scanFragmentViewPrepared(context.Background(), sc, frags, fragmentScanView{memo: memo, stream: "s1"}, joined, nil, false); got != nil {
+			t.Fatalf("expected nil on direct memoized hit, got: %+v", got)
+		}
+	})
+
+	t.Run("crlf_split_card_with_warn_mode_luhn_emits_no_spurious_warning", func(t *testing.T) {
+		cfg := config.Defaults()
+		cfg.Internal = nil
+		cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
+		for i := range cfg.DLP.Patterns {
+			if cfg.DLP.Patterns[i].Name == "Credit Card Number" {
+				cfg.DLP.Patterns[i].Action = config.ActionWarn
+			}
+		}
+		warnSC := MustNew(cfg)
+		t.Cleanup(warnSC.Close)
+		var warnings int
+		warnSC.SetDLPWarnHook(func(context.Context, string, string) { warnings++ })
+		frags := []fragment{
+			{data: []byte(card[:8] + "\r\n"), sourceRequestID: []byte("f1"), continuity: []byte("c1")},
+			{data: []byte(card[8:]), sourceRequestID: []byte("f2"), continuity: []byte("c1")},
+		}
+		got := (fragmentScanView{stream: "s1"}).scanView(context.Background(), warnSC, frags)
+		if len(got) != 0 || warnings != 0 {
+			t.Fatalf("expected no match or warning across CRLF card split, got matches=%+v warnings=%d", got, warnings)
+		}
+	})
 }

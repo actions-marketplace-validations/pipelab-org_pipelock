@@ -39,7 +39,7 @@ func TestFragmentCleanMemoIdenticalContinuity(t *testing.T) {
 	before := fb.cleanMemo.hits
 	_, _ = app("small", "abc")
 	_, _ = app("small", "def")
-	if fb.cleanMemo.hits-before != 2 {
+	if fb.cleanMemo.hits-before != 4 {
 		t.Fatalf("untouched big continuity not reused: hits=%d", fb.cleanMemo.hits-before)
 	}
 	other := newFragmentMemoScanner(t)
@@ -49,7 +49,7 @@ func TestFragmentCleanMemoIdenticalContinuity(t *testing.T) {
 	if fb.cleanMemo.hits != before {
 		t.Fatal("scanner generation reused")
 	}
-	t.Logf("untouched continuity hit delta=2; replacement scanner missed")
+	t.Logf("untouched continuity reused both normalization views; replacement scanner missed")
 }
 
 func TestFragmentCleanMemoDifferential(t *testing.T) {
@@ -153,7 +153,7 @@ func TestFragmentCleanMemoGenerationChangesDetection(t *testing.T) {
 	if got := fb.scanBatchWithCleanMemo(context.Background(), old, fs, "policy"); len(got) != 0 {
 		t.Fatal("old policy control", got)
 	}
-	if got := fb.scanBatchWithCleanMemo(context.Background(), old, fs, "policy"); len(got) != 0 || fb.cleanMemo.hits != 1 {
+	if got := fb.scanBatchWithCleanMemo(context.Background(), old, fs, "policy"); len(got) != 0 || fb.cleanMemo.hits != 2 {
 		t.Fatal("clean cache control")
 	}
 	cfg.DLP.Patterns = append(cfg.DLP.Patterns, config.DLPPattern{Name: "new boundary", Regex: `CTOK[A-Z]{12}`, Severity: config.SeverityHigh})
@@ -242,5 +242,109 @@ func TestFragmentCleanMemoIdentityCostAndShrinkingBudget(t *testing.T) {
 	}
 	if fb.cleanMemo.bytes != 0 || len(fb.cleanMemo.entries) != 0 {
 		t.Fatal("shrinking budget retained entries")
+	}
+}
+
+func TestFragmentInformationalObservation(t *testing.T) {
+	testFragmentObservation(t, config.ActionWarn)
+}
+func TestFragmentJoinedObservation(t *testing.T) { testFragmentObservation(t, config.ActionBlock) }
+
+func testFragmentObservation(t *testing.T, action string) {
+	cfg := config.Defaults()
+	cfg.Internal = nil
+	cfg.DLP.ScanEnv = false
+	cfg.DLP.Patterns = append(cfg.DLP.Patterns, config.DLPPattern{Name: "joined sample", Regex: "SAMPLE_JOINED", Action: action, Severity: config.SeverityHigh})
+	sc := MustNew(cfg)
+	t.Cleanup(sc.Close)
+	owner := testCEEIdentity("sample-owner")
+	stream := owner.Stream("sample-stream")
+	for _, mode := range []string{"batch", "group", "path"} {
+		t.Run(mode, func(t *testing.T) {
+			fb := NewFragmentBuffer(65536, 10, 300)
+			t.Cleanup(fb.Close)
+			pieces := [][]byte{[]byte("SAMPLE_"), []byte("JOINED")}
+			if action == config.ActionWarn {
+				// Each check scans the retained stream, even on a plain append.
+				pieces = append(pieces, []byte("plain"))
+			}
+			for i, piece := range pieces {
+				var result FragmentAppendResult
+				var matches []DLPMatch
+				switch mode {
+				case "batch":
+					var streams [][]DLPMatch
+					result, streams = fb.AppendAndScanOwnedBatch(t.Context(), owner, []FragmentAppend{
+						{Group: stream, Stream: stream, Payload: piece},
+						{Group: stream, Stream: owner.Stream("other"), Payload: []byte("other")},
+					}, sc)
+					if len(streams) != 2 || len(streams[1]) != 0 {
+						t.Fatal("unexpected batch matches")
+					}
+					matches = streams[0]
+				case "group":
+					result, matches = fb.AppendAndScanOwnedInGroup(t.Context(), owner, stream, stream, piece, sc)
+				case "path":
+					result, matches = fb.AppendAndScanPathSegmentsOwned(t.Context(), owner, stream, [][]byte{piece}, sc)
+				}
+				warn := action == config.ActionWarn && i >= 1
+				block := action == config.ActionBlock && i == 1
+				if result.Refused() || result.Informational != warn || result.JoinedFinding || result.Incomplete || (len(matches) > 0) != block {
+					t.Fatalf("piece %d result=%+v enforcement matches=%d", i, result, len(matches))
+				}
+			}
+		})
+	}
+}
+
+func TestFragmentAttributionObservation(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Internal = nil
+	cfg.DLP.ScanEnv = false
+	sc := MustNew(cfg)
+	t.Cleanup(sc.Close)
+	chunks := []fragment{{data: []byte("sample")}, {data: []byte("text")}}
+	for _, interrupted := range []bool{false, true} {
+		ctx, cancel := context.WithCancel(t.Context())
+		if interrupted {
+			cancel()
+		}
+		var observed FragmentAppendResult
+		joined := TextDLPResult{Matches: []TextDLPMatch{{PatternName: "sample"}}}
+		scanFragmentViewPrepared(ctx, sc, chunks, fragmentScanView{result: &observed}, "sampletext", &joined, false)
+		cancel()
+		if observed.Incomplete != interrupted || observed.JoinedFinding != interrupted {
+			t.Fatalf("interrupted=%v result=%+v", interrupted, observed)
+		}
+	}
+}
+
+func TestFragmentCanceledFirstAppend(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.DLP.ScanEnv = false
+	sc := MustNew(cfg)
+	t.Cleanup(sc.Close)
+	owner := testCEEIdentity("sample-owner")
+	stream := owner.Stream("sample-stream")
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	for _, mode := range []string{"path", "group", "batch"} {
+		t.Run(mode, func(t *testing.T) {
+			fb := NewFragmentBuffer(65536, 10, 300)
+			t.Cleanup(fb.Close)
+			var result FragmentAppendResult
+			piece := []byte("sample")
+			switch mode {
+			case "path":
+				result, _ = fb.AppendAndScanPathSegmentsOwned(ctx, owner, stream, [][]byte{piece}, sc)
+			case "group":
+				result, _ = fb.AppendAndScanOwnedInGroup(ctx, owner, stream, stream, piece, sc)
+			case "batch":
+				result, _ = fb.AppendAndScanOwnedBatch(ctx, owner, []FragmentAppend{{Group: stream, Stream: stream, Payload: piece}}, sc)
+			}
+			if !result.Incomplete || result.Refused() || result.JoinedFinding || result.Informational {
+				t.Fatalf("canceled observation: %+v", result)
+			}
+		})
 	}
 }

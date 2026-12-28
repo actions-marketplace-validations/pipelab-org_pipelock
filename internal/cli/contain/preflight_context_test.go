@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"os/exec"
 	"os/user"
@@ -20,6 +19,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/luckyPipewrench/pipelock/internal/testport"
 
 	"github.com/luckyPipewrench/pipelock/internal/cliutil"
 )
@@ -207,6 +208,7 @@ func TestInstallNFTPreflightSupportedStates(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			env, runner, out := newFakeEnv(t)
+			writePreflightToolsList(t, env)
 			trustInstallNFTForTest(env)
 			src := filepath.Join(t.TempDir(), "pipelock.yaml")
 			if err := os.WriteFile(src, []byte("mode: balanced\nforward_proxy:\n  enabled: true\n"), 0o600); err != nil {
@@ -433,7 +435,7 @@ func TestDoctorNodeProxyProcess(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var requests atomic.Int32
-			proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			proxy := testport.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				requests.Add(1)
 				if r.Method != http.MethodConnect {
 					w.WriteHeader(tc.proxyStatus)

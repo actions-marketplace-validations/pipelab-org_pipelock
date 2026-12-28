@@ -27,10 +27,13 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/blockreason"
 	"github.com/luckyPipewrench/pipelock/internal/capture"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/contract/egresswriter"
 	"github.com/luckyPipewrench/pipelock/internal/contract/proxydecision"
 	contractruntime "github.com/luckyPipewrench/pipelock/internal/contract/runtime"
 	"github.com/luckyPipewrench/pipelock/internal/decide"
 	"github.com/luckyPipewrench/pipelock/internal/edition"
+	"github.com/luckyPipewrench/pipelock/internal/egressevidence"
+	"github.com/luckyPipewrench/pipelock/internal/egressobserve"
 	"github.com/luckyPipewrench/pipelock/internal/envelope"
 	"github.com/luckyPipewrench/pipelock/internal/httpstream"
 	"github.com/luckyPipewrench/pipelock/internal/killswitch"
@@ -70,7 +73,7 @@ type ReverseProxyBlockResponse struct {
 
 // ReverseProxyHandler is a scanning reverse proxy that forwards all requests
 // to a configured upstream URL. Request bodies are scanned for DLP patterns
-// (secret exfiltration) and response bodies are scanned for prompt injection.
+// (secret exfiltration) and response bodies are checked by any wording rules that are on.
 type ReverseProxyHandler struct {
 	upstream            *url.URL
 	proxy               *httputil.ReverseProxy
@@ -93,6 +96,8 @@ type ReverseProxyHandler struct {
 	envelopeVerifierPtr  *atomic.Pointer[envelope.Verifier]
 	receiptEmitterPtr    *atomic.Pointer[receipt.Emitter]
 	v2EmitterPtr         *atomic.Pointer[proxydecision.Emitter]
+	egressRunPtr         *atomic.Pointer[egresswriter.Run]
+	egressRotateFn       func(*egresswriter.Run) (*egresswriter.Run, func(), error)
 	contractLoaderPtr    *atomic.Pointer[contractruntime.Loader]
 	editionPtr           *atomic.Pointer[editionSnapshot]
 	agentResolver        func(*http.Request) edition.AgentIdentity
@@ -104,6 +109,15 @@ type ReverseProxyHandler struct {
 	// responseBodyLimit is an internal test seam. Production construction leaves
 	// it zero, which responseScanBodyLimit maps to the fixed 1 MiB safety limit.
 	responseBodyLimit int
+}
+
+// v2EmitFailLog returns the owning Proxy's v2 emit-failure limiter. Without an
+// owner it is nil, which logs every failure.
+func (rp *ReverseProxyHandler) v2EmitFailLog() *receipt.FailureLog {
+	if rp == nil || rp.owner == nil {
+		return nil
+	}
+	return &rp.owner.v2EmitFailLog
 }
 
 func (rp *ReverseProxyHandler) responseScanBodyLimit() int {
@@ -159,14 +173,15 @@ func NewReverseProxy(
 		captureObs = capture.NopObserver{}
 	}
 	rp := &ReverseProxyHandler{
-		upstream:     upstream,
-		cfgPtr:       cfgPtr,
-		scPtr:        scPtr,
-		logger:       logger,
-		metrics:      m,
-		ks:           ks,
-		captureObs:   captureObs,
-		shieldEngine: shieldEngine,
+		sizeExemptScanBudget: sizeExemptScanBudget{responses: processResponses.Load()},
+		upstream:             upstream,
+		cfgPtr:               cfgPtr,
+		scPtr:                scPtr,
+		logger:               logger,
+		metrics:              m,
+		ks:                   ks,
+		captureObs:           captureObs,
+		shieldEngine:         shieldEngine,
 	}
 	// redactionRuntimePtr is attached via SetRedactionRuntimePtr after
 	// construction so NewReverseProxy stays under the 6-parameter rule.
@@ -266,6 +281,18 @@ func (rp *ReverseProxyHandler) SetEnvelopeVerifier(ptr *atomic.Pointer[envelope.
 	rp.envelopeVerifierPtr = ptr
 }
 
+// lookupResponseWriter drops the explain command unless blocked events are
+// appended to a JSON file. An owner proxy applies its explicit hint override.
+func (rp *ReverseProxyHandler) lookupResponseWriter(w http.ResponseWriter) http.ResponseWriter {
+	if rp != nil && rp.owner != nil {
+		return rp.owner.eventLookupWriter(w)
+	}
+	if rp == nil || rp.logger.RecordsBlockedJSON() {
+		return w
+	}
+	return newLookupHintStripper(w)
+}
+
 // SetOwnerProxy wires the parent Proxy so the reverse path can invoke the same
 // per-session control helpers (session profiling, cross-request entropy, taint)
 // the fetch, forward, and WebSocket transports use, keyed on the same
@@ -351,6 +378,13 @@ func (rp *ReverseProxyHandler) SetRequestPolicyPrepareFn(fn func(*http.Request, 
 // recorded, so a block response carries X-Pipelock-Receipt only when the
 // evidence exists.
 func (rp *ReverseProxyHandler) emitRecordedReceipt(opts receipt.EmitOpts) bool {
+	if rp.owner.v3ReceiptsEnabled() {
+		return rp.owner.refuseEffect(receiptEffectContext(opts), rp.cfgPtr.Load(), opts, boundaryUpstreamSend) != ""
+	}
+	return rp.emitLegacyRecordedReceipt(opts)
+}
+
+func (rp *ReverseProxyHandler) emitLegacyRecordedReceipt(opts receipt.EmitOpts) bool {
 	e := rp.receiptEmitter()
 	return e != nil && rp.emitReceiptWithEmitter(opts, e) == nil
 }
@@ -368,6 +402,9 @@ func (rp *ReverseProxyHandler) emitReceipt(opts receipt.EmitOpts) error {
 // shared request-policy finalizer does not surface a receipt reference without
 // evidence; ordinary optional receipt emission remains a no-op when disabled.
 func (rp *ReverseProxyHandler) emitRequestPolicyReceipt(opts receipt.EmitOpts) error {
+	if rp.owner.v3ReceiptsEnabled() {
+		return rp.owner.recordEffectRefusal(receiptEffectContext(opts), rp.owner.cfgPtr.Load(), opts, boundaryUpstreamSend)
+	}
 	e := rp.receiptEmitter()
 	if e == nil && rp != nil && rp.cfgPtr != nil && requestPolicyReceiptsConfigured(rp.cfgPtr.Load()) {
 		return rp.recordReceiptEmitterUnavailable(opts)
@@ -417,6 +454,7 @@ func (rp *ReverseProxyHandler) emitRequiredReceiptWithEmitter(opts receipt.EmitO
 		}
 	}
 	opts.DecisionPhase = receipt.DecisionPhaseIntent
+	opts.RequireStorage = true
 	var err error
 	if group := rp.receiptGroup(); group != nil {
 		err = group.shards.EmitDurable(opts)
@@ -440,7 +478,7 @@ func (rp *ReverseProxyHandler) emitRequiredReceiptWithEmitter(opts receipt.EmitO
 	} else {
 		v2Err = emitRequiredV2(rp.v2EmitterPtr, opts, func(err error) {
 			recordV2ReceiptEmitFailure(rp.metrics)
-			logV2EmitFailure(rp.logger, opts, err)
+			logV2EmitFailure(rp.logger, rp.v2EmitFailLog(), opts, err)
 		})
 	}
 	if v2Err != nil {
@@ -465,10 +503,12 @@ func receiptObservedOutcomePattern(status string, bytesTransferred int64, reason
 }
 
 func (rp *ReverseProxyHandler) emitOutcomeReceiptWithPattern(cfg *config.Config, opts receipt.EmitOpts, pattern string) {
-	if cfg == nil || !cfg.FlightRecorder.RequireReceipts {
+	if !rp.legacyReceiptsRequired(cfg) {
 		return
 	}
+	opts = opts.NativeTerminal()
 	opts.DecisionPhase = receipt.DecisionPhaseOutcome
+	opts.RequireStorage = true
 	opts.Verdict = config.ActionAllow
 	opts.Layer = receiptOutcomeLayer
 	opts.Pattern = pattern
@@ -499,7 +539,7 @@ func (rp *ReverseProxyHandler) emitOutcomeReceiptWithPattern(cfg *config.Config,
 	} else {
 		v2Err = emitV2(rp.v2EmitterPtr, opts, func(err error) {
 			recordV2ReceiptEmitFailure(rp.metrics)
-			logV2EmitFailure(rp.logger, opts, err)
+			logV2EmitFailure(rp.logger, rp.v2EmitFailLog(), opts, err)
 		})
 	}
 	if v2Err != nil {
@@ -534,7 +574,7 @@ func (rp *ReverseProxyHandler) emitReceiptWithEmitter(opts receipt.EmitOpts, e *
 	}
 	_ = emitV2(rp.v2EmitterPtr, opts, func(err error) {
 		recordV2ReceiptEmitFailure(rp.metrics)
-		logV2EmitFailure(rp.logger, opts, err)
+		logV2EmitFailure(rp.logger, rp.v2EmitFailLog(), opts, err)
 	})
 	return nil
 }
@@ -639,6 +679,8 @@ func (rp *ReverseProxyHandler) SetRedactionRuntimePtr(ptr *atomic.Pointer[redact
 }
 
 type reverseRuntimeSnapshot struct {
+	egressRun        *egresswriter.Run
+	releaseEgressRun func()
 	cfg              *config.Config
 	sc               *scanner.Scanner
 	edition          edition.Edition
@@ -655,6 +697,9 @@ func (rp *ReverseProxyHandler) snapshotRuntime() reverseRuntimeSnapshot {
 	snap := reverseRuntimeSnapshot{
 		cfg: rp.cfgPtr.Load(),
 		sc:  rp.scPtr.Load(),
+	}
+	if rp.egressRunPtr != nil {
+		snap.egressRun = rp.egressRunPtr.Load()
 	}
 	if rp.editionPtr != nil {
 		if editionSnap := rp.editionPtr.Load(); editionSnap != nil {
@@ -683,14 +728,32 @@ func (rp *ReverseProxyHandler) snapshotRuntime() reverseRuntimeSnapshot {
 // than a request can register; surfacing that as a 503 is preferable to
 // silently scanning on torn-down state.
 func (rp *ReverseProxyHandler) snapshotAndAcquire() (reverseRuntimeSnapshot, func(), bool) {
-	for range 3 {
+	for range 5 {
 		snap := rp.snapshotRuntime()
 		if snap.sc == nil {
 			return snap, func() {}, false
 		}
-		if release, ok := snap.sc.BeginUse(); ok {
-			return snap, release, true
+		releaseSc, ok := snap.sc.BeginUse()
+		if !ok {
+			continue
 		}
+		if snap.egressRun == nil {
+			return snap, releaseSc, true
+		}
+		if releaseRun, runOK := snap.egressRun.BeginUse(); runOK {
+			snap.releaseEgressRun = releaseRun
+			return snap, func() {
+				releaseRun()
+				releaseSc()
+			}, true
+		}
+		// If a replacement run has already been published, retry so the
+		// request pins the replacement instead of touching a retiring run.
+		if rp.egressRunPtr != nil && rp.egressRunPtr.Load() != snap.egressRun {
+			releaseSc()
+			continue
+		}
+		return snap, releaseSc, true
 	}
 	return rp.snapshotRuntime(), func() {}, false
 }
@@ -726,6 +789,13 @@ func (rp *ReverseProxyHandler) snapshotAndAcquire() (reverseRuntimeSnapshot, fun
 // fetch and intercept paths do: identical retries score once, a different
 // finding on the same upstream scores in its own right.
 func (rp *ReverseProxyHandler) recordRequestBlockSignal(r *http.Request, agent, clientIP, requestID string, actorAuth envelope.ActorAuth, cfg *config.Config, scannerName, reason string) {
+	rp.recordRequestRefusal(r, agent, clientIP, requestID, actorAuth, cfg, scannerName, reason, false)
+}
+
+// recordRequestRefusal records a refused request's session activity. A
+// refusal caused only by wording keeps the activity, burst and baseline
+// accounting but adds no adaptive points.
+func (rp *ReverseProxyHandler) recordRequestRefusal(r *http.Request, agent, clientIP, requestID string, actorAuth envelope.ActorAuth, cfg *config.Config, scannerName, reason string, wordingOnly bool) {
 	if rp.owner == nil {
 		return
 	}
@@ -736,16 +806,17 @@ func (rp *ReverseProxyHandler) recordRequestBlockSignal(r *http.Request, agent, 
 		result = scanner.Result{Allowed: true}
 	}
 	rp.owner.recordSessionActivityWithUserAgent(sessionActivityOptions{
-		ClientIP:   clientIP,
-		Agent:      agent,
-		Hostname:   rp.upstream.Hostname(),
-		RequestID:  requestID,
-		UserAgent:  r.UserAgent(),
-		ActorAuth:  actorAuth,
-		Result:     result,
-		Config:     cfg,
-		Logger:     rp.logger,
-		DeferClean: true,
+		ClientIP:       clientIP,
+		Agent:          agent,
+		Hostname:       rp.upstream.Hostname(),
+		RequestID:      requestID,
+		UserAgent:      r.UserAgent(),
+		ActorAuth:      actorAuth,
+		Result:         result,
+		Config:         cfg,
+		Logger:         rp.logger,
+		DeferClean:     true,
+		WordingRefusal: wordingOnly,
 	})
 }
 
@@ -754,12 +825,14 @@ func (rp *ReverseProxyHandler) recordRequestBlockSignal(r *http.Request, agent, 
 // alone does not raise the adaptive score, and a fail-closed transport or
 // receipt failure is an operational refusal, not evidence about the caller.
 // Without this a caller whose every request is refused on its body never
-// escalates, while the same secret in a URL or /fetch does.
+// escalates, while the same secret in a URL or /fetch does. A memory stop with
+// only informational DLP matches and no injection finding is skipped too: the
+// proxy ran out of memory, and those matches are not a secret.
 func (rp *ReverseProxyHandler) recordBodyBlockSignal(r *http.Request, cfg *config.Config, result BodyScanResult, in reverseBlockReceiptInput, clientIP, requestID, layer, reason string) {
-	if len(result.DLPMatches) == 0 && len(result.InjectionMatches) == 0 {
+	if result.IsMemoryStopOnly() || (len(result.DLPMatches) == 0 && len(result.InjectionMatches) == 0) {
 		return
 	}
-	rp.recordRequestBlockSignal(r, in.Agent, clientIP, requestID, in.ActorAuth, cfg, layer, reason)
+	rp.recordRequestRefusal(r, in.Agent, clientIP, requestID, in.ActorAuth, cfg, layer, reason, result.IsWordingOnly())
 }
 
 // recordRequestWarningSignal records the same zero-point observation used
@@ -791,10 +864,38 @@ func (rp *ReverseProxyHandler) recordRequestWarningSignal(agent, clientIP, reque
 // ServeHTTP handles incoming requests: scan the request body for DLP,
 // then forward to upstream via the reverse proxy.
 func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	w = rp.lookupResponseWriter(w)
+	r = rp.owner.withReceiptEvidence(r)
+	// Registered first so it runs last: the exposure holds armed for this
+	// response end after the outcome flush and receipt delivery confirmation.
+	// See responseExposureHolds for the receipts-off hand-off.
+	delivery := &reverseDeliveryObserver{}
+	var forwardWriter *reverseInformationalGuardWriter
+	defer delivery.finish()
 	var selectedReceiptShard receipt.EmitOpts
+	var admissionErr error
 	if rp.owner != nil {
-		selectedReceiptShard = rp.owner.admitReceiptShard()
+		selectedReceiptShard, admissionErr = rp.owner.reserveReceiptAdmission()
+	} else {
+		selectedReceiptShard, admissionErr = rp.receiptEmitter().AdmitNative(receipt.EmitOpts{}, nativeRequestRecords)
+		selectedReceiptShard, admissionErr = rp.resolveNativeAdmission(rp.cfgPtr.Load(), selectedReceiptShard, admissionErr)
+		if admissionErr == nil {
+			selectedReceiptShard, admissionErr = selectedReceiptShard.ReserveNativeTerminal()
+		}
 	}
+	if admissionErr != nil {
+		refuseReceiptAdmission(w, admissionErr, nil)
+		return
+	}
+	defer selectedReceiptShard.ReleaseNativeAdmission()
+	requestCtx, stopNativeRequest := rp.owner.nativeRequestContext(r.Context(), w, selectedReceiptShard)
+	defer stopNativeRequest()
+	warnCtx, finishWarnings := receipt.WithDLPWarningBudget(requestCtx, rp.receiptEmitter(), selectedReceiptShard)
+	if rp.owner != nil {
+		warnCtx, finishWarnings = rp.owner.receiptWarningContext(requestCtx, selectedReceiptShard)
+	}
+	defer finishWarnings()
+	r = r.WithContext(warnCtx)
 	r = r.WithContext(context.WithValue(r.Context(), ctxKeyReceiptShard, selectedReceiptShard))
 	snap, releaseScanner, scOK := rp.snapshotAndAcquire()
 	defer releaseScanner()
@@ -818,21 +919,22 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 			blockreason.SetRecordedReceipt(w.Header(), opts.ActionID)
 		}
 	}
-	// hadFinding keeps an unfinished scan that already matched a secret a
-	// block, whatever ended the request context.
-	refuseRequestScanError := func(err error, hadFinding bool) bool {
+	// Only enforcing matches affect cancellation. Audit also keeps warning
+	// matches observed before the path or header scan stopped.
+	refuseRequestScanError := func(err error, scanResult scanner.TextDLPResult) bool {
 		if !errors.Is(err, scanner.ErrTextDLPIncomplete) {
 			return false
 		}
 		targetURL := reverseTargetURL(rp.upstream, r)
 		actx := newHTTPAuditContext(r.Context(), rp.logger, httpAuditEvent{Method: r.Method, TargetURL: targetURL, ClientIP: clientIP, RequestID: requestID, Agent: agent})
-		if !hadFinding && requestClientCanceled(r.Context()) {
+		if len(scanResult.Matches) == 0 && requestClientCanceled(r.Context()) {
 			logRequestCanceled(rp.logger, actx, err.Error())
 			writeClientCanceled(w)
 			return true
 		}
 		reason := "request scan failed: " + err.Error()
-		rp.logger.LogBlocked(actx, scanner.ScannerContext, err.Error())
+		detail := bodyBlockDetail(BodyScanResult{ScanError: err.Error(), DLPMatches: scanResult.Findings()})
+		rp.logger.LogBlockedDetail(actx, scanner.ScannerContext, err.Error(), detail)
 		rp.metrics.RecordReverseProxyRequest(r.Method, "503")
 		rp.metrics.RecordReverseProxyScanBlocked(scanDirectionRequest, "scan_error")
 		emitReverseReceipt(receipt.EmitOpts{
@@ -874,7 +976,10 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 	// otherwise attaches the grade much further down, so the one event that
 	// reports a suspicious identity was reporting unknown provenance even for a
 	// bound agent.
-	r = r.WithContext(withCorrelation(context.WithValue(r.Context(), ctxKeyAgentAuth, agentAuth), correlation))
+	// The resolver supplies attribution here. The reverse route applies its
+	// own configuration even if that resolver recognized a named profile.
+	provenance := withAgentProvenance(r.Context(), resolvedIdentity.Auth, resolvedIdentity.ReverseAttribution())
+	r = r.WithContext(withCorrelation(provenance, correlation))
 	targetURL := reverseTargetURL(rp.upstream, r)
 	if unsupportedInspectionRange(r) {
 		rp.logger.LogBlocked(newHTTPAuditContext(r.Context(), rp.logger, httpAuditEvent{Method: r.Method, TargetURL: targetURL, ClientIP: clientIP, RequestID: requestID, Agent: agent}), "browser_cache", unsupportedRangeMessage)
@@ -920,13 +1025,12 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 	ctx = context.WithValue(ctx, ctxKeyClientIP, clientIP)
 	ctx = context.WithValue(ctx, ctxKeyRequestID, requestID)
 	ctx = context.WithValue(ctx, ctxKeyAgent, agent)
-	// Re-stated here because ctx is rebuilt from a fresh DLP-warn context above,
-	// which drops the value attached to the request earlier.
-	ctx = context.WithValue(ctx, ctxKeyAgentAuth, agentAuth)
-	ctx = withCorrelation(ctx, correlation)
+	// WithDLPWarnContext derives from r.Context(), preserving provenance
+	// and correlation for the response path.
 	ctx = context.WithValue(ctx, ctxKeyReverseEnvelopeCfg, cfg)
 	ctx = context.WithValue(ctx, ctxKeyReverseScanner, sc)
-	responseReceiptState := &reverseResponseReceiptState{header: w.Header()}
+	responseReceiptState := &reverseResponseReceiptState{client: w, header: w.Header()}
+	defer responseReceiptState.memory.release()
 	ctx = context.WithValue(ctx, ctxKeyReverseResponseReceipt, responseReceiptState)
 	r = r.WithContext(ctx)
 	if cfg.ReverseProxy.Profile == config.ReverseProxyProfileSubmit && cfg.ReverseProxy.RequestTimeoutSeconds > 0 {
@@ -974,9 +1078,6 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 			KillSwitchActive: true,
 			Transport:        TransportReverse,
 		})
-		if gateErr != nil {
-			rp.logger.LogBlocked(newHTTPAuditContext(r.Context(), rp.logger, httpAuditEvent{Method: r.Method, TargetURL: targetURL, ClientIP: clientIP, RequestID: requestID, Agent: agent}), "kill_switch", killSwitchActiveReason)
-		}
 		if gateErr == nil && gate.Verdict == config.ActionBlock {
 			reverseGate = gate
 			reason := gate.Reason
@@ -1003,6 +1104,10 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 				reason)
 			return
 		}
+		// One audit event per refusal: the 403 branch above records the
+		// contract decision; this 503 records the kill switch, so its request
+		// ID resolves to an event whether or not the contract gate errored.
+		rp.logger.LogBlocked(newHTTPAuditContext(r.Context(), rp.logger, httpAuditEvent{Method: r.Method, TargetURL: targetURL, ClientIP: clientIP, RequestID: requestID, Agent: agent}), "kill_switch", killSwitchActiveReason)
 		rp.metrics.RecordReverseProxyRequest(r.Method, "503")
 		rp.metrics.RecordKillSwitchDenial("reverse_proxy", r.URL.Path)
 		writeReverseProxyBlock(w, http.StatusServiceUnavailable,
@@ -1031,10 +1136,18 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 	// before we forward. The target is the full upstream URL the
 	// request will actually reach, not the path-only r.URL the proxy
 	// sees from the client.
+	egressTracker := rp.newReverseEgressTracker(r.Context(), snap)
+	r = r.WithContext(egressTracker.withContext(r.Context()))
+	defer egressTracker.close(r.Context())
 	if cfg.ReverseProxy.Profile == config.ReverseProxyProfileSubmit {
+		urlCheck := rp.metrics.BeginEgressCheck()
 		urlResult := sc.Scan(r.Context(), targetURL)
+		urlCheck.Finish(egressobserve.URL(urlResult))
 		rp.metrics.RecordURLDecisions(TransportReverse, urlResult.Decisions)
-		if err := rp.recordCredentialAudienceAllows(cfg, newHTTPAuditContext(r.Context(), rp.logger, httpAuditEvent{Method: r.Method, TargetURL: targetURL, ClientIP: clientIP, RequestID: requestID, Agent: agent}), urlResult.CredentialAudienceAllows, r.Method, targetURL, requestID, agent, receiptShardFromContext(r.Context())); err != nil {
+		if err := rp.recordCredentialAudienceAllows(cfg, newHTTPAuditContext(r.Context(), rp.logger, httpAuditEvent{Method: r.Method, TargetURL: targetURL, ClientIP: clientIP, RequestID: requestID, Agent: agent}), urlResult.CredentialAudienceAllows, r.Method, targetURL, requestID, agent, withReceiptCredentialContext(receiptShardFromContext(r.Context()), r.Context())); err != nil {
+			if refuseReceiptCapacity(w, err, nil) {
+				return
+			}
 			blockedErr := newCredentialAudienceReceiptBlockedRequest(err)
 			rp.logger.LogBlocked(newHTTPAuditContext(r.Context(), rp.logger, httpAuditEvent{Method: r.Method, TargetURL: targetURL, ClientIP: clientIP, RequestID: requestID, Agent: agent}), blockedErr.layer, blockedErr.detail)
 			rp.metrics.RecordReverseProxyRequest(r.Method, "403")
@@ -1043,11 +1156,35 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 				blockedErr.reason)
 			return
 		}
+		if err := egressTracker.recordAudienceAllows(r.Context(), SiteReverseURLTarget, urlResult.CredentialAudienceAllows); err != nil {
+			blockedErr := newReceiptEmissionBlockedRequest(err)
+			rp.logger.LogBlocked(newHTTPAuditContext(r.Context(), rp.logger, httpAuditEvent{Method: r.Method, TargetURL: targetURL, ClientIP: clientIP, RequestID: requestID, Agent: agent}), blockedErr.layer, blockedErr.detail)
+			rp.metrics.RecordReverseProxyRequest(r.Method, "403")
+			writeReverseProxyBlock(w, http.StatusForbidden,
+				blockInfoFor(blockreason.ReceiptEmissionFailed, blockedErr.layer).WithRequestID(requestID),
+				blockedErr.reason)
+			return
+		}
+		if err := egressTracker.recordExemptions(SiteReverseURLTarget, urlExemptions(urlResult)); err != nil {
+			blockedErr := newReceiptEmissionBlockedRequest(err)
+			rp.logger.LogBlocked(newHTTPAuditContext(r.Context(), rp.logger, httpAuditEvent{Method: r.Method, TargetURL: targetURL, ClientIP: clientIP, RequestID: requestID, Agent: agent}), blockedErr.layer, blockedErr.detail)
+			rp.metrics.RecordReverseProxyRequest(r.Method, "403")
+			writeReverseProxyBlock(w, http.StatusForbidden,
+				blockInfoFor(blockreason.ReceiptEmissionFailed, blockedErr.layer).WithRequestID(requestID), blockedErr.reason)
+			return
+		}
 		if !urlResult.Allowed {
 			if clientCanceledContextRefusal(r.Context(), urlResult) {
 				logRequestCanceled(rp.logger, newHTTPAuditContext(r.Context(), rp.logger, httpAuditEvent{Method: r.Method, TargetURL: targetURL, ClientIP: clientIP, RequestID: requestID, Agent: agent}), urlResult.Reason)
 				writeClientCanceled(w)
 				return
+			}
+			if urlResult.Scanner == scanner.ScannerDLP || urlResult.Scanner == scanner.ScannerCoreDLP {
+				cls := egressevidence.PatternConfigured
+				if urlResult.Scanner == scanner.ScannerCoreDLP {
+					cls = egressevidence.PatternCoreFloor
+				}
+				egressTracker.recordBlocked(r.Context(), SiteReverseURLTarget, cls, urlResult.Scanner)
 			}
 			rp.metrics.RecordReverseProxyRequest(r.Method, "403")
 			rp.metrics.RecordReverseProxyScanBlocked(scanDirectionRequest, scannerLabelSubmitProfile)
@@ -1074,14 +1211,28 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 	requestEffectiveAction := config.ActionAllow
 	requestScannerVerdict := config.ActionAllow
 	if pathQuery := r.URL.RequestURI(); pathQuery != "" {
+		pathCheck := rp.metrics.BeginEgressCheck()
 		pathDLP := sc.ScanTextForDLP(r.Context(), pathQuery)
-		if refuseRequestScanError(pathDLP.Err(), len(pathDLP.Matches) > 0) {
+		pathCheck.Finish(egressobserve.Text(pathDLP))
+		if refuseRequestScanError(pathDLP.Err(), pathDLP) {
 			return
 		}
 		filteredMatches, audienceAllows := sc.FilterTextDLPMatchesForDestination(pathDLP.Matches, targetURL, "url")
 		pathDLP.Matches = filteredMatches
-		if err := rp.recordCredentialAudienceAllows(cfg, newHTTPAuditContext(r.Context(), rp.logger, httpAuditEvent{Method: r.Method, TargetURL: targetURL, ClientIP: clientIP, RequestID: requestID, Agent: agent}), audienceAllows, r.Method, targetURL, requestID, agent, receiptShardFromContext(r.Context())); err != nil {
+		if err := rp.recordCredentialAudienceAllows(cfg, newHTTPAuditContext(r.Context(), rp.logger, httpAuditEvent{Method: r.Method, TargetURL: targetURL, ClientIP: clientIP, RequestID: requestID, Agent: agent}), audienceAllows, r.Method, targetURL, requestID, agent, withReceiptCredentialContext(receiptShardFromContext(r.Context()), r.Context())); err != nil {
+			if refuseReceiptCapacity(w, err, nil) {
+				return
+			}
 			blockedErr := newCredentialAudienceReceiptBlockedRequest(err)
+			rp.logger.LogBlocked(newHTTPAuditContext(r.Context(), rp.logger, httpAuditEvent{Method: r.Method, TargetURL: targetURL, ClientIP: clientIP, RequestID: requestID, Agent: agent}), blockedErr.layer, blockedErr.detail)
+			rp.metrics.RecordReverseProxyRequest(r.Method, "403")
+			writeReverseProxyBlock(w, http.StatusForbidden,
+				blockInfoFor(blockreason.ReceiptEmissionFailed, blockedErr.layer).WithRequestID(requestID),
+				blockedErr.reason)
+			return
+		}
+		if err := egressTracker.recordAudienceAllows(r.Context(), SiteReverseURLPath, audienceAllows); err != nil {
+			blockedErr := newReceiptEmissionBlockedRequest(err)
 			rp.logger.LogBlocked(newHTTPAuditContext(r.Context(), rp.logger, httpAuditEvent{Method: r.Method, TargetURL: targetURL, ClientIP: clientIP, RequestID: requestID, Agent: agent}), blockedErr.layer, blockedErr.detail)
 			rp.metrics.RecordReverseProxyRequest(r.Method, "403")
 			writeReverseProxyBlock(w, http.StatusForbidden,
@@ -1091,6 +1242,9 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 		}
 		if len(pathDLP.Matches) == 0 {
 			pathDLP.Clean = true
+		}
+		if pathDLP.Incomplete {
+			egressTracker.recordIncompleteInspection()
 		}
 
 		// Capture observer: record reverse proxy URL DLP verdict for policy replay.
@@ -1172,9 +1326,26 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 					RequestID: requestID,
 					Agent:     agent,
 				})
+				egressTracker.recordBlocked(r.Context(), SiteReverseURLPath, reversePatternClass(pathDLP.Matches), firstDLPPatternName(pathDLP.Matches))
 				writeReverseProxyBlock(w, http.StatusForbidden,
 					blockInfoFor(blockreason.DLPMatch, scanner.ScannerDLP).WithRequestID(requestID),
 					reason)
+				return
+			}
+			if containsInspectionLimitMatch(pathDLP.Matches) {
+				egressTracker.recordIncompleteInspection()
+			}
+			if err := egressTracker.recordForward(
+				r.Context(), SiteReverseURLPath, reversePatternClass(pathDLP.Matches), firstDLPPatternName(pathDLP.Matches),
+				egressevidence.FindingObserve, egressevidence.ByteFormOriginal,
+				egressevidence.Authorization{Kind: egressevidence.AuthorizationNone},
+			); err != nil {
+				blockedErr := newReceiptEmissionBlockedRequest(err)
+				rp.logger.LogBlocked(newHTTPAuditContext(r.Context(), rp.logger, httpAuditEvent{Method: r.Method, TargetURL: targetURL, ClientIP: clientIP, RequestID: requestID, Agent: agent}), blockedErr.layer, blockedErr.detail)
+				rp.metrics.RecordReverseProxyRequest(r.Method, "403")
+				writeReverseProxyBlock(w, http.StatusForbidden,
+					blockInfoFor(blockreason.ReceiptEmissionFailed, blockedErr.layer).WithRequestID(requestID),
+					blockedErr.reason)
 				return
 			}
 			requestSignalRecorders[0] = rp.recordRequestWarningSignal(agent, clientIP, requestID, resolvedIdentity.Auth, cfg)
@@ -1185,18 +1356,36 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 	if cfg.RequestBodyScanning.Enabled && cfg.RequestBodyScanning.ScanHeaders {
 		// Use the same complete upstream destination as body DLP, including
 		// configured and incoming query parameters.
-		headerResult := scanRequestHeadersForTargetWithAudience(r.Context(), r.Header, cfg, sc, targetURL, func(match scanner.TextDLPMatch, reason string) {
+		var headerObservation httpEgressObservation
+		egressTracker.setActiveSite(SiteReverseHeader)
+		headerCheck := rp.metrics.BeginEgressCheck()
+		headerResult := scanRequestHeadersForTargetWithAudience(context.WithValue(headerObservation.withContext(r.Context()), headerDLPReverseKey{}, r.Method), r.Header, cfg, sc, targetURL, func(match scanner.TextDLPMatch, reason string) {
 			if rp.logger != nil {
 				rp.logger.LogDLPDropped(newHTTPAuditContext(r.Context(), rp.logger, httpAuditEvent{Method: r.Method, TargetURL: r.URL.String(), ClientIP: clientIP, RequestID: requestID, Agent: agent}), match.PatternName, match.Severity, "header", reason)
 			}
 			rp.metrics.RecordDLPDroppedMatch(match.PatternName, "header", reason)
-		}, func(allow scanner.CredentialAudienceAllow) error {
-			return rp.recordCredentialAudienceAllow(cfg, newHTTPAuditContext(r.Context(), rp.logger, httpAuditEvent{Method: r.Method, TargetURL: r.URL.String(), ClientIP: clientIP, RequestID: requestID, Agent: agent}), allow, r.Method, targetURL, requestID, agent, receiptShardFromContext(r.Context()))
+		}, func(allows []scanner.CredentialAudienceAllow) error {
+			return rp.recordCredentialAudienceAllows(cfg, newHTTPAuditContext(r.Context(), rp.logger, httpAuditEvent{Method: r.Method, TargetURL: r.URL.String(), ClientIP: clientIP, RequestID: requestID, Agent: agent}), allows, r.Method, targetURL, requestID, agent, withReceiptCredentialContext(receiptShardFromContext(r.Context()), r.Context()))
 		})
-		if headerResult != nil && headerResult.ScanError != "" && !bodyResultHasFinding(*headerResult) && refuseRequestScanError(scanner.ErrTextDLPIncomplete, false) {
+		headerCheck.Finish(headerObservation.header(headerResult))
+		if err := egressTracker.recordExemptions(SiteReverseHeader, headerObservation.headerExemptions()); err != nil {
+			blockedErr := newReceiptEmissionBlockedRequest(err)
+			rp.logger.LogBlocked(newHTTPAuditContext(r.Context(), rp.logger, httpAuditEvent{Method: r.Method, TargetURL: r.URL.String(), ClientIP: clientIP, RequestID: requestID, Agent: agent}), blockedErr.layer, blockedErr.detail)
+			rp.metrics.RecordReverseProxyRequest(r.Method, "403")
+			writeReverseProxyBlock(w, http.StatusForbidden,
+				blockInfoFor(blockreason.ReceiptEmissionFailed, blockedErr.layer).WithRequestID(requestID), blockedErr.reason)
 			return
 		}
+		if headerResult != nil && headerResult.ScanError != "" && !bodyResultHasFinding(*headerResult) {
+			warnings := headerObservation.headerWarnings(targetURL, cfg)
+			if refuseRequestScanError(scanner.ErrTextDLPIncomplete, scanner.TextDLPResult{InformationalMatches: warnings}) {
+				return
+			}
+		}
 		if headerResult != nil && headerResult.CredentialAudienceReceiptErr != nil {
+			if refuseReceiptCapacity(w, headerResult.CredentialAudienceReceiptErr, nil) {
+				return
+			}
 			blockedErr := newCredentialAudienceReceiptBlockedRequest(headerResult.CredentialAudienceReceiptErr)
 			rp.logger.LogBlocked(newHTTPAuditContext(r.Context(), rp.logger, httpAuditEvent{Method: r.Method, TargetURL: r.URL.String(), ClientIP: clientIP, RequestID: requestID, Agent: agent}), blockedErr.layer, blockedErr.detail)
 			rp.metrics.RecordReverseProxyRequest(r.Method, "403")
@@ -1214,8 +1403,8 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 			requestEffectiveAction = strongestRequestAction(requestEffectiveAction, action)
 			requestScannerVerdict = scannerVerdictForContinuingAction(requestEffectiveAction, cfg.EnforceEnabled())
 			patternNames := dlpMatchNames(headerResult.DLPMatches)
-			rp.logger.LogHeaderDLP(newHTTPAuditContext(r.Context(), rp.logger, httpAuditEvent{Method: r.Method, TargetURL: r.URL.String(), ClientIP: clientIP, RequestID: requestID, Agent: ""}), headerResult.HeaderName,
-				action, patternNames, nil, headerResult.CredentialAudienceMismatches...)
+			rp.logger.LogHeaderDLPMatches(newHTTPAuditContext(r.Context(), rp.logger, httpAuditEvent{Method: r.Method, TargetURL: r.URL.String(), ClientIP: clientIP, RequestID: requestID, Agent: ""}), headerResult.HeaderName,
+				action, headerResult.DLPMatches, nil, headerResult.CredentialAudienceMismatches...)
 
 			if headerResult.ScanError != "" || headerHardBlock || (action == config.ActionBlock && cfg.EnforceEnabled()) {
 				receiptPattern := fmt.Sprintf("header DLP: %s", strings.Join(patternNames, ", "))
@@ -1238,21 +1427,40 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 					RequestID: requestID,
 					Agent:     agent,
 				})
+				egressTracker.recordBlocked(r.Context(), SiteReverseHeader, reversePatternClass(headerResult.DLPMatches), firstDLPPatternName(headerResult.DLPMatches))
 				writeReverseProxyBlock(w, http.StatusForbidden,
 					blockInfoFor(blockreason.DLPMatch, scanner.ScannerDLP).WithRequestID(requestID),
 					reason)
+				return
+			}
+			if containsInspectionLimitMatch(headerResult.DLPMatches) {
+				egressTracker.recordIncompleteInspection()
+			}
+			if err := egressTracker.recordForward(
+				r.Context(), SiteReverseHeader, reversePatternClass(headerResult.DLPMatches), firstDLPPatternName(headerResult.DLPMatches),
+				egressevidence.FindingObserve, egressevidence.ByteFormOriginal,
+				egressevidence.Authorization{Kind: egressevidence.AuthorizationNone},
+			); err != nil {
+				blockedErr := newReceiptEmissionBlockedRequest(err)
+				rp.logger.LogBlocked(newHTTPAuditContext(r.Context(), rp.logger, httpAuditEvent{Method: r.Method, TargetURL: targetURL, ClientIP: clientIP, RequestID: requestID, Agent: agent}), blockedErr.layer, blockedErr.detail)
+				rp.metrics.RecordReverseProxyRequest(r.Method, "403")
+				writeReverseProxyBlock(w, http.StatusForbidden,
+					blockInfoFor(blockreason.ReceiptEmissionFailed, blockedErr.layer).WithRequestID(requestID),
+					blockedErr.reason)
 				return
 			}
 			requestSignalRecorders[1] = rp.recordRequestWarningSignal(agent, clientIP, requestID, resolvedIdentity.Auth, cfg)
 		}
 	}
 
+	// Settle an empty unknown-length HTTP/2 body before taint classifies it.
+	r = settleUnknownLengthBody(r, unknownLengthBodyWait)
 	// Scan request body for DLP patterns (secret exfiltration).
 	forwardedVerdict := config.ActionAllow
 	var reverseBodyBytes []byte
 	var reverseInspected []byte
 	reverseDecoded := false
-	if r.Body != nil && r.ContentLength != 0 && cfg.RequestBodyScanning.Enabled {
+	if r.Body != nil && (r.ContentLength != 0 || len(r.Trailer) > 0) && cfg.RequestBodyScanning.Enabled {
 		maxBytes := reverseRequestScanMaxBytes(cfg)
 		if r.ContentLength > int64(maxBytes) {
 			reason := fmt.Sprintf("request body Content-Length %d exceeds max_body_bytes (%d)", r.ContentLength, maxBytes)
@@ -1336,32 +1544,52 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 	// request host: the value is cross-transport accumulation, not per-request
 	// domain diversity.
 	var retainedAirlockSessions []*SessionState
-	denyReverseAirlock := func() bool {
+	reverseAirlockRefusal := func() (*SessionState, string, string) {
 		if rp.owner == nil {
-			return false
+			return nil, "", ""
 		}
 		retainedAirlockSessions = retainAirlockSessions(retainedAirlockSessions,
 			requestSignalRecorders[0], requestSignalRecorders[1],
 			rp.owner.airlockSessionForIdentity(cfg, agent, clientIP, resolvedIdentity.Auth))
 		for _, airlockSess := range retainedAirlockSessions {
 			tier := airlockTierForScope(airlockSess, adaptiveScopeForHost(rp.upstream.Hostname()))
-			if allowed, reason := ClassifyAction(tier, r.Method, TransportReverse, false); !allowed {
+			if allowed, reason := ClassifyRequestAction(tier, r, TransportReverse, false); !allowed {
 				rp.logger.LogAirlockDeny(airlockSess.key, tier, TransportReverse, r.Method, clientIP, requestID)
 				rp.metrics.RecordAirlockDenial(tier, TransportReverse, r.Method)
-				rp.metrics.RecordReverseProxyRequest(r.Method, "403")
-				rp.metrics.RecordReverseProxyScanBlocked(scanDirectionRequest, "airlock")
-				emitReverseReceipt(receipt.EmitOpts{
-					ActionID: receipt.NewActionID(), Verdict: config.ActionBlock,
-					Layer: "airlock", Pattern: reason, Transport: TransportReverse,
-					Method: r.Method, Target: targetURL, RequestID: requestID, Agent: agent,
-				})
-				writeReverseProxyBlock(w, http.StatusForbidden,
-					blockInfoFor(blockreason.AirlockActive, "").WithRequestID(requestID), reason+"; "+airlockBlockDetail(adaptiveAudit{rp.logger, clientIP, requestID}, airlockSess, cfg, adaptiveScopeForHost(rp.upstream.Hostname()), tier))
-				return true
+				return airlockSess, tier, reason
 			}
 		}
-		return false
+		return nil, "", ""
 	}
+	reverseAirlockDetail := func(sess *SessionState, tier, reason string) string {
+		return reason + "; " + airlockBlockDetail(adaptiveAudit{rp.logger, clientIP, requestID}, sess, cfg, adaptiveScopeForHost(rp.upstream.Hostname()), tier)
+	}
+	emitReverseAirlockReceipt := func(reason string) {
+		emitReverseReceipt(receipt.EmitOpts{
+			ActionID: receipt.NewActionID(), Verdict: config.ActionBlock,
+			Layer: "airlock", Pattern: reason, Transport: TransportReverse,
+			Method: r.Method, Target: targetURL, RequestID: requestID, Agent: agent,
+		})
+	}
+	denyReverseAirlock := func() bool {
+		airlockSess, tier, reason := reverseAirlockRefusal()
+		if airlockSess == nil {
+			return false
+		}
+		rp.metrics.RecordReverseProxyRequest(r.Method, "403")
+		rp.metrics.RecordReverseProxyScanBlocked(scanDirectionRequest, "airlock")
+		emitReverseAirlockReceipt(reason)
+		writeReverseProxyBlock(w, http.StatusForbidden,
+			blockInfoFor(blockreason.AirlockActive, "").WithRequestID(requestID), reverseAirlockDetail(airlockSess, tier, reason))
+		return true
+	}
+	var (
+		reverseTaint         taintDecision
+		evaluateReverseTaint func()
+		// emitReverseTaintReceipt records a refusal under the latest evaluation.
+		emitReverseTaintReceipt func(reason string)
+		denyReverseTaint        func() bool
+	)
 	if rp.owner != nil {
 		actorAuth := resolvedIdentity.Auth
 		upstreamHost := rp.upstream.Hostname()
@@ -1460,8 +1688,13 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 			reverseTaintRec = sess
 			retainedAirlockSessions = retainAirlockSessions(retainedAirlockSessions, sess)
 		}
-		if parsedTarget, perr := url.Parse(targetURL); perr == nil {
-			reverseTaint := evaluateHTTPTaint(cfg, reverseTaintRec, r.Method, parsedTarget)
+		reverseTaintBody := requestHasBody(r)
+		evaluateReverseTaint = func() {
+			parsedTarget, perr := url.Parse(targetURL)
+			if perr != nil {
+				return
+			}
+			reverseTaint = evaluateHTTPTaint(cfg, reverseTaintRec, r.Method, parsedTarget, reverseTaintBody)
 			if reverseTaint.Result.Decision == session.PolicyAsk || reverseTaint.Result.Decision == session.PolicyBlock {
 				rp.logger.LogTaintDecision(
 					newHTTPAuditContext(r.Context(), rp.logger, httpAuditEvent{Method: r.Method, TargetURL: targetURL, ClientIP: clientIP, RequestID: requestID, Agent: agent}),
@@ -1477,29 +1710,35 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 					},
 				)
 			}
+		}
+		emitReverseTaintReceipt = func(reason string) {
+			emitReverseReceipt(receipt.EmitOpts{
+				ActionID:            receipt.NewActionID(),
+				Verdict:             config.ActionBlock,
+				Layer:               "taint_policy",
+				Pattern:             reason,
+				Transport:           TransportReverse,
+				Method:              r.Method,
+				Target:              targetURL,
+				RequestID:           requestID,
+				Agent:               agent,
+				SessionTaintLevel:   reverseTaint.Risk.Level.String(),
+				SessionContaminated: reverseTaint.Risk.Contaminated,
+				RecentTaintSources:  reverseTaint.Risk.Sources,
+				SessionTaskID:       reverseTaint.Task.CurrentTaskID,
+				SessionTaskLabel:    reverseTaint.Task.CurrentTaskLabel,
+				AuthorityKind:       reverseTaint.Authority.String(),
+				TaintDecision:       reverseTaint.Result.Decision.String(),
+				TaintDecisionReason: reverseTaint.Result.Reason,
+				TaskOverrideApplied: reverseTaint.TaskOverrideApplied,
+			})
+		}
+		denyReverseTaint = func() bool {
+			evaluateReverseTaint()
 			emitReverseTaintBlock := func(reason string) {
 				rp.metrics.RecordReverseProxyRequest(r.Method, "403")
 				rp.metrics.RecordReverseProxyScanBlocked(scanDirectionRequest, "taint_policy")
-				emitReverseReceipt(receipt.EmitOpts{
-					ActionID:            receipt.NewActionID(),
-					Verdict:             config.ActionBlock,
-					Layer:               "taint_policy",
-					Pattern:             reason,
-					Transport:           TransportReverse,
-					Method:              r.Method,
-					Target:              targetURL,
-					RequestID:           requestID,
-					Agent:               agent,
-					SessionTaintLevel:   reverseTaint.Risk.Level.String(),
-					SessionContaminated: reverseTaint.Risk.Contaminated,
-					RecentTaintSources:  reverseTaint.Risk.Sources,
-					SessionTaskID:       reverseTaint.Task.CurrentTaskID,
-					SessionTaskLabel:    reverseTaint.Task.CurrentTaskLabel,
-					AuthorityKind:       reverseTaint.Authority.String(),
-					TaintDecision:       reverseTaint.Result.Decision.String(),
-					TaintDecisionReason: reverseTaint.Result.Reason,
-					TaskOverrideApplied: reverseTaint.TaskOverrideApplied,
-				})
+				emitReverseTaintReceipt(reason)
 				writeReverseProxyBlock(w, http.StatusForbidden,
 					blockInfoFor(blockreason.AuthorityMismatch, "taint_policy").WithRequestID(requestID),
 					reason)
@@ -1507,14 +1746,17 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 			switch reverseTaint.Result.Decision {
 			case session.PolicyBlock:
 				emitReverseTaintBlock(reverseTaint.Result.Reason)
-				return
+				return true
 			case session.PolicyAsk:
-				approved, blockReason := rp.owner.resolveTaintAsk(agent, targetURL, r.Method, reverseTaint.Result.Reason)
-				if !approved {
-					emitReverseTaintBlock(blockReason)
-					return
-				}
+				blockReason := taintAskRefusalReason(reverseTaint.Result.Reason)
+				setTaintUnavailableHintFor(w, blockReason, reverseTaint.ActionClass, session.TaintRemedyUnsupportedSurface)
+				emitReverseTaintBlock(blockReason)
+				return true
 			}
+			return false
+		}
+		if denyReverseTaint() {
+			return
 		}
 
 		// (3) Cross-request entropy: feed this request's outbound payloads and
@@ -1738,13 +1980,14 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	// Policy evaluation and CEE may change security state after the initial
-	// check. Reuse admission immediately before authorizing upstream delivery.
-	if denyReverseAirlock() {
+	// Policy evaluation, CEE and concurrent responses may change security state
+	// after the initial check. Reuse admission immediately before authorizing
+	// upstream delivery.
+	if denyReverseAirlock() || (denyReverseTaint != nil && denyReverseTaint()) {
 		return
 	}
 	reverseActionID := receipt.NewActionID()
-	reverseAllowReceipt := withReceiptShard(withReverseContractReceipt(receipt.EmitOpts{
+	reverseAllowOpts := receipt.EmitOpts{
 		ActionID:  reverseActionID,
 		Verdict:   config.ActionAllow,
 		Transport: TransportReverse,
@@ -1752,8 +1995,20 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 		Target:    targetURL,
 		RequestID: requestID,
 		Agent:     agent,
-	}), selectedReceiptShard)
-	if cfg.FlightRecorder.RequireReceipts {
+	}
+	if denyReverseTaint != nil {
+		reverseAllowOpts.SessionTaintLevel = reverseTaint.Risk.Level.String()
+		reverseAllowOpts.SessionContaminated = reverseTaint.Risk.Contaminated
+		reverseAllowOpts.RecentTaintSources = reverseTaint.Risk.Sources
+		reverseAllowOpts.SessionTaskID = reverseTaint.Task.CurrentTaskID
+		reverseAllowOpts.SessionTaskLabel = reverseTaint.Task.CurrentTaskLabel
+		reverseAllowOpts.AuthorityKind = reverseTaint.Authority.String()
+		reverseAllowOpts.TaintDecision = reverseTaint.Result.Decision.String()
+		reverseAllowOpts.TaintDecisionReason = reverseTaint.Result.Reason
+		reverseAllowOpts.TaskOverrideApplied = reverseTaint.TaskOverrideApplied
+	}
+	reverseAllowReceipt := withReceiptShard(withReverseContractReceipt(reverseAllowOpts), selectedReceiptShard)
+	if rp.legacyReceiptsRequired(cfg) {
 		// Pin the v2 proxy_decision policy hash to the admission snapshot
 		// (cfg == snap.cfg), not a possibly-reloaded rp.cfgPtr. The v2
 		// receipt consumes opts.PolicyHash; withReceiptPolicyHash is
@@ -1775,8 +2030,7 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 		responseReceiptState.admissionReceiptID = reverseAllowReceipt.ActionID
 	}
 	var outcomeTracker *reverseOutcomeTracker
-	var forwardWriter *reverseInformationalGuardWriter
-	if cfg.FlightRecorder.RequireReceipts {
+	if rp.legacyReceiptsRequired(cfg) {
 		outcomeTracker = newReverseOutcomeTracker(cfg, withReceiptConfig(reverseAllowReceipt, cfg))
 		defer func() {
 			aborted := recover()
@@ -1790,6 +2044,7 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 			if aborted != nil {
 				outcomeTracker.RecordFlushError()
 			}
+			httpstream.BeginReceiptTail(r.Context())
 			outcomeTracker.EmitOnce(rp)
 			if aborted != nil {
 				panic(aborted)
@@ -1798,6 +2053,9 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 		}()
 	}
 	ctx = context.WithValue(r.Context(), ctxKeyReverseActionID, reverseActionID)
+	if !rp.legacyReceiptsRequired(cfg) && !rp.owner.v3ReceiptsEnabled() {
+		ctx = context.WithValue(ctx, ctxKeyReverseCancelReceipt, withReceiptConfig(reverseAllowReceipt, cfg))
+	}
 	if outcomeTracker != nil {
 		ctx = context.WithValue(ctx, ctxKeyReverseOutcome, outcomeTracker)
 	}
@@ -1818,8 +2076,12 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 		if actor == "" {
 			actor = "anonymous"
 		}
+		envelopeActionID := reverseActionID
+		if rp.owner == nil || !rp.owner.receiptEffects.enabled {
+			envelopeActionID = receipt.NewActionID()
+		}
 		opts := envelope.BuildOpts{
-			ActionID:   receipt.NewActionID(),
+			ActionID:   envelopeActionID,
 			Action:     string(receipt.ClassifyHTTP(r.Method)),
 			Verdict:    forwardedVerdict,
 			SideEffect: string(receipt.SideEffectFromMethod(r.Method)),
@@ -1845,12 +2107,65 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 	// Forward to upstream. Response scanning happens in modifyResponse.
 	// Envelope signing happens in the signing RoundTripper wrapping
 	// rp.proxy.Transport so @target-uri reflects the post-Director URL.
+	w, finishReceiptDelivery := rp.owner.startReceiptDelivery(w, r, cfg, reverseAllowReceipt)
+	defer finishReceiptDelivery()
+	if delivery, ok := w.(*v3DeliveryWriter); ok {
+		ctx, cancel := context.WithCancelCause(r.Context())
+		delivery.cancel = cancel
+		r = r.WithContext(ctx)
+		defer cancel(nil)
+	}
+	r = r.WithContext(context.WithValue(r.Context(), reverseDeliveryObserverKey{}, delivery))
 	forwardWriter = &reverseInformationalGuardWriter{
 		ResponseWriter: w,
+		delivery:       delivery,
 		onWriteError: func(status int, written int64, err error) {
 			outcomeTracker.Record(status, written, httpstream.Reason(r.Context(), err))
 		},
 	}
+	if rp.owner != nil {
+		// With v3 effects the refusal settles the admitted action; otherwise it
+		// needs its own receipt.
+		ownReceipt := !rp.owner.receiptEffects.enabled
+		// Nothing has been written upstream when the check refuses, and the allow
+		// receipt already named in the response isn't the refusal's receipt.
+		settleUnsent := func() {
+			egressTracker.finishUnreleased(r.Context())
+			blockreason.StripRecordedReceipt(w.Header())
+		}
+		r = r.WithContext(context.WithValue(r.Context(), reverseSendRecheckKey{}, func() *blockedRequestError {
+			if airlockSess, tier, reason := reverseAirlockRefusal(); airlockSess != nil {
+				settleUnsent()
+				if ownReceipt {
+					emitReverseAirlockReceipt(reason)
+				}
+				return &blockedRequestError{layer: "airlock", reason: reverseAirlockDetail(airlockSess, tier, reason), detail: reason, code: blockreason.AirlockActive}
+			}
+			evaluateReverseTaint()
+			reason := reverseTaint.Result.Reason
+			switch reverseTaint.Result.Decision {
+			case session.PolicyAsk:
+				reason = taintAskRefusalReason(reason)
+			case session.PolicyBlock:
+			default:
+				return nil
+			}
+			settleUnsent()
+			if ownReceipt {
+				emitReverseTaintReceipt(reason)
+			}
+			refused := reverseTaint
+			return &blockedRequestError{layer: "taint_policy", reason: reason, detail: reason, taint: &refused, code: blockreason.AuthorityMismatch}
+		}))
+	}
+	if rp.owner != nil && rp.owner.receiptEffects.enabled {
+		delivery, _ := w.(*v3DeliveryWriter)
+		r = r.WithContext(context.WithValue(r.Context(), reverseReceiptEffectKey{}, reverseReceiptEffect{
+			owner: rp.owner, cfg: cfg, options: reverseAllowReceipt, delivery: delivery,
+		}))
+	}
+	r, finishForward := egressTracker.trackForward(r)
+	defer finishForward()
 	rp.proxy.ServeHTTP(forwardWriter, r)
 }
 
@@ -1861,13 +2176,92 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 // them and a forged X-Pipelock-Block-Reason would reach the client first.
 type reverseInformationalGuardWriter struct {
 	http.ResponseWriter
+	delivery     *reverseDeliveryObserver
 	onWriteError func(int, int64, error)
 	status       int
 	written      int64
 	hijacked     bool
 }
 
+// reverseDeliveryObserverKey carries the request's reverseDeliveryObserver from
+// ServeHTTP to modifyResponse through the outbound request context.
+type reverseDeliveryObserverKey struct{}
+
+// reverseDeliveryObserver lets the response path observe each write to the
+// client. The SSE path arms it so a task that rotates while a stream is open
+// records the events delivered under it. httputil.ReverseProxy copies the
+// scanner's pipe to the client after the pipe write returns, so observing only
+// at the pipe would miss a rotation during the client write itself.
+type reverseDeliveryObserver struct {
+	mu       sync.Mutex
+	observe  func()
+	release  []func()
+	finished bool
+}
+
+// reverseDeliveryFrom returns the request's delivery observer, or nil when the
+// response did not come through ServeHTTP.
+func reverseDeliveryFrom(ctx context.Context) *reverseDeliveryObserver {
+	delivery, _ := ctx.Value(reverseDeliveryObserverKey{}).(*reverseDeliveryObserver)
+	return delivery
+}
+
+// arm installs the per-write observer (when non-nil) and a release to run once
+// ServeHTTP has finished delivering the response. Without an observer, or once
+// delivery has already finished, release runs immediately.
+func (d *reverseDeliveryObserver) arm(observe, release func()) {
+	if d == nil {
+		if release != nil {
+			release()
+		}
+		return
+	}
+	d.mu.Lock()
+	if d.finished {
+		d.mu.Unlock()
+		if release != nil {
+			release()
+		}
+		return
+	}
+	if observe != nil {
+		d.observe = observe
+	}
+	if release != nil {
+		d.release = append(d.release, release)
+	}
+	d.mu.Unlock()
+}
+
+func (d *reverseDeliveryObserver) call() {
+	if d == nil {
+		return
+	}
+	d.mu.Lock()
+	observe := d.observe
+	d.mu.Unlock()
+	if observe != nil {
+		observe()
+	}
+}
+
+// finish runs as ServeHTTP's last deferred call, after the response has been
+// delivered or abandoned, and releases held exposure.
+func (d *reverseDeliveryObserver) finish() {
+	d.mu.Lock()
+	d.finished = true
+	d.observe = nil
+	release := d.release
+	d.release = nil
+	d.mu.Unlock()
+	for _, fn := range release {
+		fn()
+	}
+}
+
 func (w *reverseInformationalGuardWriter) Write(p []byte) (int, error) {
+	w.delivery.call()
+	defer w.delivery.call()
 	n, err := (httpstream.Writer{Writer: w.ResponseWriter}).Write(p)
 	w.written += int64(n)
 	if err != nil && w.onWriteError != nil {
@@ -1894,6 +2288,15 @@ func (w *reverseInformationalGuardWriter) WriteHeader(code int) {
 // Unwrap lets http.ResponseController reach the real writer for flush and
 // hijack, which the reverse proxy needs for streaming and upgrades.
 func (w *reverseInformationalGuardWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+// FlushError checks delivery on both sides of the flush that releases buffered
+// bytes to the client.
+func (w *reverseInformationalGuardWriter) FlushError() error {
+	w.delivery.call()
+	err := http.NewResponseController(w.ResponseWriter).Flush()
+	w.delivery.call()
+	return err
+}
 
 // Hijack delegates the upgrade and records when HTTP response flushing no longer applies.
 func (w *reverseInformationalGuardWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
@@ -2023,7 +2426,7 @@ func (t *reverseOutcomeTracker) RecordFlushError() {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if !t.emitted && outcomeReasonClaimsDelivery(t.reason, config.ActionAllow) {
-		t.reason, t.bytesTransferred = receiptReasonIncomplete, -1
+		t.reason, t.bytesTransferred = flushFailureReason(t.reason), -1
 		exact := false
 		t.bytesExact = &exact
 	}
@@ -2065,7 +2468,7 @@ func (t *reverseSigningRoundTripper) recordIssuerSend(req *http.Request) {
 // and signing before handing the request off to the base transport.
 // Errors from InjectAndSign fail closed and block the outbound request.
 func (t *reverseSigningRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
-	applyFullResponsePolicy(req.Header, nil)
+	applyFullResponsePolicy(req, nil)
 	// Use the emitter snapshot from admission time, not the current
 	// global atomic. A reload between ServeHTTP and RoundTrip must
 	// not flip the signing decision for an in-flight request.
@@ -2073,8 +2476,7 @@ func (t *reverseSigningRoundTripper) RoundTrip(req *http.Request) (*http.Respons
 	if em == nil {
 		// No emitter was live at admission time - signing was off
 		// for this request. Forward unsigned.
-		t.recordIssuerSend(req)
-		return t.base.RoundTrip(req)
+		return roundTripReceiptEffect(issuerSendTransport{t}, req)
 	}
 	opts, ok := req.Context().Value(ctxKeyReverseEnvelopeOpts).(envelope.BuildOpts)
 	if !ok {
@@ -2087,8 +2489,16 @@ func (t *reverseSigningRoundTripper) RoundTrip(req *http.Request) (*http.Respons
 	if err := em.InjectAndSign(req, body, opts); err != nil {
 		return nil, newEnvelopeBlockedRequest(err)
 	}
-	t.recordIssuerSend(req)
-	return t.base.RoundTrip(req)
+	return roundTripReceiptEffect(issuerSendTransport{t}, req)
+}
+
+// issuerSendTransport records issuer history immediately before the send, so a
+// request refused during receipt admission or its recheck leaves none.
+type issuerSendTransport struct{ t *reverseSigningRoundTripper }
+
+func (s issuerSendTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	s.t.recordIssuerSend(req)
+	return s.t.base.RoundTrip(req)
 }
 
 // scanRequest reads and scans the request body for DLP patterns.
@@ -2114,6 +2524,7 @@ func (rp *ReverseProxyHandler) scanRequest(w http.ResponseWriter, r *http.Reques
 	// scanning has the same limit and deny behavior for every content type.
 	maxBytes := reverseRequestScanMaxBytes(cfg)
 
+	var droppedBody []droppedBodyDLPMatch
 	bodyReq := BodyScanRequest{
 		AuditMode:       !cfg.EnforceEnabled(),
 		Body:            r.Body,
@@ -2139,25 +2550,40 @@ func (rp *ReverseProxyHandler) scanRequest(w http.ResponseWriter, r *http.Reques
 		PatternActions:   cfg.RequestBodyScanning.PatternActions,
 		AudienceSurface:  "body",
 		OnDroppedDLP: func(match scanner.TextDLPMatch, reason string) {
+			droppedBody = append(droppedBody, droppedBodyDLPMatch{match: match, reason: reason})
 			if rp.logger != nil {
 				rp.logger.LogDLPDropped(newHTTPAuditContext(r.Context(), rp.logger, httpAuditEvent{Method: r.Method, TargetURL: r.URL.String(), ClientIP: reverseClientIP(r), RequestID: receiptInput.RequestID, Agent: receiptInput.Agent}), match.PatternName, match.Severity, "body", reason)
 			}
 			rp.metrics.RecordDLPDroppedMatch(match.PatternName, "body", reason)
 		},
-		OnCredentialAudienceAllow: func(allow scanner.CredentialAudienceAllow) error {
-			return rp.recordCredentialAudienceAllow(cfg, newHTTPAuditContext(r.Context(), rp.logger, httpAuditEvent{Method: r.Method, TargetURL: receiptInput.Target, ClientIP: reverseClientIP(r), RequestID: receiptInput.RequestID, Agent: receiptInput.Agent}), allow, r.Method, receiptInput.Target, receiptInput.RequestID, receiptInput.Agent, receiptShardFromContext(r.Context()))
+		OnCredentialAudienceAllows: func(allows []scanner.CredentialAudienceAllow) error {
+			return rp.recordCredentialAudienceAllows(cfg, newHTTPAuditContext(r.Context(), rp.logger, httpAuditEvent{Method: r.Method, TargetURL: receiptInput.Target, ClientIP: reverseClientIP(r), RequestID: receiptInput.RequestID, Agent: receiptInput.Agent}), allows, r.Method, receiptInput.Target, receiptInput.RequestID, receiptInput.Agent, withReceiptCredentialContext(receiptShardFromContext(r.Context()), r.Context()))
 		},
 	}
+	reverseEgressTrackerFromContext(r.Context()).setActiveSite(SiteReverseBodyOriginal)
 	applyContentEntropyConfig(&bodyReq, cfg)
 	applySigV4CredentialRouteConfig(&bodyReq, cfg)
 	applyBodyScanRedaction(&bodyReq, redaction)
-	bodyBytes, result := scanRequestBody(r.Context(), bodyReq)
+	bodyCheck := rp.metrics.BeginEgressCheck()
+	bodyBytes, result := scanRequestBody(requestFieldContext(r.Context(), receiptInput.Agent, reverseClientIP(r), receiptInput.ActorAuth), bodyReq)
+	bodyCheck.Finish(egressBodyResult(result))
+	if err := reverseEgressTrackerFromContext(r.Context()).recordExemptions(SiteReverseBodyOriginal, result.exemptions(droppedBody)); err != nil {
+		blockedErr := newReceiptEmissionBlockedRequest(err)
+		rp.logger.LogBlocked(newHTTPAuditContext(r.Context(), rp.logger, httpAuditEvent{Method: r.Method, TargetURL: receiptInput.Target, ClientIP: reverseClientIP(r), RequestID: receiptInput.RequestID, Agent: receiptInput.Agent}), blockedErr.layer, blockedErr.detail)
+		rp.metrics.RecordReverseProxyRequest(r.Method, "403")
+		writeReverseProxyBlock(w, http.StatusForbidden,
+			blockInfoFor(blockreason.ReceiptEmissionFailed, blockedErr.layer).WithRequestID(receiptInput.RequestID), blockedErr.reason)
+		return true, config.ActionBlock, nil, true, nil
+	}
 	if clientCanceledIncompleteBody(r.Context(), result) {
 		logRequestCanceled(rp.logger, newHTTPAuditContext(r.Context(), rp.logger, httpAuditEvent{Method: r.Method, TargetURL: receiptInput.Target, ClientIP: reverseClientIP(r), RequestID: receiptInput.RequestID, Agent: receiptInput.Agent}), result.Reason)
 		writeClientCanceled(w)
 		return true, "", nil, false, nil
 	}
 	if result.CredentialAudienceReceiptErr != nil {
+		if refuseReceiptCapacity(w, result.CredentialAudienceReceiptErr, nil) {
+			return true, config.ActionBlock, nil, true, nil
+		}
 		blockedErr := newCredentialAudienceReceiptBlockedRequest(result.CredentialAudienceReceiptErr)
 		rp.logger.LogBlocked(newHTTPAuditContext(r.Context(), rp.logger, httpAuditEvent{Method: r.Method, TargetURL: receiptInput.Target, ClientIP: reverseClientIP(r), RequestID: receiptInput.RequestID, Agent: receiptInput.Agent}), blockedErr.layer, blockedErr.detail)
 		rp.metrics.RecordReverseProxyRequest(r.Method, "403")
@@ -2206,6 +2632,23 @@ func (rp *ReverseProxyHandler) scanRequest(w http.ResponseWriter, r *http.Reques
 
 	if result.Clean {
 		recordBodyRedactionMetrics(rp.metrics, "reverse", "", result.RedactionReport)
+		if result.FileInspectionIncomplete != "" || result.UnscannedEncoding || containsInspectionLimitMatch(result.DLPMatches) {
+			reverseEgressTrackerFromContext(r.Context()).recordIncompleteInspection()
+		}
+		if result.RedactedDLPOnly || (result.RedactionReport != nil && result.RedactionReport.TotalRedactions > 0) {
+			if err := reverseEgressTrackerFromContext(r.Context()).recordForward(
+				r.Context(), SiteReverseBodyPostTransform, egressevidence.PatternConfigured, "body_redaction",
+				egressevidence.FindingRedact, egressevidence.ByteFormTransformed,
+				egressevidence.Authorization{Kind: egressevidence.AuthorizationNone},
+			); err != nil {
+				blockedErr := newReceiptEmissionBlockedRequest(err)
+				rp.metrics.RecordReverseProxyRequest(r.Method, "403")
+				writeReverseProxyBlock(w, http.StatusForbidden,
+					blockInfoFor(blockreason.ReceiptEmissionFailed, blockedErr.layer).WithRequestID(receiptInput.RequestID),
+					blockedErr.reason)
+				return true, config.ActionBlock, nil, true, nil
+			}
+		}
 		// Re-wrap the buffered body so the reverse proxy can forward
 		// it. GetBody lets stdlib replay on redirect hops even though
 		// the reverse proxy's upstream client does not follow redirects
@@ -2256,8 +2699,12 @@ func (rp *ReverseProxyHandler) scanRequest(w http.ResponseWriter, r *http.Reques
 	if reason == "" {
 		reason = "request body contains secret patterns"
 	}
+	limitDetail, limitOnly := bodyInspectionLimitDetail(result, blockCause)
+	if limitDetail != "" {
+		reason = limitDetail
+	}
 	receiptPattern := reason
-	reason = result.withAudienceExplanation(reason)
+	reason = result.refusalText(reason, rp.upstream.Hostname(), cfg)
 	clientIP, _ := r.Context().Value(ctxKeyClientIP).(string)
 	requestID, _ := r.Context().Value(ctxKeyRequestID).(string)
 	actx := newHTTPAuditContext(r.Context(), rp.logger, httpAuditEvent{Method: r.Method, TargetURL: r.URL.String(), ClientIP: clientIP, RequestID: requestID, Agent: ""})
@@ -2266,7 +2713,7 @@ func (rp *ReverseProxyHandler) scanRequest(w http.ResponseWriter, r *http.Reques
 	}
 	recordBodyRedactionMetrics(rp.metrics, "reverse", "", result.RedactionReport)
 	if len(patternNames) > 0 {
-		rp.logger.LogBodyDLP(actx, action, len(patternNames), patternNames, nil, result.CredentialAudienceMismatches...)
+		result.logBodyDLPObservation(rp.logger, actx, action, len(patternNames), patternNames, nil)
 	}
 	if result.EntropyFinding != nil {
 		rp.metrics.RecordBodyEntropy(action, "")
@@ -2314,7 +2761,16 @@ func (rp *ReverseProxyHandler) scanRequest(w http.ResponseWriter, r *http.Reques
 		bodyBlockReason = blockreason.ParseError
 		signalScanner = failureLayer
 	}
+	if limitOnly {
+		bodyBlockReason = blockreason.RequestBodyInspectionLimit
+	}
 	if promptInjectionHardBlock || dlpHardBlock || isFailClosedBodyResult(result, bodyBytes) {
+		// A fail-closed result can refuse the request without a finding.
+		// Record the refusal alongside any finding events already logged.
+		if isFailClosedBodyResult(result, bodyBytes) {
+			blockCtx := newHTTPAuditContext(r.Context(), rp.logger, httpAuditEvent{Method: r.Method, TargetURL: receiptInput.Target, ClientIP: reverseClientIP(r), RequestID: receiptInput.RequestID, Agent: receiptInput.Agent})
+			rp.logger.LogBlockedDetail(blockCtx, layer, reason, bodyBlockDetail(result))
+		}
 		rp.metrics.RecordReverseProxyRequest(r.Method, "403")
 		rp.metrics.RecordReverseProxyScanBlocked(scanDirectionRequest, layer)
 		emitReverseReceipt(receipt.EmitOpts{
@@ -2329,6 +2785,9 @@ func (rp *ReverseProxyHandler) scanRequest(w http.ResponseWriter, r *http.Reques
 			Agent:     receiptInput.Agent,
 		})
 		rp.recordBodyBlockSignal(r, cfg, result, receiptInput, clientIP, requestID, signalScanner, receiptPattern)
+		if len(result.DLPMatches) > 0 || result.RedactionBlockReason != "" {
+			reverseEgressTrackerFromContext(r.Context()).recordBlocked(r.Context(), SiteReverseBodyOriginal, reversePatternClass(result.DLPMatches), firstDLPPatternName(result.DLPMatches))
+		}
 		setBodyResultHint(w, layer, reason)
 		writeReverseProxyBlock(w, http.StatusForbidden,
 			blockInfoFor(bodyBlockReason, layer).WithRequestID(requestID),
@@ -2351,6 +2810,9 @@ func (rp *ReverseProxyHandler) scanRequest(w http.ResponseWriter, r *http.Reques
 			Agent:     receiptInput.Agent,
 		})
 		rp.recordBodyBlockSignal(r, cfg, result, receiptInput, clientIP, requestID, signalScanner, receiptPattern)
+		if len(result.DLPMatches) > 0 || result.RedactionBlockReason != "" {
+			reverseEgressTrackerFromContext(r.Context()).recordBlocked(r.Context(), SiteReverseBodyOriginal, reversePatternClass(result.DLPMatches), firstDLPPatternName(result.DLPMatches))
+		}
 		setBodyResultHint(w, layer, reason)
 		writeReverseProxyBlock(w, http.StatusForbidden,
 			blockInfoFor(bodyBlockReason, layer).WithRequestID(requestID),
@@ -2360,6 +2822,27 @@ func (rp *ReverseProxyHandler) scanRequest(w http.ResponseWriter, r *http.Reques
 
 	// Warn mode: re-wrap body and continue. The observation uses the same
 	// body-DLP event and counter as an inspection-limit warning.
+	if len(result.DLPMatches) > 0 {
+		plannedForm := egressevidence.ByteFormOriginal
+		if result.RedactedDLPOnly || (result.RedactionReport != nil && result.RedactionReport.TotalRedactions > 0) {
+			plannedForm = egressevidence.ByteFormTransformed
+		}
+		if err := reverseEgressTrackerFromContext(r.Context()).recordForward(
+			r.Context(), SiteReverseBodyOriginal, reversePatternClass(result.DLPMatches), firstDLPPatternName(result.DLPMatches),
+			egressevidence.FindingObserve, plannedForm,
+			egressevidence.Authorization{Kind: egressevidence.AuthorizationNone},
+		); err != nil {
+			blockedErr := newReceiptEmissionBlockedRequest(err)
+			rp.metrics.RecordReverseProxyRequest(r.Method, "403")
+			writeReverseProxyBlock(w, http.StatusForbidden,
+				blockInfoFor(blockreason.ReceiptEmissionFailed, blockedErr.layer).WithRequestID(receiptInput.RequestID),
+				blockedErr.reason)
+			return true, config.ActionBlock, nil, true, nil
+		}
+	}
+	if result.FileInspectionIncomplete != "" || result.UnscannedEncoding || containsInspectionLimitMatch(result.DLPMatches) {
+		reverseEgressTrackerFromContext(r.Context()).recordIncompleteInspection()
+	}
 	recordIncompleteFileObservation(rp.metrics, rp.logger, actx, action, "", result)
 	r.Body = io.NopCloser(bytes.NewReader(bodyBytes))
 	r.ContentLength = int64(len(bodyBytes))
@@ -2370,7 +2853,7 @@ func (rp *ReverseProxyHandler) scanRequest(w http.ResponseWriter, r *http.Reques
 	return false, action, bodyBytes, true, inspectedBodyForCaller(bodyBytes, result)
 }
 
-// modifyResponse scans the upstream response body for prompt injection.
+// modifyResponse inspects the upstream response body.
 // Called by httputil.ReverseProxy after receiving the upstream response.
 // reverseRequestContext returns the originating request's context for a
 // response-side audit event, or a background context when the response carries
@@ -2388,6 +2871,8 @@ func reverseRequestContext(resp *http.Response) context.Context {
 // on the writer when ModifyResponse turns an upstream response into a block.
 // The buffered block receipt must replace it, or no receipt header may remain.
 type reverseResponseReceiptState struct {
+	memory responseLease
+	client http.ResponseWriter
 	header http.Header
 	// admissionReceiptID is the handle ServeHTTP put on the writer for the
 	// required admission receipt. httputil.ReverseProxy clears the writer's
@@ -2439,6 +2924,11 @@ func (rp *ReverseProxyHandler) modifyResponse(resp *http.Response) error {
 			return
 		}
 		if !responseReceiptState.responseBlocked {
+			if resp.StatusCode == http.StatusSwitchingProtocols {
+				if effect, ok := resp.Request.Context().Value(reverseReceiptEffectKey{}).(reverseReceiptEffect); ok && effect.delivery != nil {
+					blockreason.SetRecordedReceipt(resp.Header, effect.delivery.admissionID)
+				}
+			}
 			if id := responseReceiptState.admissionReceiptID; id != "" && responseReceiptState.header.Get(blockreason.HeaderRecordedReceipt) == "" {
 				blockreason.SetRecordedReceipt(responseReceiptState.header, id)
 			}
@@ -2448,25 +2938,42 @@ func (rp *ReverseProxyHandler) modifyResponse(resp *http.Response) error {
 			blockreason.StripRecordedReceipt(responseReceiptState.header)
 			return
 		}
-		blockreason.SetRecordedReceipt(resp.Header, responseReceiptState.recordedBlockReceiptID)
+		if !rp.owner.v3ReceiptsEnabled() {
+			blockreason.SetRecordedReceipt(resp.Header, responseReceiptState.recordedBlockReceiptID)
+		}
 		blockreason.SetRecordedReceipt(responseReceiptState.header, responseReceiptState.recordedBlockReceiptID)
 	}()
+	prepareResponseReceipt := func(opts receipt.EmitOpts) receipt.EmitOpts {
+		opts = withReceiptConfig(withReceiptShard(opts, receiptShardFromContext(resp.Request.Context())), cfg)
+		return opts
+	}
 	emitReverseReceipt := func(opts receipt.EmitOpts) {
-		opts = withReceiptShard(opts, receiptShardFromContext(resp.Request.Context()))
-		if cfg != nil {
-			opts = withReceiptConfig(opts, cfg)
+		opts = prepareResponseReceipt(opts)
+		if rp.owner.v3ReceiptsEnabled() && opts.Verdict == config.ActionBlock {
+			opts.ActionID = ""
+			id := rp.owner.refuseEffect(resp.Request.Context(), cfg, opts, boundaryDownstreamDelivery)
+			if responseReceiptState != nil {
+				responseReceiptState.recordedBlockReceiptID = id
+			}
+			return
 		}
-		if opts.Verdict == config.ActionBlock && rp.emitRecordedReceipt(opts) {
+		if opts.Verdict == config.ActionBlock && rp.emitLegacyRecordedReceipt(opts) {
 			if responseReceiptState != nil {
 				responseReceiptState.recordedBlockReceiptID = opts.ActionID
 			}
 			return
 		}
-		// Response-stream decisions can occur after the upstream status and
-		// headers were committed to the caller. They terminate the stream rather
-		// than writing a new HTTP block response, so no response header remains
-		// writable here.
 		_ = rp.emitReceipt(opts)
+	}
+	emitReverseStreamReceipt := func(opts receipt.EmitOpts) {
+		if rp.owner == nil || !rp.owner.receiptEffects.enabled {
+			emitReverseReceipt(opts)
+			return
+		}
+		// Asynchronous stream findings cannot change v3 response header state.
+		opts = prepareResponseReceipt(opts)
+		opts.ActionID = ""
+		rp.owner.refuseEffect(resp.Request.Context(), cfg, opts, boundaryDownstreamDelivery)
 	}
 
 	clientIP, _ := resp.Request.Context().Value(ctxKeyClientIP).(string)
@@ -2508,14 +3015,11 @@ func (rp *ReverseProxyHandler) modifyResponse(resp *http.Response) error {
 	var responseFindingKinds []session.HostileFindingKind
 	var responseTaintRec session.Recorder
 	// sseHandlesResponseTaint is set true only on the SSE scanning path, which
-	// scans asynchronously in its onComplete goroutine AFTER this function (and
-	// this defer) returns. That path records its own taint observation once the
-	// finding is known, so the defer below skips it to avoid firing with a
-	// premature clean promptHit and to avoid double-counting. Every non-SSE exit
+	// scans asynchronously after this function (and this defer) returns. That
+	// path records its own observations per event through a shared observer,
+	// so the defer below skips it to avoid double-counting. Every non-SSE exit
 	// (buffered scan, oversize, shield, read-error, compressed) completes before
-	// the defer, so responseFindingKinds is already final for those. This mirrors the
-	// forward proxy, whose SSE scan runs synchronously so its single deferred
-	// observation already reflects the final promptHit.
+	// the defer, so responseFindingKinds is already final for those.
 	sseHandlesResponseTaint := false
 	responseTaintType := responseTaintContentType(resp.Header)
 	if rp.owner != nil {
@@ -2530,7 +3034,11 @@ func (rp *ReverseProxyHandler) modifyResponse(resp *http.Response) error {
 				if sseHandlesResponseTaint {
 					return
 				}
-				observeHTTPResponseFindings(responseTaintRec, cfg, targetURL, responseTaintType, "reverse_response", responseFindingKinds)
+				// httputil.ReverseProxy copies the body after this returns, so
+				// the session holds the exposure until ServeHTTP finishes.
+				observe, release := httpResponseFindingObserver(responseTaintRec, cfg, targetURL, responseTaintType, "reverse_response")
+				observe(responseFindingKinds)
+				reverseDeliveryFrom(resp.Request.Context()).arm(nil, release)
 			}()
 		}
 	}
@@ -2575,9 +3083,9 @@ func (rp *ReverseProxyHandler) modifyResponse(resp *http.Response) error {
 		return true
 	}
 	confirmReverseDecision := func(opts receipt.EmitOpts) bool {
-		if err := rp.confirmResponseDecision(cfg, withReceiptShard(opts, receiptShardFromContext(resp.Request.Context()))); err != nil {
+		if err := rp.confirmResponseDecision(cfg, withReceiptShard(opts, receiptShardFromContext(resp.Request.Context())), resp.Request.Context()); err != nil {
 			rp.recordRequiredReceiptBlock(err, TransportReverse)
-			replaceWithBlockReason(resp, receiptEmissionBlockReason, blockInfoFor(blockreason.ReceiptEmissionFailed, receiptEmissionFailedLayer))
+			replaceWithBlockReason(resp, receiptEmissionBlockReason, blockInfoFor(blockreason.ResponseReceiptFailed, receiptEmissionFailedLayer))
 			recordReverseOutcome(http.StatusForbidden, 0, receiptEmissionFailedLayer)
 			return false
 		}
@@ -2644,7 +3152,8 @@ func (rp *ReverseProxyHandler) modifyResponse(resp *http.Response) error {
 			rp.logger.LogAnomaly(actx, "shield_oversize_scan_head", reason, 0)
 			scanned := body[:shieldMaxBytes]
 			originalHeaders := resp.Header.Clone()
-			head, summary := runShieldPipelineSharedResult(rp.shieldEngine, scanned, responseContentType(resp.Header), resp.Header, &cfg.BrowserShield, rp.metrics, TransportReverse)
+			head, summary, trapObserved := runShieldPipelineSharedResult(shieldEngineForWording(rp.shieldEngine, cfg), scanned, responseContentType(resp.Header), resp.Header, &cfg.BrowserShield, rp.metrics, TransportReverse)
+			reportShieldTrapObserved(resp.Request.Context(), sc, trapObserved)
 			if !bytes.Equal(scanned, head) {
 				preShieldScan = scanBeforeShield(resp.Request.Context(), sc, cfg, body, originalHeaders, resp.Request.URL.String(), TransportReverse)
 			}
@@ -2765,6 +3274,54 @@ func (rp *ReverseProxyHandler) modifyResponse(resp *http.Response) error {
 		return nil
 	}
 
+	memory := &responseLease{}
+	if responseReceiptState != nil {
+		memory = &responseReceiptState.memory
+	} else {
+		defer memory.release()
+	}
+	defer func() {
+		memory.finishScan()
+		if responseReceiptState != nil {
+			if paced, ok := memory.deliver(responseReceiptState.client, resp.Request, cfg).(*pacedWriter); ok {
+				resp.Body = &pacedBody{ReadCloser: resp.Body, before: paced.before, after: paced.after}
+			}
+		}
+	}()
+	refuseResponseMemory := func() {
+		rp.metrics.RecordReverseProxyRequest(resp.Request.Method, "503")
+		rp.metrics.RecordReverseProxyScanBlocked(scanDirectionResponse, responseMemoryLayer)
+		actx := newHTTPAuditContext(reverseRequestContext(resp), rp.logger, httpAuditEvent{Method: resp.Request.Method, TargetURL: targetURL, ClientIP: clientIP, RequestID: requestID})
+		rp.logger.LogBlocked(actx, responseMemoryLayer, responseMemoryReason)
+		emitReverseReceipt(receipt.EmitOpts{ActionID: actionID, Verdict: config.ActionBlock, Layer: responseMemoryLayer, Pattern: responseMemoryReason, Transport: "reverse", Method: resp.Request.Method, Target: targetURL, RequestID: requestID, Agent: agent})
+		replaceWithBlockReason(resp, responseMemoryReason, responseMemoryInfo(resp.Request.Method))
+		resp.StatusCode = http.StatusServiceUnavailable
+		resp.Status = "503 Service Unavailable"
+		recordReverseOutcome(resp.StatusCode, -1, responseMemoryLayer)
+	}
+	readBuffered := func(limit int64, scanned bool) ([]byte, error) {
+		read := rp.sizeExemptScanBudget.readUnscanned
+		if scanned {
+			read = rp.sizeExemptScanBudget.readResponse
+		}
+		body, err := read(resp.Request.Context(), resp, limit, cfg, memory)
+		if errors.Is(err, errResponseMemory) {
+			refuseResponseMemory()
+		}
+		return body, err
+	}
+	closeResponseAfterReadError := func() error {
+		_ = resp.Body.Close()
+		if cause := context.Cause(resp.Request.Context()); isNativeCapacityStop(cause) {
+			return cause
+		}
+		return nil
+	}
+	clientCanceledResponseRead := func() error {
+		recordReverseOutcome(resp.StatusCode, -1, httpstream.Cancelled)
+		return resp.Request.Context().Err()
+	}
+
 	// Media policy runs regardless of response-scanning state so an
 	// operator who disables response scanning for performance cannot
 	// silently bypass image metadata stripping, audio/video blocks, size
@@ -2782,12 +3339,24 @@ func (rp *ReverseProxyHandler) modifyResponse(resp *http.Response) error {
 	mediaCTCanon := canonicalContentType(mediaCT)
 	mediaCTForPolicy := mediaCT
 	detectedMedia := false
-	if cfg.MediaPolicy.IsEnabled() && !isBinaryMIME(mediaCT) && !contentTypeIsGeneric(mediaCTCanon) && !HasSingleSSEContentType(resp.Header) {
+	scanImage := false
+	imageBytes := 0 // what the media branch buffered for scanImage
+	mediaPolicyEnabled := cfg.MediaPolicy.IsEnabled()
+	// The scanner, not the raw flag: with wording rules on, the core rules still
+	// run when the optional response layer is off.
+	responseWordingActive := sc.ResponseScanningEnabled() && cfg.PromptInjectionMode() != config.ActionAllow
+	imageWordingActive := strings.HasPrefix(mediaCTCanon, "image/") && responseWordingActive
+	if mediaPolicyEnabled && !isBinaryMIME(mediaCT) && !contentTypeIsGeneric(mediaCTCanon) && !HasSingleSSEContentType(resp.Header) {
 		const mediaSignatureBytes = 16
 		peeked := bufio.NewReaderSize(resp.Body, mediaSignatureBytes)
 		head, err := peeked.Peek(mediaSignatureBytes)
 		if err != nil && !errors.Is(err, io.EOF) {
-			_ = resp.Body.Close()
+			if err := closeResponseAfterReadError(); err != nil {
+				return err
+			}
+			if requestClientCanceled(resp.Request.Context()) {
+				return clientCanceledResponseRead()
+			}
 			actx := newHTTPAuditContext(reverseRequestContext(resp), rp.logger, httpAuditEvent{Method: resp.Request.Method, TargetURL: resp.Request.URL.String(), ClientIP: clientIP, RequestID: requestID, Agent: ""})
 			rp.logger.LogBlocked(actx, "media_policy", "media response read error")
 			rp.metrics.RecordReverseProxyRequest(resp.Request.Method, "403")
@@ -2818,7 +3387,7 @@ func (rp *ReverseProxyHandler) modifyResponse(resp *http.Response) error {
 	}
 	// SVG is the one active image format. Defer it to the complete Browser
 	// Shield pass below; all other media retains the early streaming path.
-	if (isBinaryMIME(mediaCT) || contentTypeIsGeneric(mediaCTCanon) || detectedMedia) && cfg.MediaPolicy.IsEnabled() && !isSVGResponse {
+	if ((isBinaryMIME(mediaCT) || contentTypeIsGeneric(mediaCTCanon) || detectedMedia) && mediaPolicyEnabled || imageWordingActive) && !isSVGResponse {
 		actx := newHTTPAuditContext(reverseRequestContext(resp), rp.logger, httpAuditEvent{Method: resp.Request.Method, TargetURL: resp.Request.URL.String(), ClientIP: clientIP, RequestID: requestID, Agent: ""})
 		canonCT := mediaCTCanon
 		isImage := strings.HasPrefix(canonCT, "image/")
@@ -2859,12 +3428,39 @@ func (rp *ReverseProxyHandler) modifyResponse(resp *http.Response) error {
 			if maxRead <= 0 {
 				maxRead = config.DefaultMaxImageBytes
 			}
+			if !mediaPolicyEnabled {
+				// Wording rules are independent of media admission. A disabled
+				// media policy contributes no image-size ceiling to this read.
+				maxRead = int64(responseBodyLimit)
+			}
 			// +1 so we can detect overrun via a single comparison
-			// instead of counting bytes during the read.
-			limited := io.LimitReader(resp.Body, maxRead+1)
-			body, err := io.ReadAll(limited)
+			// instead of counting bytes during the read. Only metadata
+			// stripping processes the bytes here, and it takes the scan
+			// charge itself. A body that turns out to be text takes its
+			// charge when it is read below.
+			body, err := readBuffered(maxRead, false)
+			var verdict MediaPolicyVerdict
+			if err == nil {
+				verdict = applyMediaPolicy(cfg, mediaCTForPolicy, body, mediaPolicyOptions{
+					host: resp.Request.URL.Hostname(),
+					beforeStrip: func() error {
+						if err = memory.scan(resp.Request.Context(), int64(len(body))); errors.Is(err, errResponseMemory) {
+							refuseResponseMemory()
+						}
+						return err
+					},
+				})
+			}
+			if errors.Is(err, errResponseMemory) {
+				return nil
+			}
 			if err != nil {
-				_ = resp.Body.Close()
+				if err := closeResponseAfterReadError(); err != nil {
+					return err
+				}
+				if requestClientCanceled(resp.Request.Context()) {
+					return clientCanceledResponseRead()
+				}
 				// Mirror the block-event surface of every other
 				// media-policy deny path: structured audit log,
 				// reverse-proxy-specific scan-blocked metric, and
@@ -2890,7 +3486,12 @@ func (rp *ReverseProxyHandler) modifyResponse(resp *http.Response) error {
 				return nil
 			}
 			oversize := int64(len(body)) > maxRead
-			verdict := applyMediaPolicy(cfg, mediaCTForPolicy, body, mediaPolicyOptions{host: resp.Request.URL.Hostname()})
+			if oversize && !mediaPolicyEnabled {
+				// The wording scan cannot cover this image. Retain the unread
+				// tail and the existing binary passthrough evidence below.
+				resp.Body = keepBody(body, resp.Body)
+				goto responseScanning
+			}
 			verdict = refusePartialMediaRewrite(resp.StatusCode, verdict)
 			// If oversized, synthesize a block verdict with an
 			// explicit exposure payload so the exposure event still
@@ -2919,13 +3520,16 @@ func (rp *ReverseProxyHandler) modifyResponse(resp *http.Response) error {
 				return nil
 			}
 			if verdict.Relabeled != "" || (verdict.StripResult != nil && verdict.StripResult.Changed()) {
+				evidence := mediaRewriteReceipt(withReceiptShard(receipt.EmitOpts{ParentActionID: requestActionID, Transport: TransportReverse, Method: resp.Request.Method, Target: targetURL, RequestID: requestID, Agent: agent}, receiptShardFromContext(resp.Request.Context())))
 				if cfg.FlightRecorder.RequireReceipts {
-					if err := rp.confirmResponseDecision(cfg, mediaRewriteReceipt(withReceiptShard(receipt.EmitOpts{ParentActionID: requestActionID, Transport: TransportReverse, Method: resp.Request.Method, Target: targetURL, RequestID: requestID, Agent: agent}, receiptShardFromContext(resp.Request.Context())))); err != nil {
+					if err := rp.confirmResponseDecision(cfg, evidence, resp.Request.Context()); err != nil {
 						rp.recordRequiredReceiptBlock(err, TransportReverse)
-						replaceWithBlockReason(resp, receiptEmissionBlockReason, blockInfoFor(blockreason.ReceiptEmissionFailed, receiptEmissionFailedLayer))
+						replaceWithBlockReason(resp, receiptEmissionBlockReason, blockInfoFor(blockreason.ResponseReceiptFailed, receiptEmissionFailedLayer))
 						recordReverseOutcome(http.StatusForbidden, 0, receiptEmissionFailedLayer)
 						return nil
 					}
+				} else {
+					collectReceiptResponseEvidence(evidence, []context.Context{resp.Request.Context()})
 				}
 			}
 			applyRelabeledContentType(resp.Header, verdict)
@@ -2942,20 +3546,39 @@ func (rp *ReverseProxyHandler) modifyResponse(resp *http.Response) error {
 				resp.Header.Del("Digest")
 				resp.Header.Del("Content-MD5")
 			}
-			if !isMediaType(verdict.MediaType) || isSVGResponse || !mediaTypesAgree {
+			// An image keeps its metadata unless the operator turned removal
+			// on, so when wording rules run, read its text like the other
+			// transports do. Media policy already bounded it, and it is all
+			// buffered, so the smaller ceiling for text responses doesn't apply:
+			// padding an image past that must not skip the scan. Only an exact
+			// unscannable_passthrough entry leaves a larger one unread.
+			var passthrough unscannablePassthroughMatch
+			passthroughMatched := false
+			if revRespSizeExempt && len(body) > responseBodyLimit {
+				passthrough, passthroughMatched = matchUnscannablePassthrough(unscannablePassthroughRequest{
+					Host:              revHost,
+					Path:              resp.Request.URL.EscapedPath(),
+					ContentType:       responseContentType(resp.Header),
+					Header:            resp.Header,
+					ContentLength:     resp.ContentLength,
+					SizeExemptDomains: cfg.ResponseScanning.SizeExemptDomains,
+					Now:               responseScanNow(),
+				}, cfg.ResponseScanning.UnscannablePassthrough)
+			}
+			scanImage = strings.HasPrefix(verdict.MediaType, "image/") && !oversize && !passthroughMatched && responseWordingActive
+			imageBytes = len(body)
+			if !isMediaType(verdict.MediaType) || isSVGResponse || !mediaTypesAgree || scanImage {
 				// Generic declarations may sniff as text, and SVG is shieldable
 				// even though its MIME type begins with image/. Preserve the
 				// buffered bytes and continue into response scanning and Shield.
 				// Returning here would forward instruction-bearing text without
 				// applying the operator's response policy.
 				if oversize {
-					resp.Body = readCloserWithClose{
-						Reader: io.MultiReader(bytes.NewReader(body), resp.Body),
-						Closer: resp.Body,
-					}
+					resp.Body = keepBody(body, resp.Body)
 				} else {
 					_ = resp.Body.Close()
 					setBufferedReverseResponseBody(resp, body, cfg)
+					resp.Body = keepBody(body, nil)
 				}
 				// sc.ResponseScanningEnabled(), not the raw flag: generic MIME
 				// that sniffed as non-media is still text the core floor must
@@ -2977,26 +3600,15 @@ func (rp *ReverseProxyHandler) modifyResponse(resp *http.Response) error {
 			}
 			_ = resp.Body.Close()
 
-			if cfg.FlightRecorder.RequireReceipts && cfg.ResponseScanning.Enabled && revRespSizeExempt && len(body) > responseBodyLimit {
-				if match, ok := matchUnscannablePassthrough(unscannablePassthroughRequest{
-					Host:              revHost,
-					Path:              resp.Request.URL.EscapedPath(),
-					ContentType:       responseContentType(resp.Header),
-					Header:            resp.Header,
-					ContentLength:     resp.ContentLength,
-					SizeExemptDomains: cfg.ResponseScanning.SizeExemptDomains,
-					Now:               responseScanNow(),
-				}, cfg.ResponseScanning.UnscannablePassthrough); ok {
-					reason := unscannablePassthroughReason(revHost, resp.Request.URL.EscapedPath(), match.ContentType, match.Entry.Reason)
-					rp.logger.LogAnomaly(actx, "unscannable_passthrough", reason, 0)
-					if !emitUnscannablePassthrough(reason) {
-						return nil
-					}
-					outcomeReason = "unscannable_passthrough"
+			if cfg.FlightRecorder.RequireReceipts && cfg.ResponseScanning.Enabled && passthroughMatched {
+				reason := unscannablePassthroughReason(revHost, resp.Request.URL.EscapedPath(), passthrough.ContentType, passthrough.Entry.Reason)
+				rp.logger.LogAnomaly(actx, "unscannable_passthrough", reason, 0)
+				if !emitUnscannablePassthrough(reason) {
+					return nil
 				}
+				outcomeReason = "unscannable_passthrough"
 			}
-			// Media responses do not go through text injection
-			// scanning - rewrap the body and return.
+			// Nothing below reads this media - rewrap the body and return.
 			setBufferedReverseResponseBody(resp, body, cfg)
 			rp.metrics.RecordReverseProxyRequest(resp.Request.Method,
 				strconv.Itoa(resp.StatusCode))
@@ -3009,7 +3621,8 @@ responseScanning:
 	// Stream declared non-SVG media (image/audio/video) without text-injection
 	// scanning. isBinaryMIME matches only image/audio/video, so every response
 	// reaching here is media: declared audio/video that passed media policy
-	// above, or any declared media type when media policy is disabled. The body
+	// above, or any declared media type when media policy is disabled. An image
+	// the media branch handed over for scanning (scanImage) continues past here. The body
 	// is NOT scanned for injection, so the outcome is recorded with the honest
 	// boundary-limited label media_passthrough_unscanned - never
 	// scanned/clean/complete coverage. An upstream can serve instruction-bearing
@@ -3020,13 +3633,20 @@ responseScanning:
 	// complete Browser Shield pass and the post-shield media check that can
 	// observe the shield proof. Streaming it here would deliver unsanitised
 	// active content, because isBinaryMIME treats every image/* as opaque.
-	if isBinaryMIME(mediaCT) && !isSVGResponse && mediaTypesAgree {
+	if isBinaryMIME(mediaCT) && !isSVGResponse && mediaTypesAgree && !scanImage {
 		binaryOutcomeReason := mediaUnscannedOutcome
 		if cfg.FlightRecorder.RequireReceipts && cfg.ResponseScanning.Enabled && revRespSizeExempt {
-			limited := io.LimitReader(resp.Body, int64(responseBodyLimit)+1)
-			body, err := io.ReadAll(limited)
+			body, err := readBuffered(int64(responseBodyLimit), false)
+			if errors.Is(err, errResponseMemory) {
+				return nil
+			}
 			if err != nil {
-				_ = resp.Body.Close()
+				if err := closeResponseAfterReadError(); err != nil {
+					return err
+				}
+				if requestClientCanceled(resp.Request.Context()) {
+					return clientCanceledResponseRead()
+				}
 				rp.metrics.RecordReverseProxyRequest(resp.Request.Method, "403")
 				rp.metrics.RecordReverseProxyScanBlocked(scanDirectionResponse, "read_error")
 				actx := newHTTPAuditContext(reverseRequestContext(resp), rp.logger, httpAuditEvent{Method: resp.Request.Method, TargetURL: resp.Request.URL.String(), ClientIP: clientIP, RequestID: requestID, Agent: ""})
@@ -3065,7 +3685,7 @@ responseScanning:
 					binaryOutcomeReason = "unscannable_passthrough"
 				}
 				resp.Body = readCloserWithClose{
-					Reader: io.MultiReader(bytes.NewReader(body), resp.Body),
+					Reader: memory.passthrough(body, resp.Body),
 					Closer: resp.Body,
 				}
 			} else {
@@ -3105,7 +3725,8 @@ responseScanning:
 	// max-body limit and breaks per-event flushing, killing token-by-token
 	// UX for any LLM SSE response (OpenAI, Anthropic, OpenAI-compatible gateways).
 	// httputil.ReverseProxy auto-flushes text/event-stream per write, so
-	// the pipe writer's per-event Write reaches the client immediately.
+	// the pipe writer's per-event Write reaches the client immediately. In
+	// block mode the scanner holds recent events before it writes them.
 	if HasSingleSSEContentType(resp.Header) {
 		// Browser Shield has no SSE pipeline. Preserve streaming when response
 		// scanning is disabled instead of buffering an open-ended response that
@@ -3115,36 +3736,55 @@ responseScanning:
 			recordReverseOutcome(resp.StatusCode, resp.ContentLength, "sse_stream_unscanned")
 			return nil
 		}
-		// This scanning SSE path owns the response-taint observation: it scans
-		// asynchronously in onComplete below, so the modifyResponse-level defer
-		// must not record early with a clean promptHit. sseResponseFindingKinds is
+		// This scanning SSE path owns the response-taint observation, so the
+		// modifyResponse-level defer stands down. sseResponseFindingKinds is
 		// populated by OnFinding (warn mode, forwarded inline) and by an
-		// IsSSEStreamFinding onComplete error (block mode), matching the forward
-		// proxy which sets responseFindingKinds on both. When there is no session
-		// recorder (nil owner or session manager), the defer already records
-		// nothing, so leave it in charge.
-		sseContentType := resp.Header.Get("Content-Type")
+		// IsSSEStreamFinding onComplete error (block mode). When there is no
+		// session recorder (nil owner or session manager), the defer already
+		// records nothing, so leave it in charge.
 		var sseResponseFindingKinds []session.HostileFindingKind
+		// The stream releases events while the scan runs, so exposure must be
+		// recorded as it happens, as on the forward and intercept SSE paths:
+		// the source when the stream starts, each finding before its event is
+		// released, and the final state once the scan completes. The observer
+		// suppresses duplicates. Its first call happens before the scanner
+		// goroutine starts; later calls come from that goroutine and from the
+		// client writer, so the observer serializes them.
+		observeSSEFindings := func([]session.HostileFindingKind) {}
 		if responseTaintRec != nil {
 			sseHandlesResponseTaint = true
+			var releaseSSEExposure func()
+			observeSSEFindings, releaseSSEExposure = httpResponseFindingObserver(responseTaintRec, cfg, targetURL, responseTaintType, "reverse_response")
+			observeSSEFindings(nil)
+			// A task can rotate while the stream stays open. The session holds
+			// the stream's exposure until ServeHTTP has finished copying it to
+			// the client, and each client write and flush is bracketed so new
+			// findings are current. The scanner's pipe write is not observed:
+			// the pipe hands bytes to httputil.ReverseProxy before they reach
+			// the client, and every client byte passes this writer.
+			observe := observeSSEFindings
+			reverseDeliveryFrom(resp.Request.Context()).arm(func() { observe(nil) }, releaseSSEExposure)
 		}
 		actx := newHTTPAuditContext(reverseRequestContext(resp), rp.logger, httpAuditEvent{Method: resp.Request.Method, TargetURL: resp.Request.URL.String(), ClientIP: clientIP, RequestID: requestID, Agent: ""})
 		sseLayer := LayerSSEStream
 		sseOpts := SSEDispatchOptions{
-			IsA2A:      false,
-			A2A:        &cfg.A2AScanning,
-			GenericSSE: &cfg.ResponseScanning.SSEStreaming,
+			nativeAdmission: receiptShardFromContext(resp.Request.Context()),
+			IsA2A:           false,
+			A2A:             &cfg.A2AScanning,
+			GenericSSE:      &cfg.ResponseScanning.SSEStreaming,
 			Generic: mcp.GenericSSEScanOptions{
 				Target:             resp.Request.URL.String(),
 				Suppress:           cfg.Suppress,
 				ResponseScanExempt: revRespExempt,
-				ConfirmFinding:     sseFindingReceiptConfirmer(cfg, withReceiptShard(receipt.EmitOpts{ParentActionID: requestActionID, Transport: TransportReverse, Method: resp.Request.Method, Target: targetURL, RequestID: requestID, Agent: agent}, receiptShardFromContext(resp.Request.Context())), rp.emitAllowPathReceipt),
+				ConfirmFinding:     rp.owner.legacySSEFindingConfirmer(cfg, withReceiptShard(receipt.EmitOpts{ParentActionID: requestActionID, Transport: TransportReverse, Method: resp.Request.Method, Target: targetURL, RequestID: requestID, Agent: agent}, receiptShardFromContext(resp.Request.Context())), rp.emitAllowPathReceipt),
+				DeliverFinding:     rp.owner.sseFindingDelivery(resp.Request.Context(), cfg, withReceiptShard(receipt.EmitOpts{ParentActionID: requestActionID, Transport: TransportReverse, Method: resp.Request.Method, Target: targetURL, RequestID: requestID, Agent: agent}, receiptShardFromContext(resp.Request.Context()))),
 				OnObservedCoreResponse: func(observed scanner.ObservedCoreMatch) {
 					recordObservedCoreResponseMatches(rp.metrics, rp.logger, actx, []scanner.ObservedCoreMatch{observed}, TransportReverse)
 				},
 				OnFinding: func(err error) {
 					sseResponseFindingKinds = session.MergeFindingKinds(sseResponseFindingKinds, observedSSEFindingKinds(err))
-					rp.logger.LogResponseScan(actx, config.ActionWarn, 0, []string{sseLayer + ": " + err.Error()}, nil)
+					observeSSEFindings(sseResponseFindingKinds)
+					rp.logger.LogResponseScanFinding(actx, config.ActionWarn, 0, sseStreamFindingIsWording(err), []string{sseLayer + ": " + err.Error()}, nil)
 				},
 				OnDroppedDLP: func(match scanner.TextDLPMatch, reason string) {
 					if rp.logger != nil {
@@ -3155,24 +3795,25 @@ responseScanning:
 			},
 		}
 		onComplete := func(err error) {
-			// Record the response-taint observation now the async scan is done and
-			// the final finding state is known. OnFinding (warn mode) and an
-			// IsSSEStreamFinding error (block mode) both mean the stream carried an
-			// injection, so it upgrades the session to hostile taint the same way a
-			// buffered injection response would. This runs on every completion path
-			// (clean EOF, finding, scan error, cancel); observeHTTPResponseFindings is
-			// inert when taint is disabled. Both operands are final at this point:
-			// DispatchSSEScan (and every OnFinding it fires) completes before
-			// onComplete, all in the one streaming goroutine.
-			if responseTaintRec != nil {
-				observeHTTPResponseFindings(responseTaintRec, cfg, targetURL, sseContentType, "reverse_response", session.MergeFindingKinds(sseResponseFindingKinds, sseTaintFindingKinds(err)))
-			}
+			// Record the final finding state once the scan is done. An
+			// IsSSEStreamFinding error (block mode) adds its kinds here; inline
+			// findings were already recorded by OnFinding. This runs on every
+			// completion path (clean EOF, finding, scan error, cancel) in the
+			// streaming goroutine, after DispatchSSEScan and every OnFinding.
+			observeSSEFindings(finishedSSEFindingKinds(resp.Request.Context(), sseResponseFindingKinds, err))
 			if err == nil {
 				return
 			}
 			if errors.Is(err, mcp.ErrReceiptRequired) {
 				rp.recordRequiredReceiptBlock(err, TransportReverse)
 				recordReverseOutcome(resp.StatusCode, -1, receiptEmissionFailedLayer)
+				return
+			}
+			if isNativeCapacityStop(err) {
+				recordReverseOutcome(resp.StatusCode, -1, nativeCapacityStopReason)
+				if !rp.legacyReceiptsRequired(cfg) {
+					_ = rp.emitReceipt(nativeStreamCloseReceipt(receipt.EmitOpts{Transport: TransportReverse, Method: resp.Request.Method, Target: targetURL, RequestID: requestID, Agent: agent}).InheritAdmission(sseOpts.nativeAdmission).NativeTerminal())
+				}
 				return
 			}
 			// Findings and incomplete scans keep their evidence below, even
@@ -3185,7 +3826,7 @@ responseScanning:
 				reason := "response scan failed: " + err.Error()
 				rp.logger.LogError(actx, fmt.Errorf("%s", reason))
 				rp.metrics.RecordReverseProxyScanBlocked(scanDirectionResponse, "scan_error")
-				emitReverseReceipt(receipt.EmitOpts{
+				emitReverseStreamReceipt(receipt.EmitOpts{
 					ActionID:  actionID,
 					Verdict:   config.ActionBlock,
 					Layer:     "response_scan_error",
@@ -3221,9 +3862,9 @@ responseScanning:
 			// across transports - one decision receipt per finding,
 			// reusing the actionID generated at modifyResponse entry so
 			// downstream chain analysis sees a coherent decision graph.
-			rp.logger.LogResponseScan(actx, config.ActionBlock, 0, []string{sseLayer + ": " + err.Error()}, nil)
+			rp.logger.LogResponseScanFinding(actx, config.ActionBlock, 0, sseStreamFindingIsWording(err), []string{sseLayer + ": " + err.Error()}, nil)
 			rp.metrics.RecordReverseProxyScanBlocked(scanDirectionResponse, sseLayer)
-			emitReverseReceipt(receipt.EmitOpts{
+			emitReverseStreamReceipt(receipt.EmitOpts{
 				ActionID:  actionID,
 				Verdict:   config.ActionBlock,
 				Layer:     sseLayer,
@@ -3255,6 +3896,9 @@ responseScanning:
 	// Read response body with size limit. Use a separate limited reader
 	// so the original body remains open for oversized passthrough.
 	maxBytes := responseBodyLimit
+	if scanImage {
+		maxBytes = max(maxBytes, imageBytes)
+	}
 	// Browser Shield may use its smaller read budget only when no response
 	// scanner is active. ResponseScanningEnabled includes the immutable core
 	// floor even when the optional response_scanning layer is disabled; otherwise
@@ -3266,11 +3910,18 @@ responseScanning:
 		// the response scanner's smaller compile-time ceiling.
 		maxBytes = cfg.BrowserShield.MaxShieldBytes
 	}
-	limited := io.LimitReader(resp.Body, int64(maxBytes)+1)
-	body, err := io.ReadAll(limited)
+	body, err := readBuffered(int64(maxBytes), true)
+	if errors.Is(err, errResponseMemory) {
+		return nil
+	}
 	if err != nil {
+		if err := closeResponseAfterReadError(); err != nil {
+			return err
+		}
+		if requestClientCanceled(resp.Request.Context()) {
+			return clientCanceledResponseRead()
+		}
 		// Fail-closed: can't read body, can't scan it.
-		_ = resp.Body.Close()
 		reason := "response scan failed: response read error"
 		rp.metrics.RecordReverseProxyRequest(resp.Request.Method, "403")
 		rp.metrics.RecordReverseProxyScanBlocked(scanDirectionResponse, "scan_error")
@@ -3298,7 +3949,17 @@ responseScanning:
 	// requests) and ensures response scanning cannot be bypassed by size.
 	var structured *structuredResponseInspection
 	if len(body) > maxBytes && !shieldOnly && !structuredEncodingBlocked && !revRespSizeExempt {
-		full, inspection, release := rp.sizeExemptScanBudget.readStructuredResponse(resp.Request.Context(), body, resp.Body, cfg, int64(maxBytes))
+		full, inspection, release, admissionErr := rp.sizeExemptScanBudget.readStructuredAdmitted(resp.Request.Context(), body, resp.Body, cfg, int64(maxBytes), memory)
+		if errors.Is(admissionErr, errResponseMemory) {
+			refuseResponseMemory()
+			return nil
+		}
+		if inspection == nil && requestClientCanceled(resp.Request.Context()) {
+			if err := closeResponseAfterReadError(); err != nil {
+				return err
+			}
+			return clientCanceledResponseRead()
+		}
 		if inspection != nil {
 			body, structured = full, inspection
 			// The buffered body outlives ModifyResponse until delivery ends.
@@ -3308,9 +3969,18 @@ responseScanning:
 	if structured == nil && len(body) > maxBytes && shieldOnly && revRespSizeExempt {
 		var scanFailure *sizeExemptResponseReadError
 		var releaseSizeExemptScan sizeExemptScanRelease
-		body, releaseSizeExemptScan, scanFailure = rp.sizeExemptScanBudget.readBoundedSizeExemptResponse(revHost, body, resp.Body, admittedScanLimit, cfg.ResponseScanning.SizeExemptScanMaxInflightBytes, sizeRemedies{})
+		body, releaseSizeExemptScan, scanFailure = rp.sizeExemptScanBudget.readSizeExemptAdmitted(resp.Request.Context(), revHost, body, resp.Body, admittedScanLimit, cfg.ResponseScanning.SizeExemptScanMaxInflightBytes, sizeRemedies{}, memory)
 		if scanFailure != nil {
-			_ = resp.Body.Close()
+			if errors.Is(scanFailure.Err, errResponseMemory) {
+				refuseResponseMemory()
+				return nil
+			}
+			if err := closeResponseAfterReadError(); err != nil {
+				return err
+			}
+			if scanFailure.Err != nil && requestClientCanceled(resp.Request.Context()) {
+				return clientCanceledResponseRead()
+			}
 			rp.metrics.RecordReverseProxyRequest(resp.Request.Method, "403")
 			rp.metrics.RecordReverseProxyScanBlocked(scanDirectionResponse, string(scanFailure.Kind))
 			actx := newHTTPAuditContext(reverseRequestContext(resp), rp.logger, httpAuditEvent{Method: resp.Request.Method, TargetURL: resp.Request.URL.String(), ClientIP: clientIP, RequestID: requestID, Agent: ""})
@@ -3338,10 +4008,17 @@ responseScanning:
 		if shieldOnly && cfg.BrowserShield.MaxShieldBytes > 0 {
 			// No response scanner, including the core floor, is active on this
 			// path, so Browser Shield alone owns its documented oversize action.
+			if err := memory.scan(resp.Request.Context(), int64(len(body))); err != nil {
+				if requestClientCanceled(resp.Request.Context()) {
+					return clientCanceledResponseRead()
+				}
+				refuseResponseMemory()
+				return nil
+			}
 			decision := applyShieldOversize(body, false, cfg.BrowserShield.MaxShieldBytes)
 			if !decision.shieldable {
 				resp.Body = readCloserWithClose{
-					Reader: io.MultiReader(bytes.NewReader(body), resp.Body),
+					Reader: memory.passthrough(body, resp.Body),
 					Closer: resp.Body,
 				}
 				rp.metrics.RecordReverseProxyRequest(resp.Request.Method, strconv.Itoa(resp.StatusCode))
@@ -3353,7 +4030,7 @@ responseScanning:
 			}
 			if cfg.BrowserShield.OversizeAction == config.ShieldOversizeScanHead {
 				resp.Body = readCloserWithClose{
-					Reader: io.MultiReader(bytes.NewReader(decision.body), resp.Body),
+					Reader: memory.passthrough(decision.body, resp.Body),
 					Closer: resp.Body,
 				}
 				delta := len(decision.body) - len(body)
@@ -3373,7 +4050,7 @@ responseScanning:
 				}
 			} else {
 				resp.Body = readCloserWithClose{
-					Reader: io.MultiReader(bytes.NewReader(decision.body), resp.Body),
+					Reader: memory.passthrough(decision.body, resp.Body),
 					Closer: resp.Body,
 				}
 			}
@@ -3398,7 +4075,7 @@ responseScanning:
 					return nil
 				}
 				resp.Body = readCloserWithClose{
-					Reader: io.MultiReader(bytes.NewReader(body), resp.Body),
+					Reader: memory.passthrough(body, resp.Body),
 					Closer: resp.Body,
 				}
 				captureAgent := reverseCaptureAgent(resp.Request)
@@ -3422,9 +4099,18 @@ responseScanning:
 			}
 			var scanFailure *sizeExemptResponseReadError
 			var releaseSizeExemptScan sizeExemptScanRelease
-			body, releaseSizeExemptScan, scanFailure = rp.sizeExemptScanBudget.readBoundedSizeExemptResponse(revHost, body, resp.Body, admittedScanLimit, cfg.ResponseScanning.SizeExemptScanMaxInflightBytes, sizeRemedies{})
+			body, releaseSizeExemptScan, scanFailure = rp.sizeExemptScanBudget.readSizeExemptAdmitted(resp.Request.Context(), revHost, body, resp.Body, admittedScanLimit, cfg.ResponseScanning.SizeExemptScanMaxInflightBytes, sizeRemedies{}, memory)
 			if scanFailure != nil {
-				_ = resp.Body.Close()
+				if errors.Is(scanFailure.Err, errResponseMemory) {
+					refuseResponseMemory()
+					return nil
+				}
+				if err := closeResponseAfterReadError(); err != nil {
+					return err
+				}
+				if scanFailure.Err != nil && requestClientCanceled(resp.Request.Context()) {
+					return clientCanceledResponseRead()
+				}
 				rp.metrics.RecordReverseProxyRequest(resp.Request.Method, "403")
 				rp.metrics.RecordReverseProxyScanBlocked(scanDirectionResponse, string(scanFailure.Kind))
 				actx := newHTTPAuditContext(reverseRequestContext(resp), rp.logger, httpAuditEvent{Method: resp.Request.Method, TargetURL: resp.Request.URL.String(), ClientIP: clientIP, RequestID: requestID, Agent: ""})
@@ -3528,7 +4214,8 @@ responseScanning:
 		} else {
 			originalBodyBytes := len(body)
 			originalBody, originalHeaders := body, resp.Header.Clone()
-			shieldResult := runShieldPipelineWithEncoding(rp.shieldEngine, body, responseContentType(resp.Header), resp.Header, &cfg.BrowserShield, rp.metrics, TransportReverse)
+			shieldResult := runShieldPipelineWithEncoding(shieldEngineForWording(rp.shieldEngine, cfg), body, responseContentType(resp.Header), resp.Header, &cfg.BrowserShield, rp.metrics, TransportReverse)
+			reportShieldTrapObserved(resp.Request.Context(), sc, shieldResult.trapObserved)
 			if shieldResult.uninspectableReason != "" {
 				rp.logger.LogBlocked(newHTTPAuditContext(reverseRequestContext(resp), rp.logger, httpAuditEvent{Method: resp.Request.Method, TargetURL: resp.Request.URL.String(), ClientIP: clientIP, RequestID: requestID, Agent: ""}), shieldUninspectableLayer, shieldResult.uninspectableReason)
 				rp.metrics.RecordBlocked(revHost, shieldUninspectableLayer, 0, agent)
@@ -3572,6 +4259,9 @@ responseScanning:
 			}
 		}
 	}
+	if isSVGResponse && !shieldActiveForHost {
+		svgShielded, svgRefusal = checkedSVG(cfg, resp.StatusCode, resp.Header, responseContentType(resp.Header), body, shieldMaxBytesForAdmittedResponse(cfg, revHost, TransportReverse, admittedScanLimit))
+	}
 	if isSVGResponse {
 		actx := newHTTPAuditContext(reverseRequestContext(resp), rp.logger, httpAuditEvent{Method: resp.Request.Method, TargetURL: resp.Request.URL.String(), ClientIP: clientIP, RequestID: requestID, Agent: agent})
 		verdict := applyMediaPolicy(cfg, responseContentType(resp.Header), body, mediaPolicyOptions{svgShielded: svgShielded, headers: resp.Header, host: resp.Request.URL.Hostname()})
@@ -3591,6 +4281,9 @@ responseScanning:
 	}
 	if shieldChanged {
 		setShieldRewriteHeader(resp.Header, shieldSummary)
+		if effect, ok := resp.Request.Context().Value(reverseReceiptEffectKey{}).(reverseReceiptEffect); ok && effect.delivery != nil {
+			effect.delivery.options.Shield = shieldSummary
+		}
 		if !responseHasTrailers(resp) {
 			resp.Header.Set("Content-Length", strconv.Itoa(len(body)))
 		}
@@ -3640,6 +4333,7 @@ responseScanning:
 			revAction = config.ActionBlock
 		}
 		captureAgent := reverseCaptureAgent(resp.Request)
+		revAction = responseCaptureAction(result, revAction)
 		rp.captureObs.ObserveResponseVerdict(resp.Request.Context(), &capture.ResponseVerdictRecord{
 			Subsurface:        "response_reverse",
 			Transport:         "reverse",
@@ -3651,10 +4345,10 @@ responseScanning:
 			ActionClass:       captureHTTPActionClass(resp.Request.Method),
 			Request:           capture.CaptureRequest{Method: resp.Request.Method, URL: resp.Request.URL.String()},
 			TransformKind:     capture.TransformRaw,
-			RawFindings:       responseMatchesToFindings(result.Matches, revAction),
-			EffectiveFindings: responseMatchesToFindings(result.Matches, revAction),
+			RawFindings:       responseCaptureFindings(result, revAction),
+			EffectiveFindings: responseCaptureFindings(result, revAction),
 			EffectiveAction:   revAction,
-			Outcome:           captureOutcome(revAction, result.Clean),
+			Outcome:           captureOutcome(revAction, result.Clean && len(result.WarnedMatches) == 0),
 		})
 	}
 
@@ -3719,16 +4413,19 @@ responseScanning:
 		return nil
 	}
 
-	if cfg.FlightRecorder.RequireReceipts {
-		err := rp.emitAllowPathReceipt(cfg, withReceiptShard(receipt.EmitOpts{
-			ActionID: receipt.NewActionID(), ParentActionID: requestActionID, Verdict: action,
-			Layer: responseScanLayer, Pattern: strings.Join(patternNames, ", "),
-			Transport: TransportReverse, Method: resp.Request.Method, Target: targetURL,
-			RequestID: requestID, Agent: agent,
-		}, receiptShardFromContext(resp.Request.Context())))
+	decisionReceipt := withReceiptShard(receipt.EmitOpts{
+		ActionID: receipt.NewActionID(), ParentActionID: requestActionID, Verdict: action,
+		Layer: responseScanLayer, Pattern: strings.Join(patternNames, ", "),
+		Transport: TransportReverse, Method: resp.Request.Method, Target: targetURL,
+		RequestID: requestID, Agent: agent,
+	}, receiptShardFromContext(resp.Request.Context()))
+	if !cfg.FlightRecorder.RequireReceipts {
+		collectReceiptResponseEvidence(decisionReceipt, []context.Context{resp.Request.Context()})
+	} else {
+		err := rp.confirmResponseDecision(cfg, decisionReceipt, resp.Request.Context())
 		if err != nil {
 			rp.recordRequiredReceiptBlock(err, TransportReverse)
-			replaceWithBlockReason(resp, receiptEmissionBlockReason, blockInfoFor(blockreason.ReceiptEmissionFailed, receiptEmissionFailedLayer))
+			replaceWithBlockReason(resp, receiptEmissionBlockReason, blockInfoFor(blockreason.ResponseReceiptFailed, receiptEmissionFailedLayer))
 			recordReverseOutcome(http.StatusForbidden, 0, receiptEmissionFailedLayer)
 			return nil
 		}
@@ -3805,6 +4502,14 @@ func setBufferedReverseResponseBody(resp *http.Response, body []byte, cfg *confi
 // The concrete error is logged server-side but not exposed to the client
 // to avoid leaking internal topology (dial addresses, TLS state, DNS).
 func (rp *ReverseProxyHandler) errorHandler(w http.ResponseWriter, r *http.Request, err error) {
+	if guard, ok := w.(*reverseInformationalGuardWriter); ok {
+		if delivery, ok := guard.ResponseWriter.(*v3DeliveryWriter); ok {
+			if delivery.denied != nil || delivery.hijacked {
+				return
+			}
+			guard.ResponseWriter = delivery.ResponseWriter
+		}
+	}
 	clientIP, _ := r.Context().Value(ctxKeyClientIP).(string)
 	requestID, _ := r.Context().Value(ctxKeyRequestID).(string)
 	outcomeTracker := reverseOutcomeFromContext(r.Context())
@@ -3816,8 +4521,21 @@ func (rp *ReverseProxyHandler) errorHandler(w http.ResponseWriter, r *http.Reque
 		rp.metrics.RecordReverseProxyRequest(r.Method, "403")
 		rp.metrics.RecordReverseProxyScanBlocked(scanDirectionRequest, blockedErr.layer)
 		rp.logger.LogBlocked(actx, blockedErr.layer, blockedErr.detail)
+		reason := blockreason.EnvelopeVerifyFailed
+		if rp.owner != nil && rp.owner.receiptEffects.enabled && blockedErr.layer == blockLayerReceiptEmission {
+			reason = blockreason.ReceiptEmissionFailed
+		}
+		if blockedErr.code != "" {
+			reason = blockedErr.code
+			if blockedErr.taint != nil {
+				setTaintUnavailableHintFor(w, blockedErr.reason, blockedErr.taint.ActionClass, session.TaintRemedyUnsupportedSurface)
+			}
+			if blockedErr.receiptID != "" {
+				blockreason.SetRecordedReceipt(w.Header(), blockedErr.receiptID)
+			}
+		}
 		written := writeReverseProxyBlock(w, http.StatusForbidden,
-			blockInfoFor(blockreason.EnvelopeVerifyFailed, blockedErr.layer).WithRequestID(requestID),
+			blockInfoFor(reason, blockedErr.layer).WithRequestID(requestID),
 			blockedErr.reason)
 		recordErrorOutcome(http.StatusForbidden, written, blockedErr.layer)
 		return
@@ -3828,7 +4546,7 @@ func (rp *ReverseProxyHandler) errorHandler(w http.ResponseWriter, r *http.Reque
 		rp.metrics.RecordReverseProxyScanBlocked(scanDirectionRequest, scanner.ScannerSSRF)
 		rp.logger.LogBlocked(actx, scanner.ScannerSSRF, ssrfErr.logDetail())
 		actionID, _ := r.Context().Value(ctxKeyReverseActionID).(string)
-		if actionID == "" {
+		if actionID == "" || rp.owner.v3ReceiptsEnabled() {
 			actionID = receipt.NewActionID()
 		}
 		agent, _ := r.Context().Value(ctxKeyAgent).(string)
@@ -3854,17 +4572,37 @@ func (rp *ReverseProxyHandler) errorHandler(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
+	logRequestFailure(r.Context(), rp.logger, actx, err)
+	if requestClientCanceled(r.Context()) {
+		if opts, ok := r.Context().Value(ctxKeyReverseCancelReceipt).(receipt.EmitOpts); ok {
+			_ = rp.emitReceipt(opts)
+		}
+		rp.metrics.RecordReverseProxyRequest(r.Method, "503")
+		writeClientCanceled(w)
+		if outcomeTracker != nil {
+			outcomeTracker.mu.Lock()
+			alreadyRecorded := outcomeTracker.reason == httpstream.Cancelled
+			outcomeTracker.mu.Unlock()
+			if !alreadyRecorded {
+				recordErrorOutcome(http.StatusServiceUnavailable, -1, httpstream.Cancelled)
+			}
+		}
+		return
+	}
 	rp.metrics.RecordReverseProxyRequest(r.Method, "502")
-	rp.logger.LogError(actx, err)
 	w.Header().Set("Content-Type", "application/json")
 	resp := ReverseProxyBlockResponse{
-		Error:   "upstream unavailable",
+		Error:   egressDialErrorMessage(err, "upstream unavailable"),
 		Blocked: false,
 	}
 	body, _ := json.Marshal(resp)
 	body = append(body, '\n')
 	written, _ := writeSyntheticResponse(w, http.StatusBadGateway, body)
-	recordErrorOutcome(http.StatusBadGateway, int64(written), "upstream_error")
+	reason := "upstream_error"
+	if isNativeCapacityStop(err) {
+		reason = nativeCapacityStopReason
+	}
+	recordErrorOutcome(http.StatusBadGateway, int64(written), reason)
 }
 
 // writeReverseProxyBlock writes a JSON block response for request-side blocks
@@ -3881,10 +4619,24 @@ func writeReverseProxyBlock(w http.ResponseWriter, status int, info blockreason.
 		BlockReason: reason,
 		Direction:   scanDirectionRequest,
 	}
+	if hint := w.Header().Get("X-Pipelock-Hint"); hint != "" {
+		resp.BlockReason += "; " + hint
+	}
 	body, _ := json.Marshal(resp)
 	body = append(body, '\n')
 	written, _ := writeSyntheticResponse(w, status, body)
 	return int64(written)
+}
+
+func writeReverseProxyResponseReceiptRefusal(w http.ResponseWriter, requestID string) {
+	info := blockInfoFor(blockreason.ResponseReceiptFailed, receiptEmissionFailedLayer).WithRequestID(requestID)
+	info.SetHeaders(w.Header())
+	w.Header().Set("Content-Type", "application/json")
+	body, _ := json.Marshal(ReverseProxyBlockResponse{
+		Error: "response blocked by pipelock", Blocked: true,
+		BlockReason: receiptEmissionBlockReason, Direction: scanDirectionResponse,
+	})
+	_, _ = writeSyntheticResponse(w, http.StatusForbidden, body)
 }
 
 // replaceWithBlockResponse replaces the upstream response with a 403 JSON

@@ -99,7 +99,8 @@ func TestForwardShieldPartialResponse(t *testing.T) {
 			if resp.Header.Get("Content-Range") != "" || strings.Contains(string(body), partialShieldPage) {
 				t.Fatalf("blocked range leaked upstream metadata or body: headers=%v body=%q", resp.Header, body)
 			}
-			assertBlockRequestID(t, resp.Header)
+			// startProxyOnFreePort logs to no file, so no lookup is offered.
+			assertBlockRequestIDWithoutLookup(t, resp.Header)
 			assertIncompleteResponseBlock(t, resp, body)
 		})
 	}
@@ -243,6 +244,7 @@ func TestMediaPartialResponseDecision(t *testing.T) {
 	t.Parallel()
 	jpeg := buildValidJPEG([]byte("Exif\x00\x00synthetic location"))
 	cfg := config.Defaults()
+	cfg.MediaPolicy.StripImageMetadata = ptrBool(true)
 	stripped := applyMediaPolicy(cfg, "image/jpeg", jpeg)
 	if stripped.StripResult == nil || !stripped.StripResult.Changed() {
 		t.Fatal("positive control: JPEG metadata was not stripped")

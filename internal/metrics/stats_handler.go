@@ -53,7 +53,6 @@ func (m *Metrics) StatsHandler() http.HandlerFunc {
 				TopAnomalies: topN(m.topAnomalyTypes),
 			},
 			Receipts: receiptStats{
-				EmitFailures:   topN(m.receiptEmitFailureCounts),
 				RequiredBlocks: topRequiredReceiptBlocks(m.requiredReceiptBlocks),
 			},
 			RuleBundles: RuleBundleStats{
@@ -75,6 +74,7 @@ func (m *Metrics) StatsHandler() http.HandlerFunc {
 				}
 			}
 		}
+		stats.SecretEgress = m.egressStatsLocked()
 		m.mu.Unlock()
 
 		// Call CEE stats func outside the lock (it accesses proxy atomic pointers).
@@ -83,26 +83,46 @@ func (m *Metrics) StatsHandler() http.HandlerFunc {
 		}
 		if evidence, ok := m.EvidenceHealthStatsSnapshot(); ok {
 			stats.EvidenceHealth = &evidence
+			stats.SecretEgress.RecorderOperational = &evidence.LocalRecorderOperational
 		}
+		if egressEvidence, ok := m.EgressEvidenceStatsSnapshot(); ok {
+			stats.EgressEvidence = &egressEvidence
+		}
+		if scopes, ok := m.EgressEvidenceScopeStatsSnapshot(); ok {
+			stats.EgressEvidenceScopes = scopes
+		}
+		// The health callback reads gaps, sync errors and torn tails after the
+		// summary lock above. Read the fault, and the emit failures it points
+		// at, after that snapshot so this body cannot show damage with the
+		// flag clear.
+		m.mu.Lock()
+		stats.Receipts.EmitFailures = topN(m.receiptEmitFailureCounts)
+		stats.SecretEgress.RecorderFaultObserved = m.recorderFaultObservedLocked()
+		m.mu.Unlock()
 
+		stats.Collection = m.collection.snapshot()
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(stats)
 	}
 }
 
 type statsResponse struct {
-	UptimeSeconds     float64                  `json:"uptime_seconds"`
-	Requests          requestStats             `json:"requests"`
-	Tunnels           int64                    `json:"tunnels"`
-	WebSockets        int64                    `json:"websockets"`
-	TopBlockedDomains []rankedEntry            `json:"top_blocked_domains"`
-	TopScanners       []rankedEntry            `json:"top_scanners"`
-	Sessions          sessionStats             `json:"sessions"`
-	Receipts          receiptStats             `json:"receipts"`
-	RuleBundles       RuleBundleStats          `json:"rule_bundles"`
-	CEE               CEEStats                 `json:"cross_request_detection"`
-	EvidenceHealth    *EvidenceHealthStats     `json:"evidence_health"`
-	Agents            map[string]agentStatsOut `json:"agents,omitempty"`
+	Collection           collectionReport               `json:"egress_collection"`
+	EgressEvidence       *EgressEvidenceStats           `json:"egress_evidence,omitempty"`
+	EgressEvidenceScopes map[string]EgressEvidenceStats `json:"egress_evidence_scopes,omitempty"`
+	SecretEgress         egressStats                    `json:"secret_egress"`
+	UptimeSeconds        float64                        `json:"uptime_seconds"`
+	Requests             requestStats                   `json:"requests"`
+	Tunnels              int64                          `json:"tunnels"`
+	WebSockets           int64                          `json:"websockets"`
+	TopBlockedDomains    []rankedEntry                  `json:"top_blocked_domains"`
+	TopScanners          []rankedEntry                  `json:"top_scanners"`
+	Sessions             sessionStats                   `json:"sessions"`
+	Receipts             receiptStats                   `json:"receipts"`
+	RuleBundles          RuleBundleStats                `json:"rule_bundles"`
+	CEE                  CEEStats                       `json:"cross_request_detection"`
+	EvidenceHealth       *EvidenceHealthStats           `json:"evidence_health"`
+	Agents               map[string]agentStatsOut       `json:"agents,omitempty"`
 }
 
 type receiptStats struct {

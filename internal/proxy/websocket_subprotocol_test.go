@@ -143,7 +143,13 @@ func TestWSSubprotocolNegotiation(t *testing.T) {
 			})
 			defer cleanup()
 			if tt.requireReceipts {
-				p.receiptEmitterPtr.Store(newReceiptProxyHelper(t).emitter)
+				receipts := newReceiptProxyHelper(t)
+				p.receiptEmitterPtr.Store(receipts.emitter)
+				// Shutdown does not wait for the hijacked relay. Closing the
+				// recorder drains that handler first, including a failed handshake.
+				t.Cleanup(func() {
+					closeTestReceiptRecorder(t, receipts.rec)
+				})
 			}
 
 			resp, conn := rawWSHandshake(t, ws.HandshakeHeaderHTTP(http.Header{headerNameWSProtocol: tt.rawOffers}),

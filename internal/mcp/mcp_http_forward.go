@@ -12,16 +12,21 @@ import (
 	"net/http"
 	"os"
 	"sync"
+	"sync/atomic"
+	"time"
 
+	"github.com/luckyPipewrench/pipelock/internal/ael"
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/blockreason"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	contractruntime "github.com/luckyPipewrench/pipelock/internal/contract/runtime"
 	"github.com/luckyPipewrench/pipelock/internal/deferred"
+	"github.com/luckyPipewrench/pipelock/internal/httpstream"
 	"github.com/luckyPipewrench/pipelock/internal/killswitch"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/jsonrpc"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/tools"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/transport"
+	"github.com/luckyPipewrench/pipelock/internal/receipt"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 	session "github.com/luckyPipewrench/pipelock/internal/session"
 )
@@ -31,42 +36,29 @@ func emitRequestScopedTimeout(
 	writer transport.MessageWriter,
 	logW io.Writer,
 	tracker *RequestTracker,
-	id json.RawMessage,
+	request MCPFrame,
 	logMessage string,
 	opts MCPProxyOpts,
 ) {
 	if c, ok := respReader.(io.Closer); ok {
 		_ = c.Close()
 	}
-	if len(id) != 0 {
-		outcome, ok := consumeTrackedRequestOutcome(tracker, id)
+	if id := request.ID; len(id) != 0 {
+		outcome, ok := consumeTrackedRequestOutcome(tracker, id, opts)
 		if ok {
-			resp := timeoutErrorResponse(id)
-			if wErr := writer.WriteMessage(resp); wErr != nil {
-				_, _ = fmt.Fprintf(logW, "pipelock: failed to send timeout response: %v\n", wErr)
+			// Use this POST's method for advice. A reused ID can still
+			// carry the first request's method in the tracker.
+			waitForWarning := func() bool { return true }
+			if request.Method == methodToolsCall && !opts.auditsReplyFailure() {
+				waitForWarning = startToolWarning(logW)
 			}
-			emitMCPOutcomeReceipt(opts.receiptEmitter(), opts.v2ReceiptEmitter(), opts.ReceiptGroup, logW, outcome.Receipt, "error", int64(len(resp)), "response_timeout", opts.requireReceipts())
+			writeErr := emitMCPTimeoutReply(writer, logW, id, outcome, opts)
+			if waitForWarning() && writeErr != nil {
+				_, _ = fmt.Fprintf(logW, "pipelock: failed to send timeout response: %v\n", writeErr)
+			}
 		}
 	}
 	_, _ = fmt.Fprintln(logW, logMessage)
-}
-
-func emitTrackedTerminalOutcome(logW io.Writer, tracker *RequestTracker, id json.RawMessage, resp []byte, reason string, opts MCPProxyOpts) {
-	outcome, ok := consumeTrackedRequestOutcome(tracker, id)
-	if !ok {
-		return
-	}
-	emitMCPOutcomeReceipt(opts.receiptEmitter(), opts.v2ReceiptEmitter(), opts.ReceiptGroup, logW, outcome.Receipt, mcpResponseStatus(resp), int64(len(resp)), reason, opts.requireReceipts())
-}
-
-// emitTrackedContractRefusedOutcome closes the tracked intent of a request the
-// live upstream contract refused after its intent receipt was written.
-func emitTrackedContractRefusedOutcome(logW io.Writer, tracker *RequestTracker, id json.RawMessage, gate mcpContractGateOutput, reason string, resp []byte, opts MCPProxyOpts) {
-	outcome, ok := consumeTrackedRequestOutcome(tracker, id)
-	if !ok {
-		return
-	}
-	emitContractRefusedOutcome(logW, outcome, gate, reason, int64(len(resp)), opts)
 }
 
 // emitContractRefusedOutcome writes the blocked outcome for a call the live
@@ -75,18 +67,43 @@ func emitTrackedContractRefusedOutcome(logW io.Writer, tracker *RequestTracker, 
 func emitContractRefusedOutcome(logW io.Writer, outcome TrackedRequestOutcome, gate mcpContractGateOutput, reason string, bytesTransferred int64, opts MCPProxyOpts) {
 	receiptOpts := mcpWithContractReceipt(outcome.Receipt, gate)
 	receiptOpts.Layer = mcpContractReceiptLayer
-	emitMCPBlockedOutcomeReceipt(opts.receiptEmitter(), opts.v2ReceiptEmitter(), opts.ReceiptGroup, logW, receiptOpts, bytesTransferred, reason, opts.requireReceipts())
+	outcome.Receipt = receiptOpts
+	outcome.settle(logW, opts, mcpOutcomeStatusBlocked, bytesTransferred, reason)
 }
 
-func emitTrackedIncompleteOutcome(logW io.Writer, tracker *RequestTracker, id json.RawMessage, reason string, opts MCPProxyOpts) {
-	outcome, ok := consumeTrackedRequestOutcome(tracker, id)
+func emitTrackedIncompleteOutcome(logW io.Writer, tracker *RequestTracker, request MCPFrame, opts MCPProxyOpts) {
+	const reason = "scan_error"
+	outcome, ok := consumeTrackedRequestOutcome(tracker, request.ID, opts)
 	if !ok {
 		return
 	}
-	emitMCPOutcomeReceipt(opts.receiptEmitter(), opts.v2ReceiptEmitter(), opts.ReceiptGroup, logW, outcome.Receipt, "incomplete", -1, reason, opts.requireReceipts())
+	outcome.settle(logW, opts, "incomplete", -1, reason)
+	request.warnMissingToolReply(logW)
 }
 
-func consumeTrackedRequestOutcome(tracker *RequestTracker, id json.RawMessage) (TrackedRequestOutcome, bool) {
+func settleBridgeCapacityOutcome(ctx context.Context, logW io.Writer, tracker *RequestTracker, id json.RawMessage, opts MCPProxyOpts, outcome TrackedRequestOutcome) {
+	if isRPCNotification(id) && outcome.Receipt.ActionID != "" {
+		outcome.settle(logW, opts, "cancelled", -1, nativeCapacityReason)
+		return
+	}
+	emitTrackedStreamError(ctx, logW, tracker, MCPFrame{ID: id, Method: outcome.Method}, opts, ael.ErrCapacity)
+}
+
+func settleBridgeNotificationScanError(ctx context.Context, logW io.Writer, opts MCPProxyOpts, outcome TrackedRequestOutcome, err error) {
+	status, reason := "incomplete", "scan_error"
+	if errors.Is(err, transport.ErrIncompleteResponse) || ctx.Err() != nil {
+		reason = httpstream.Reason(ctx, err)
+		if reason == httpstream.Cancelled {
+			status = "cancelled"
+		}
+	}
+	outcome.settle(logW, opts, status, -1, reason)
+}
+
+func consumeTrackedRequestOutcome(tracker *RequestTracker, id json.RawMessage, opts MCPProxyOpts) (TrackedRequestOutcome, bool) {
+	if opts.v3POST != nil {
+		return tracker.takeOwnedOutcome(id, opts.v3POST.registration)
+	}
 	if tracker == nil {
 		return TrackedRequestOutcome{}, true
 	}
@@ -123,6 +140,33 @@ func readMCPInputMessage(ctx context.Context, clientIn io.Reader, reader transpo
 	}
 }
 
+func (o MCPProxyOpts) finishV3HTTPAcknowledgement(ctx context.Context, logW io.Writer, effect *mcpV3Exchange, tracker *RequestTracker, id json.RawMessage, registration *requestRegistration) {
+	logMCPV3Error(logW, confirmMCPV3Effect(ctx, effect.token, true))
+	o.finishV3Send(ctx, logW, effect, true)
+	if pending, ok := tracker.takeOwnedOutcome(id, registration); ok {
+		pending.settle(logW, o, "forwarded", -1, "upstream_acknowledged")
+		// A later reply can no longer be matched to this call.
+		pending.warnMissingToolReply(logW)
+	}
+}
+
+func interruptBridgeHeldOutput(out io.Writer, grace time.Duration) func() {
+	deadline, ok := out.(interface{ SetWriteDeadline(time.Time) error })
+	if !ok {
+		return func() {}
+	}
+	done := make(chan struct{})
+	timer := time.AfterFunc(grace, func() {
+		defer close(done)
+		_ = deadline.SetWriteDeadline(time.Now())
+	})
+	return func() {
+		if !timer.Stop() {
+			<-done
+		}
+	}
+}
+
 // RunHTTPProxy bridges stdio (client) to an upstream HTTP MCP server with
 // bidirectional scanning. Reads JSON-RPC from clientIn, POSTs to upstreamURL,
 // scans responses via ForwardScanned, writes to clientOut.
@@ -142,10 +186,24 @@ func RunHTTPProxy(
 	// hide a parent death. This cannot close the earlier launcher-to-first-
 	// syscall race; that needs a harness-owned lifetime primitive.
 	startupParentWatch := parentWatchOpts{startPPID: os.Getppid()}
-	safeClientOut := &syncWriter{w: clientOut}
-	safeLogW := &syncWriter{w: logW}
+	wireClientOut := newMCPClientWriter(clientOut, opts)
+	safeLogW := &syncWriter{w: logW, receiptMetrics: opts.Metrics, bridgeWarning: &atomic.Bool{}}
+	defer safeLogW.flushReceiptFailures()
 	ctx, cancel, sessionExit := newSessionBoundContext(ctx, startupParentWatch, clientIn, safeLogW, opts.sessionExitForTest)
 	defer cancel()
+	defer opts.closeNativeInputOnStop(clientIn)()
+	ctx, cancelCapacity := context.WithCancelCause(ctx)
+	defer cancelCapacity(nil)
+	opts.onLocalV3ReplyFailure = func(err error) {
+		cancelCapacity(err)
+		if closer, ok := clientIn.(io.Closer); ok {
+			_ = closer.Close()
+		}
+	}
+	defer opts.nativeCapacity().OnStopAfter(opts.shutdownGrace(), func() {
+		cancelCapacity(ael.ErrCapacity)
+		interruptNativeOutput(clientOut)
+	})()
 
 	// Set transport for capture records if not already set by caller.
 	if opts.Transport == "" {
@@ -165,7 +223,7 @@ func RunHTTPProxy(
 	}
 	opts.TaintExternalSource = true
 
-	if gate, gateErr := evaluateMCPUpstreamGate(ctx, upstreamURL, opts); gateErr != nil {
+	if gate, gateErr := mcpStartupGate(ctx, upstreamURL, opts); gateErr != nil {
 		dropMCPDenial(opts, mcpStartupDenialAudit(mcpListenerContractEvalDenialAudit()), "startup")
 		return fmt.Errorf("contract upstream evaluation: %w", gateErr)
 	} else if gate.Verdict == config.ActionBlock {
@@ -186,12 +244,18 @@ func RunHTTPProxy(
 			return session.ErrCapacity
 		}
 		defer opts.Store.Delete(invocationKey)
+		opts.taskSubject = invocationKey
+		session.BindTaskSubject(rec, opts.taskSubject)
 	}
 	defer recordMCPBaselineSample(opts, rec)
 
 	httpClient := transport.NewHTTPClientWithDialer(upstreamURL, extraHeaders, opts.DialContext)
 	httpClient.ResponseKeyValidator = jsonrpc.ValidateMessageKeys
 	var upstreamMu sync.Mutex
+	opts = opts.withV3Session()
+	opts.WarnContext = ctx
+	safeClientOut := opts.localV3ReplyWriter(wireClientOut, safeLogW, nil)
+	defer opts.settleV3Session(ctx, safeLogW)
 
 	// Tool scanning baseline for this session. Clone the caller's ToolCfg
 	// with a fresh per-session baseline so drift detection is scoped to
@@ -243,14 +307,31 @@ func RunHTTPProxy(
 	fwdOpts.DeferResolverRuntime = resolverRuntime
 	killWatchCtx, stopKillWatch := context.WithCancel(ctx)
 	go watchDeferredKillSwitch(killWatchCtx, fwdOpts.KillSwitch, fwdOpts.deferManager())
-	defer func() {
+	capacityDeferralsDone := make(chan struct{})
+	go func() {
+		defer close(capacityDeferralsDone)
+		watchCapacityDeferrals(killWatchCtx, fwdOpts)
+	}()
+	var heldWork sync.WaitGroup
+	drainHeld := sync.OnceFunc(func() {
+		if fwdOpts.receiptEffects.enabled {
+			defer interruptBridgeHeldOutput(clientOut, fwdOpts.shutdownGrace())()
+			cancel()
+		}
 		stopKillWatch()
 		resolverRuntime.Cancel()
 		if manager := fwdOpts.deferManager(); manager != nil {
 			manager.ResolveAll(config.ActionBlock, deferred.SourceCancel)
 		}
 		resolverRuntime.Wait()
-	}()
+		<-capacityDeferralsDone
+		if fwdOpts.receiptEffects.enabled {
+			// A callback may still settle a receipt. For an output without
+			// write deadlines, shutdown waits until its write returns.
+			heldWork.Wait()
+		}
+	})
+	defer drainHeld()
 
 	bridgeHeaders := &mcpBridgeHeaders{client: httpClient, state: contractState, opts: fwdOpts, log: safeLogW}
 	bridgeHeaders.opts.ToolCfg = fwdToolCfg
@@ -260,8 +341,21 @@ func RunHTTPProxy(
 	var wg sync.WaitGroup
 	var getStreamOnce sync.Once
 	var lastScanErr error
+	var admission receipt.EmitOpts
+	finishWarnings := func() {}
+	var currentEgress *mcpEgressTracker
+	settleAdmission := func() {
+		currentEgress.close()
+		currentEgress = nil
+		finishWarnings()
+		admission.ReleaseNativeAdmission()
+	}
+	defer settleAdmission()
 
 	for {
+		settleAdmission()
+		finishWarnings = func() {}
+		admission = receipt.EmitOpts{}
 		msg, err := readMCPInputMessage(ctx, clientIn, clientReader)
 		if err != nil {
 			if errors.Is(err, io.EOF) || (sessionExit.inProgress() && (isSessionExitCloseErr(err) || errors.Is(err, context.Canceled))) {
@@ -280,6 +374,15 @@ func RunHTTPProxy(
 		// instead of re-parsing.
 		fwdOpts := fwdOpts // Each deferred closure retains this message's policy snapshot.
 		frame := ParseMCPFrame(msg)
+		var admissionErr error
+		admission, admissionErr = fwdOpts.admitNativeRequest(safeLogW)
+		if admissionErr != nil {
+			writeNativeAdmissionDenial(fwdOpts, safeLogW, safeClientOut, frame, admissionErr)
+			lastScanErr = admissionErr
+			break
+		}
+		fwdOpts.nativeAdmission = admission
+		fwdOpts.WarnContext, finishWarnings = fwdOpts.nativeWarningContext(fwdOpts.warnContext(), admission)
 		fwdOpts.validateToolHeaders = bridgeHeaders.version(msg) >= currentMCPVersion
 		if fwdOpts.validateToolHeaders {
 			fwdOpts.ToolCfg = fwdToolCfg
@@ -300,19 +403,19 @@ func RunHTTPProxy(
 				}
 				batchResp := refuseKillSwitchRequest(fwdOpts, safeLogW, frame, d)
 				if batchResp != nil {
-					if wErr := writeMCPInputDenial(fwdOpts, denialAudit, safeClientOut, batchResp); wErr != nil {
+					if wErr := writeMCPInputDenial(fwdOpts, denialAudit, safeClientOut, frame, batchResp); wErr != nil {
 						_, _ = fmt.Fprintf(safeLogW, "pipelock: failed to send kill switch response: %v\n", wErr)
 					}
 					continue
 				}
 				if d.IsNotification {
-					dropMCPDenial(fwdOpts, denialAudit, "input")
+					dropMCPInputNotification(fwdOpts, safeLogW, denialAudit, frame)
 					_, _ = fmt.Fprintf(safeLogW, "pipelock: kill switch dropped notification (source=%s)\n", d.Source)
 					continue
 				}
 				rpcID := frame.ID
 				resp := killswitch.ErrorResponse(rpcID, d.Message)
-				if wErr := writeMCPInputDenial(fwdOpts, denialAudit, safeClientOut, resp); wErr != nil {
+				if wErr := writeMCPInputDenial(fwdOpts, denialAudit, safeClientOut, frame, resp); wErr != nil {
 					_, _ = fmt.Fprintf(safeLogW, "pipelock: failed to send kill switch response: %v\n", wErr)
 				}
 				continue
@@ -321,6 +424,8 @@ func RunHTTPProxy(
 
 		// Input scanning - call ScanRequest and CheckRequest directly.
 		// The sequential (non-concurrent) architecture means no channel needed.
+		fwdOpts.egress = fwdOpts.beginEgress()
+		currentEgress = fwdOpts.egress
 		decision := scanHTTPInputDecision(msg, safeLogW, invocationKey, invocationKey, fwdOpts)
 		if decision.Synthetic != nil {
 			if err := deliverMCPSynthetic(decision.Synthetic, safeClientOut); err != nil {
@@ -350,11 +455,14 @@ func RunHTTPProxy(
 					ErrorMessage:   "pipelock: defer is disabled",
 				})
 				if !decision.Deferred.IsNotification {
-					_ = writeMCPInputDenial(fwdOpts, denialAudit, safeClientOut, resp)
+					_ = writeMCPInputDenial(fwdOpts, denialAudit, safeClientOut, frame, resp)
 				}
 				continue
 			}
 			deferredReq := decision.Deferred
+			v3Hold := fwdOpts.receiptEffects.enabled
+			var v3Release deferred.Release
+			var v3HeldEvidence receipt.EmitOpts
 			// gateBlock carries a release-time upstream gate denial from
 			// Prepare to Resolve for this hold.
 			var gateBlock *BlockedRequest
@@ -369,7 +477,21 @@ func RunHTTPProxy(
 			// block unrelated upstream work. OnceFunc also makes the manager's
 			// deferred cleanup safe after this early denial cleanup.
 			var finishDeniedRelease func()
-			holdErr := manager.Hold(deferred.HeldAction{
+			heldEgress := fwdOpts.egress
+			fwdOpts.egress = nil
+			currentEgress = nil
+			heldOpts, releaseHeld, holdErr := fwdOpts.splitDeferredAdmission()
+			heldOpts.egress = heldEgress
+			finishHeldAdmission := func() { heldEgress.close(); releaseHeld() }
+			if holdErr == nil && (heldOpts.nativeAdmission.NativeLease != nil || v3Hold) {
+				heldWork.Add(1)
+				release := finishHeldAdmission
+				finishHeldAdmission = func() {
+					defer heldWork.Done()
+					release()
+				}
+			}
+			heldAction := deferred.HeldAction{
 				DeferID:       deferredReq.DeferID,
 				ActionID:      deferredReq.DeferID,
 				ShardIndex:    deferredReq.ShardIndex,
@@ -387,7 +509,7 @@ func RunHTTPProxy(
 					SessionIDOriginal: deferredReq.SessionIDOriginal,
 				},
 				BeforeAllow: func() (func(), bool) {
-					return deferredReleasePrecheck(fwdOpts, deferredGeneration)
+					return deferredReleasePrecheck(heldOpts, deferredGeneration)
 				},
 				// Prepare settles the final decision before the manager
 				// journals it, so the journal and the receipt agree. On an
@@ -410,7 +532,7 @@ func RunHTTPProxy(
 					// applies before SendMessage; the upstream may have been
 					// locked while the call was held.
 					if res.FinalDecision == config.ActionAllow {
-						gate, gateErr := evaluateMCPUpstreamGate(ctx, upstreamURL, fwdOpts)
+						gate, gateErr := evaluateMCPUpstreamGate(ctx, upstreamURL, heldOpts)
 						switch {
 						case gateErr != nil:
 							gateAudit = mcpListenerContractEvalDenialAudit()
@@ -430,6 +552,10 @@ func RunHTTPProxy(
 							res.ResolutionSource = deferred.SourceUpstreamContract
 							res.Reason = deferredUpstreamContractReason
 						}
+					}
+					if res.FinalDecision == config.ActionAllow && !heldEgress.admit(ctx, true) {
+						res.FinalDecision = config.ActionBlock
+						res.Reason = mcpReceiptEmissionReason
 					}
 					if res.FinalDecision != config.ActionAllow {
 						return res, nil
@@ -461,29 +587,59 @@ func RunHTTPProxy(
 					// first so no wait for another send sits between the
 					// kill-switch claim and SendMessage; see
 					// claimDeferredRelease for the ordering argument.
-					prepared, finish := lockAndClaimDeferredRelease(&upstreamMu, fwdOpts, deferredGeneration, res)
+					prepared := res
+					var finish func()
+					if v3Hold {
+						// The HTTP client synchronizes its own session state.
+						// No round trip may hold up a committed parent's children.
+						var claimed bool
+						finish, claimed = claimDeferredRelease(heldOpts, deferredGeneration)
+						if !claimed {
+							markDeferredKillSwitch(&prepared)
+						}
+					} else {
+						prepared, finish = lockAndClaimDeferredRelease(&upstreamMu, heldOpts, deferredGeneration, res)
+					}
+					if block, reason := deferredDefinitionRefusal(heldOpts, deferredReq.authorityFrame, &prepared, safeLogW); block != nil {
+						gateBlock, gateAudit = block, reason
+					}
+					if prepared.FinalDecision == config.ActionAllow {
+						if reason := mcpTaskReleaseRefusal(fwdOpts, deferredReq.authorityFrame, deferredReq.taskTaint, false); reason != "" {
+							prepared.FinalDecision = config.ActionBlock
+							prepared.Reason = reason
+							gateAudit = mcpTaintDenialAudit()
+							gateBlock = &BlockedRequest{ID: deferredReq.ID, ErrorCode: -32002, ErrorMessage: "pipelock: " + reason}
+						}
+					}
 					if finish != nil {
 						finish = sync.OnceFunc(finish)
 						finishDeniedRelease = finish
 					}
-					prepared = receiptSettle.probeAllow(fwdOpts, prepared)
+					if !v3Hold {
+						prepared = receiptSettle.probeAllow(heldOpts, prepared)
+					}
 					return prepared, finish
 				},
 				// The release receipt is written while the journal shows the
 				// release as pending: the allow first, then a corrective block
 				// if the journal cannot record the allow as final.
 				AfterJournal: func(res deferred.Resolution) error {
-					return receiptSettle.commitAllow(fwdOpts, safeLogW, res)
+					return receiptSettle.commitRelease(heldOpts, safeLogW, res)
 				},
-				Resolve: func(res deferred.Resolution) {
-					denialOpts := fwdOpts
+				ResolveWithReleaseRefusal: func(res deferred.Resolution, refuse func(string) deferred.Resolution) {
+					defer finishHeldAdmission()
+					denialOpts := heldOpts
 					denialOpts.denialTerminal = &terminalSlot
 					denialAudit := mcpDeferredDenialAudit(res)
 					if gateBlock != nil {
 						denialAudit = gateAudit
 					}
 					authorityDenied := res.ResolutionSource == deferred.SourceAuthority
-					if emitErr := receiptSettle.ensure(fwdOpts, safeLogW, res); emitErr != nil {
+					var emitErr error
+					if !v3Hold {
+						emitErr = receiptSettle.ensure(heldOpts, safeLogW, res)
+					}
+					if emitErr != nil {
 						if finishDeniedRelease != nil {
 							finishDeniedRelease()
 						}
@@ -494,7 +650,7 @@ func RunHTTPProxy(
 							dropMCPDenial(denialOpts, denialAudit, "input")
 						}
 						if !deferredReq.IsNotification {
-							_ = writeMCPInputDenial(denialOpts, denialAudit, safeClientOut, blockRequestResponse(BlockedRequest{
+							_ = writeMCPInputDenial(denialOpts, denialAudit, safeClientOut, deferredReq.authorityFrame, blockRequestResponse(BlockedRequest{
 								ID:           deferredReq.ID,
 								ErrorCode:    -32007,
 								ErrorMessage: "pipelock: receipt emission failed",
@@ -504,48 +660,203 @@ func RunHTTPProxy(
 					}
 					switch res.FinalDecision {
 					case config.ActionAllow:
-						// upstreamMu is held by Prepare's release claim.
-						if isRequest(deferredReq.ForwardMessage) {
-							tracker.TrackRequest(deferredReq.ID, deferredReq.Method)
+						releaseOutcome := receiptSettle.release
+						releaseOutcome.Method = res.Method
+						var readyToCorrelate atomic.Bool
+						if v3Hold {
+							releaseOutcome.readyToCorrelate = &readyToCorrelate
 						}
-						respReader, sendErr := httpClient.SendMessageWithOptions(ctx, deferredReq.ForwardMessage, transport.HTTPMessageOptions{Headers: releaseHeaders})
-						if sendErr != nil {
-							errResp := upstreamErrorResponse(deferredReq.ID, fmt.Errorf("upstream HTTP request failed"))
-							if !deferredReq.IsNotification {
-								_ = safeClientOut.WriteMessage(errResp)
+						var registration *requestRegistration
+						if isTrackableRequest(deferredReq.ForwardMessage, deferredReq.ID) {
+							releaseOutcome.Receipt = releaseOutcome.Receipt.InheritAdmission(heldOpts.nativeAdmission)
+							var trackErr error
+							registration, trackErr = trackMCPAdmittedOutcome(safeLogW, heldOpts, tracker, deferredReq.ID, releaseOutcome, v3Hold)
+							if trackErr != nil {
+								refuse("request_tracking_failed")
+								if finishDeniedRelease != nil {
+									finishDeniedRelease()
+								}
+								writeNativeAdmissionDenial(heldOpts, safeLogW, safeClientOut, deferredReq.authorityFrame, trackErr)
+								return
 							}
-							emitTrackedTerminalOutcome(safeLogW, tracker, deferredReq.ID, errResp, "upstream_error", fwdOpts)
+						}
+						awaitingReply := false
+						defer func() {
+							if awaitingReply {
+								return
+							}
+							if pending, ok := tracker.takeOwnedOutcome(deferredReq.ID, registration); ok {
+								pending.settle(safeLogW, heldOpts, "incomplete", -1, "upstream_no_response")
+								pending.warnMissingToolReply(safeLogW)
+							}
+						}()
+						if reason := mcpTaskReleaseRefusal(heldOpts, deferredReq.authorityFrame, deferredReq.taskTaint, false); reason != "" {
+							if pending, ok := tracker.takeOwnedOutcome(deferredReq.ID, registration); ok {
+								receiptSettle.release = pending
+							}
+							refuse(reason)
+							if finishDeniedRelease != nil {
+								finishDeniedRelease()
+							}
+							if deferredReq.IsNotification {
+								dropMCPDenial(denialOpts, mcpTaintDenialAudit(), "input")
+							} else {
+								_ = writeMCPInputDenial(denialOpts, mcpTaintDenialAudit(), safeClientOut, deferredReq.authorityFrame, blockRequestResponse(BlockedRequest{
+									ID: deferredReq.ID, ErrorCode: -32002, ErrorMessage: "pipelock: " + reason,
+								}))
+							}
 							return
 						}
-						respReader = fwdOpts.withResponseTimeout(respReader)
-						foundInjection, scanErr := ForwardScanned(respReader, safeClientOut, safeLogW, tracker, fwdOpts)
-						if errors.Is(scanErr, transport.ErrResponseTimeout) {
+						releaseCtx := heldOpts.warnContext()
+						releaseOpts := heldOpts
+						messageOpts := transport.HTTPMessageOptions{Headers: releaseHeaders, OnAuthRefusal: logAuthRefusal(safeLogW)}
+						var exchange *mcpV3Exchange
+						// localReply links a held call's local error reply to its
+						// upstream send, as the non-held path does.
+						localReply := safeClientOut
+						var wrote func() bool
+						var roundTripConfirmed bool
+						messageOpts.ObserveRoundTrip = func(err error) { roundTripConfirmed = err == nil }
+						if v3Hold {
+							var admitErr error
+							exchange, admitErr = heldOpts.admitV3HeldSend(releaseCtx, v3HeldEvidence, v3Release)
+							releaseCtx, wrote = observeMCPHTTPWrite(releaseCtx)
+							releaseErr := errors.Join(admitErr, releaseCtx.Err(), v3Release.ApprovalContext.Err())
+							if releaseErr == nil {
+								releaseErr = heldOpts.commitV3HeldSend(releaseCtx, exchange, v3Release, &readyToCorrelate)
+							}
+							if releaseErr == nil {
+								localReply = heldOpts.localV3ReplyWriter(wireClientOut, safeLogW, exchange)
+							}
+							if releaseErr != nil {
+								tracker.removeOwnedOutcome(deferredReq.ID, registration)
+								if admitErr == nil {
+									heldOpts.refuseV3HeldIntent(releaseCtx, exchange, v3Release)
+								}
+								finishDeniedRelease()
+								logMCPV3Error(safeLogW, admitErr)
+								if deferredReq.IsNotification {
+									dropMCPDenial(denialOpts, mcpReceiptMcpInputDenialAudit(), "input")
+								} else {
+									br := mcpV3HeldSendDenial(deferredReq.authorityFrame, v3HeldEvidence, exchange, releaseErr)
+									inputMCPDenial(denialOpts, mcpReceiptMcpInputDenialAudit(), &br)
+									_ = deliverMCPInputResult(denialOpts, br, heldOpts.v3SendDenialWriter(wireClientOut, safeLogW, br))
+								}
+								return
+							}
+						}
+						releaseCtx, evidenceWritten := heldEgress.httpContext(releaseCtx)
+						respReader, sendErr := httpClient.SendMessageWithOptions(releaseCtx, deferredReq.ForwardMessage, messageOpts)
+						if evidenceWritten != nil {
+							heldEgress.finish(true, roundTripConfirmed && evidenceWritten())
+						}
+						if v3Hold {
+							heldOpts.confirmV3HeldSend(releaseCtx, safeLogW, exchange, roundTripConfirmed && wrote())
+							releaseOpts = releaseOpts.withV3POST(exchange, registration)
+							if sendErr != nil || deferredReq.IsNotification {
+								heldOpts.unbindV3Send(exchange)
+							} else {
+								defer func() {
+									if !awaitingReply {
+										heldOpts.unbindV3Send(exchange)
+									}
+								}()
+							}
+						}
+						if sendErr != nil {
+							if errors.Is(context.Cause(releaseCtx), ael.ErrCapacity) {
+								settleBridgeCapacityOutcome(releaseCtx, safeLogW, tracker, deferredReq.ID, releaseOpts, releaseOutcome)
+								return
+							}
+							pending, tracked := tracker.takeOwnedOutcome(deferredReq.ID, registration)
+							if tracked {
+								releaseOutcome = pending
+							}
+							releaseOutcome.settle(safeLogW, heldOpts, "error", -1, mcpUpstreamWriteFailed)
+							if !v3Hold {
+								refuse(mcpUpstreamWriteFailed)
+							}
+							if finishDeniedRelease != nil {
+								finishDeniedRelease()
+							}
+							logUpstreamSendError(safeLogW, sendErr)
+							waitForWarning := func() {}
+							if tracked {
+								waitForWarning = pending.startMissingToolReply(safeLogW)
+							}
+							if !deferredReq.IsNotification {
+								_ = localReply.WriteMessage(upstreamErrorResponse(deferredReq.ID, upstreamRequestError(sendErr)))
+							}
+							waitForWarning()
+							return
+						}
+						if transport.IsStreamingResponse(respReader) {
+							releaseOpts = releaseOpts.withNativePOSTStream(tracker, deferredReq.ID, registration)
+						}
+						acknowledged := transport.IsHTTPAcknowledgement(respReader)
+						if v3Hold && acknowledged && registration != nil {
+							heldOpts.finishV3HTTPAcknowledgement(releaseCtx, safeLogW, exchange, tracker, deferredReq.ID, registration)
+						}
+						respReader = releaseOpts.withResponseTimeout(respReader)
+						// ForwardScanned selects the v3 reply writer after correlating
+						// the response. Give it the raw serialized sink so exactly one
+						// exchange admits and settles delivery.
+						responseOutput := safeClientOut
+						if v3Hold {
+							responseOutput = wireClientOut
+						}
+						foundInjection, scanErr := ForwardScanned(respReader, responseOutput, safeLogW, tracker, releaseOpts)
+						if errors.Is(scanErr, ael.ErrCapacity) || errors.Is(context.Cause(releaseCtx), ael.ErrCapacity) {
+							settleBridgeCapacityOutcome(releaseCtx, safeLogW, tracker, deferredReq.ID, releaseOpts, releaseOutcome)
+						} else if errors.Is(scanErr, transport.ErrResponseTimeout) {
+							if deferredReq.IsNotification {
+								releaseOutcome.settle(safeLogW, releaseOpts, "error", -1, "response_timeout")
+							}
 							emitRequestScopedTimeout(
 								respReader,
-								safeClientOut,
+								localReply,
 								safeLogW,
 								tracker,
-								deferredReq.ID,
+								MCPFrame{ID: deferredReq.ID, Method: deferredReq.Method},
 								"pipelock: upstream response timeout on deferred request; failed request closed",
-								fwdOpts,
+								releaseOpts,
 							)
 						} else if scanErr != nil {
 							_, _ = fmt.Fprintf(safeLogW, "pipelock: scan error: %v\n", scanErr)
 							// Only an unanswered request gets a terminal error. A stream
 							// can fail after its response already consumed the ID.
-							if outcome, pending := consumeTrackedRequestOutcome(tracker, deferredReq.ID); pending {
+							if deferredReq.IsNotification {
+								settleBridgeNotificationScanError(releaseCtx, safeLogW, releaseOpts, releaseOutcome, scanErr)
+							} else if outcome, pending := tracker.takeOwnedOutcome(deferredReq.ID, registration); pending {
+								waitForWarning := outcome.startMissingToolReply(safeLogW)
 								errResp := upstreamErrorResponse(deferredReq.ID, fmt.Errorf("upstream HTTP response failed"))
-								if !deferredReq.IsNotification {
-									_ = safeClientOut.WriteMessage(errResp)
+								_ = localReply.WriteMessage(errResp)
+								status, reason, size := "error", "scan_error", int64(len(errResp))
+								streamReason := httpstream.Reason(releaseCtx, scanErr)
+								switch {
+								case streamReason == httpstream.Cancelled:
+									status, reason, size = "cancelled", streamReason, -1
+								case errors.Is(scanErr, transport.ErrIncompleteResponse):
+									status, reason, size = "incomplete", streamReason, -1
 								}
-								emitMCPOutcomeReceipt(fwdOpts.receiptEmitter(), fwdOpts.v2ReceiptEmitter(), fwdOpts.ReceiptGroup, safeLogW, outcome.Receipt, "error", int64(len(errResp)), "scan_error", fwdOpts.requireReceipts())
+								outcome.settle(safeLogW, releaseOpts, status, size, reason)
+								waitForWarning()
 							}
-						} else if !foundInjection {
-							baselineIdentity := deferredReq.BaselineIdentity
-							if baselineIdentity == "" {
-								baselineIdentity = mcpFrameBaselineIdentity(ParseMCPFrame(deferredReq.ForwardMessage))
+						} else {
+							if deferredReq.IsNotification {
+								releaseOutcome.settle(safeLogW, releaseOpts, "forwarded", -1, "notification_forwarded")
 							}
-							commitMCPToolCall(baselineMetricsRecorder(fwdOpts, rec), baselineIdentity)
+							if !foundInjection {
+								awaitingReply = !v3Hold && registration != nil && acknowledged
+								if awaitingReply && tracker.markToolAcknowledged(deferredReq.ID, registration) {
+									logMissingToolReply(safeLogW)
+								}
+								baselineIdentity := deferredReq.BaselineIdentity
+								if baselineIdentity == "" {
+									baselineIdentity = mcpFrameBaselineIdentity(ParseMCPFrame(deferredReq.ForwardMessage))
+								}
+								commitMCPToolCall(baselineMetricsRecorder(fwdOpts, rec), baselineIdentity)
+							}
 						}
 					default:
 						if finishDeniedRelease != nil {
@@ -560,18 +871,18 @@ func RunHTTPProxy(
 						}
 						if !deferredReq.IsNotification {
 							if authorityDenied {
-								_ = writeMCPInputDenial(denialOpts, denialAudit, safeClientOut, blockRequestResponse(*authorityBlockedRequest(deferredReq.authorityFrame)))
+								_ = writeMCPInputDenial(denialOpts, denialAudit, safeClientOut, deferredReq.authorityFrame, blockRequestResponse(*authorityBlockedRequest(deferredReq.authorityFrame)))
 								return
 							}
 							if gateBlock != nil {
-								_ = writeMCPInputDenial(denialOpts, denialAudit, safeClientOut, blockRequestResponse(*gateBlock))
+								_ = writeMCPInputDenial(denialOpts, denialAudit, safeClientOut, deferredReq.authorityFrame, blockRequestResponse(*gateBlock))
 								return
 							}
 							if res.ResolutionSource == deferred.SourceKillSwitch {
-								_ = writeMCPInputDenial(denialOpts, denialAudit, safeClientOut, killswitch.ErrorResponse(deferredReq.ID, deferredKillSwitchMessage(fwdOpts)))
+								_ = writeMCPInputDenial(denialOpts, denialAudit, safeClientOut, deferredReq.authorityFrame, killswitch.ErrorResponse(deferredReq.ID, deferredKillSwitchMessage(fwdOpts)))
 								return
 							}
-							_ = writeMCPInputDenial(denialOpts, denialAudit, safeClientOut, blockRequestResponse(BlockedRequest{
+							_ = writeMCPInputDenial(denialOpts, denialAudit, safeClientOut, deferredReq.authorityFrame, blockRequestResponse(BlockedRequest{
 								ID:           deferredReq.ID,
 								ErrorCode:    -32002,
 								ErrorMessage: "pipelock: deferred action denied",
@@ -579,8 +890,24 @@ func RunHTTPProxy(
 						}
 					}
 				},
-			})
+			}
+			if v3Hold {
+				v3HeldEvidence = heldOpts.setupV3Hold(&heldAction, decision.v3Evidence)
+				resolve := heldAction.ResolveWithReleaseRefusal
+				heldAction.ResolveWithReleaseRefusal = nil
+				heldAction.ResolveReceipt = func(res deferred.Resolution, release deferred.Release) {
+					v3Release = release
+					resolve(res, func(reason string) deferred.Resolution { return release.Refuse(reason, nil) })
+				}
+			}
+			if holdErr == nil {
+				holdErr = manager.HoldContext(heldOpts.warnContext(), heldAction)
+			}
+			if holdErr == nil && heldOpts.nativeAdmission.NativeLease.Stopping() {
+				_ = manager.Resolve(deferredReq.DeferID, config.ActionBlock, deferred.SourceCancel)
+			}
 			if holdErr != nil {
+				finishHeldAdmission()
 				errorMessage, emitErr := emitHoldFailureResolution(fwdOpts, safeLogW, holdErr, holdFailureResolution{
 					DeferID:       deferredReq.DeferID,
 					ShardIndex:    deferredReq.ShardIndex,
@@ -600,7 +927,7 @@ func RunHTTPProxy(
 					dropMCPDenial(fwdOpts, denialAudit, "input")
 				}
 				if !deferredReq.IsNotification {
-					_ = writeMCPInputDenial(fwdOpts, denialAudit, safeClientOut, blockRequestResponse(BlockedRequest{
+					_ = writeMCPInputDenial(fwdOpts, denialAudit, safeClientOut, deferredReq.authorityFrame, blockRequestResponse(BlockedRequest{
 						ID:           deferredReq.ID,
 						ErrorCode:    -32002,
 						ErrorMessage: errorMessage,
@@ -612,36 +939,26 @@ func RunHTTPProxy(
 			continue
 		}
 
-		// Track request ID before sending to upstream for confused deputy protection.
-		// Only track requests (have "method"), not client responses to
-		// server-initiated calls, to prevent tracker pollution.
-		if isRequest(msg) {
-			if decision.Outcome.Receipt.ActionID != "" {
-				outcome := decision.Outcome
-				outcome.Method = frame.Method
-				tracker.TrackOutcome(frame.ID, outcome)
-			} else {
-				tracker.TrackRequest(frame.ID, frame.Method)
-			}
-		}
-
-		if gate, gateErr := evaluateMCPUpstreamGate(ctx, upstreamURL, opts); gateErr != nil {
+		if gate, gateErr := evaluateMCPUpstreamGate(ctx, upstreamURL, fwdOpts); gateErr != nil {
+			outcome := decision.Outcome
 			denialAudit = mcpListenerContractEvalDenialAudit()
 			_, _ = fmt.Fprintf(safeLogW, "pipelock: contract upstream evaluation failed: %v\n", gateErr)
 			// Notifications have no id; JSON-RPC forbids responses to
 			// them. Mirror the kill-switch and input-scan paths above.
 			if isRPCNotification(frame.ID) {
-				dropMCPDenial(fwdOpts, denialAudit, "input")
-				emitContractRefusedOutcome(safeLogW, decision.Outcome, mcpContractGateOutput{}, mcpContractEvaluationFailedReason, 0, fwdOpts)
+				dropMCPInputNotification(fwdOpts, safeLogW, denialAudit, frame)
+				warnTransportAdmission(safeLogW, fwdOpts, decision.admission, mcpContractEvaluationFailedReason)
+				emitContractRefusedOutcome(safeLogW, outcome, mcpContractGateOutput{}, mcpContractEvaluationFailedReason, 0, fwdOpts)
 				continue
 			}
 			errResp := blockRequestResponse(mcpContractBlockRequest(frame.ID, mcpContractGateOutput{}, "pipelock: contract upstream evaluation failed"))
-			if wErr := writeMCPInputDenial(fwdOpts, denialAudit, safeClientOut, errResp); wErr != nil {
+			if wErr := writeMCPInputDenial(fwdOpts, denialAudit, safeClientOut, frame, errResp); wErr != nil {
 				_, _ = fmt.Fprintf(safeLogW, "pipelock: failed to send contract response: %v\n", wErr)
 			}
-			emitTrackedContractRefusedOutcome(safeLogW, tracker, frame.ID, mcpContractGateOutput{}, mcpContractEvaluationFailedReason, errResp, fwdOpts)
+			emitContractRefusedOutcome(safeLogW, outcome, mcpContractGateOutput{}, mcpContractEvaluationFailedReason, int64(len(errResp)), fwdOpts)
 			continue
 		} else if gate.Verdict == config.ActionBlock {
+			outcome := decision.Outcome
 			denialAudit = mcpUpstreamGateDenialAudit(gate)
 			if gate.WinningSource == contractruntime.WinningSourceScanner {
 				_, _ = fmt.Fprintf(safeLogW, "pipelock: upstream scanner denied: %s\n", gate.Reason)
@@ -649,46 +966,61 @@ func RunHTTPProxy(
 				_, _ = fmt.Fprintf(safeLogW, "pipelock: contract upstream denied: %s\n", gate.Reason)
 			}
 			if isRPCNotification(frame.ID) {
-				dropMCPDenial(fwdOpts, denialAudit, "input")
-				emitContractRefusedOutcome(safeLogW, decision.Outcome, gate, mcpContractDeniedReason, 0, fwdOpts)
+				dropMCPInputNotification(fwdOpts, safeLogW, denialAudit, frame)
+				warnTransportAdmission(safeLogW, fwdOpts, decision.admission, mcpContractDeniedReason)
+				emitContractRefusedOutcome(safeLogW, outcome, gate, mcpContractDeniedReason, 0, fwdOpts)
 				continue
 			}
 			errResp := blockRequestResponse(mcpContractBlockRequest(frame.ID, gate, "pipelock: upstream URL blocked by live-lock contract"))
-			if wErr := writeMCPInputDenial(fwdOpts, denialAudit, safeClientOut, errResp); wErr != nil {
+			if wErr := writeMCPInputDenial(fwdOpts, denialAudit, safeClientOut, frame, errResp); wErr != nil {
 				_, _ = fmt.Fprintf(safeLogW, "pipelock: failed to send contract response: %v\n", wErr)
 			}
-			emitTrackedContractRefusedOutcome(safeLogW, tracker, frame.ID, gate, mcpContractDeniedReason, errResp, fwdOpts)
+			emitContractRefusedOutcome(safeLogW, outcome, gate, mcpContractDeniedReason, int64(len(errResp)), fwdOpts)
 			continue
 		}
 
 		requestHeaders, headerErr := bridgeHeaders.prepare(ctx, decision.ForwardMessage)
 		if headerErr != nil {
+			outcome := decision.Outcome
 			_, _ = fmt.Fprintf(safeLogW, "pipelock: header contract refused: %q\n", headerErr.Error())
 			denialAudit, message, reason := bridgeHeaderRefusal(headerErr)
 			// Notifications are never tracked: close their intent from the input
 			// decision, as the upstream gate above does.
 			if isRPCNotification(frame.ID) {
-				dropMCPDenial(fwdOpts, denialAudit, "input")
-				emitBridgeHeaderContractRefusal(safeLogW, decision.Outcome, reason, fwdOpts)
+				dropMCPInputNotification(fwdOpts, safeLogW, denialAudit, frame)
+				warnTransportAdmission(safeLogW, fwdOpts, decision.admission, reason)
+				emitBridgeHeaderContractRefusal(safeLogW, outcome, reason, fwdOpts)
 				continue
 			}
 			response := blockRequestResponse(BlockedRequest{ID: frame.ID, ErrorCode: -32020, ErrorMessage: message})
-			_ = writeMCPInputDenial(fwdOpts, denialAudit, safeClientOut, response)
-			outcome, ok := consumeTrackedRequestOutcome(tracker, frame.ID)
-			if ok {
-				emitBridgeHeaderContractRefusal(safeLogW, outcome, reason, fwdOpts)
-			}
+			_ = writeMCPInputDenial(fwdOpts, denialAudit, safeClientOut, frame, response)
+			emitBridgeHeaderContractRefusal(safeLogW, outcome, reason, fwdOpts)
 			continue
 		}
 
+		var effect *mcpV3Exchange
+		var admitErr error
+		if !fwdOpts.egress.admit(ctx, true) {
+			admitErr = ErrReceiptRequired
+		} else {
+			effect, admitErr = fwdOpts.startV3Send(ctx, frame, decision.v3Evidence)
+		}
+		if admitErr != nil {
+			settleWithheldAdmission(safeLogW, fwdOpts, decision.admission)
+			decision.Outcome.settle(safeLogW, fwdOpts, "blocked", -1, "receipt_admission_failed")
+			logMCPV3Error(safeLogW, admitErr)
+			_ = fwdOpts.writeV3SendDenial(safeLogW, wireClientOut, frame, effect, admitErr)
+			continue
+		}
 		unlockInventory := func() {}
 		if frame.Method == "tools/list" {
 			if lockErr := contractState.contractMu.Lock(ctx); lockErr != nil {
+				fwdOpts.finishV3Send(ctx, safeLogW, effect, false)
 				// Only cancellation fails this wait. Close the request's
 				// tracked outcome and leave through the shared shutdown path,
 				// which settles other pending outcomes and ends the session.
 				_, _ = fmt.Fprintf(safeLogW, "pipelock: inventory lock not acquired: %v\n", lockErr)
-				emitTrackedIncompleteOutcome(safeLogW, tracker, frame.ID, "upstream_closed", fwdOpts)
+				decision.Outcome.settle(safeLogW, fwdOpts, "incomplete", -1, "inventory_wait_ended")
 				lastScanErr = lockErr
 				break
 			}
@@ -703,68 +1035,222 @@ func RunHTTPProxy(
 				}
 			})
 		}
+		attempted := false
+		var registration *requestRegistration
 		// POST to upstream.
+		awaitReply := isTrackableRequest(decision.ForwardMessage, frame.ID)
+		sendCtx := ctx
+		messageOpts := transport.HTTPMessageOptions{Headers: requestHeaders, OnAuthRefusal: logAuthRefusal(safeLogW)}
+		var roundTripConfirmed bool
+		var wroteOneWay func() bool
+		messageOpts.ObserveRoundTrip = func(err error) { roundTripConfirmed = err == nil }
+		if effect != nil && !awaitReply {
+			sendCtx, wroteOneWay = observeMCPHTTPWrite(ctx)
+		}
+		var taskRefusal string
+		var trackingErr error
 		respReader, err := func() (transport.MessageReader, error) {
 			upstreamMu.Lock()
 			defer upstreamMu.Unlock()
-			return httpClient.SendMessageWithOptions(ctx, decision.ForwardMessage, transport.HTTPMessageOptions{Headers: requestHeaders})
+			if effect != nil && ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			taskRefusal = mcpTaskReleaseRefusal(fwdOpts, decision.taskFrame, decision.taskTaint, false)
+			if taskRefusal != "" {
+				return nil, nil
+			}
+			if awaitReply {
+				decision.Outcome.Method = frame.Method
+				decision.Outcome.firstToolListPage = frame.isFirstToolListPage()
+				decision.Outcome.Receipt = decision.Outcome.Receipt.InheritAdmission(admission)
+				registration, trackingErr = trackMCPAdmittedOutcome(safeLogW, fwdOpts, tracker, frame.ID, decision.Outcome, effect != nil)
+				if trackingErr != nil {
+					return nil, nil
+				}
+				taskRefusal = mcpTaskReleaseRefusal(fwdOpts, decision.taskFrame, decision.taskTaint, false)
+				if taskRefusal != "" {
+					tracker.removeOwnedOutcome(frame.ID, registration)
+					return nil, nil
+				}
+				if bindErr := fwdOpts.bindV3Send(effect); bindErr != nil {
+					tracker.removeOwnedOutcome(frame.ID, registration)
+					trackingErr = bindErr
+					return nil, nil
+				}
+			}
+			attempted = true
+			sendCtx, evidenceWritten := fwdOpts.egress.httpContext(sendCtx)
+			reader, sendErr := httpClient.SendMessageWithOptions(sendCtx, decision.ForwardMessage, messageOpts)
+			if evidenceWritten != nil {
+				fwdOpts.egress.finish(true, roundTripConfirmed && evidenceWritten())
+			}
+			return reader, sendErr
 		}()
+		switch {
+		case !attempted:
+			fwdOpts.finishV3Send(ctx, safeLogW, effect, false)
+		case wroteOneWay != nil:
+			logMCPV3Error(safeLogW, confirmMCPV3Effect(ctx, effect.token, roundTripConfirmed && wroteOneWay()))
+		case err != nil:
+			fwdOpts.finishV3Send(ctx, safeLogW, effect, true)
+		}
+		if trackingErr != nil {
+			unlockInventory()
+			decision.Outcome.settle(safeLogW, fwdOpts, mcpOutcomeStatusBlocked, -1, "request_tracking_failed")
+			writeNativeAdmissionDenial(fwdOpts, safeLogW, safeClientOut, frame, trackingErr)
+			continue
+		}
+		if taskRefusal != "" {
+			unlockInventory()
+			denialAudit := mcpTaintDenialAudit()
+			outcome := decision.Outcome
+			var errResp []byte
+			if isRPCNotification(frame.ID) {
+				dropMCPInputNotification(fwdOpts, safeLogW, denialAudit, frame)
+			} else {
+				block := BlockedRequest{ID: frame.ID, ErrorCode: -32002, ErrorMessage: "pipelock: " + taskRefusal}
+				errResp = blockRequestResponse(block)
+				if wErr := writeMCPInputDenial(fwdOpts, denialAudit, safeClientOut, frame, errResp); wErr != nil {
+					_, _ = fmt.Fprintf(safeLogW, "pipelock: failed to send task refusal: %v\n", wErr)
+				}
+			}
+			reason := decision.taskTaint.recordTaskReleaseRefusal(taskRefusal)
+			outcome.Receipt.Layer = mcpReceiptLayerTaint
+			outcome.Receipt.TaintDecision = config.ActionBlock
+			outcome.Receipt.TaintDecisionReason = reason
+			outcome.settle(safeLogW, fwdOpts, mcpOutcomeStatusBlocked, int64(len(errResp)), reason)
+			continue
+		}
 		if err != nil {
 			unlockInventory()
+			if errors.Is(context.Cause(ctx), ael.ErrCapacity) {
+				recordTransportAdmissionResult(safeLogW, fwdOpts, decision.admission, "cancelled", nativeCapacityReason)
+				settleBridgeCapacityOutcome(ctx, safeLogW, tracker, frame.ID, fwdOpts, decision.Outcome)
+				break
+			}
 			// SendMessage returns context cancellation/deadline errors as-is
 			// and sanitizes upstream request failures/status errors so raw
 			// upstream bytes cannot cross this logging boundary.
-			_, _ = fmt.Fprintf(safeLogW, "pipelock: upstream error: %v\n", err)
-			// A notification has no ID to answer, so a failure on one gets no
-			// client reply; an error response with a null ID is a reply the
-			// client never asked for. Notifications are never tracked, so an
-			// intent receipt is closed from the input decision directly.
-			if isRPCNotification(frame.ID) {
+			logUpstreamSendError(safeLogW, err)
+			warnTransportAdmission(safeLogW, fwdOpts, decision.admission, "upstream_error")
+			// One-way messages are never tracked and receive no JSON-RPC reply.
+			// Close any legacy intent from the input decision directly.
+			if !awaitReply {
 				if decision.Outcome.Receipt.ActionID != "" {
-					emitMCPOutcomeReceipt(fwdOpts.receiptEmitter(), fwdOpts.v2ReceiptEmitter(), fwdOpts.ReceiptGroup, safeLogW, decision.Outcome.Receipt, "error", -1, "upstream_error", fwdOpts.requireReceipts())
+					decision.Outcome.settle(safeLogW, fwdOpts, "error", -1, "upstream_error")
 				}
 				continue
+			}
+			// A failed POST can have reached the service even when this
+			// request reused a pending ID and has no registration of its own.
+			waitForWarning := func() {}
+			if attempted && !fwdOpts.auditsReplyFailure() {
+				waitForWarning = decision.Outcome.startMissingToolReply(safeLogW)
 			}
 			// Send sanitized error to client - don't include upstream body content
 			// which could contain prompt injection payloads.
 			rpcID := frame.ID
-			errResp := upstreamErrorResponse(rpcID, fmt.Errorf("upstream HTTP request failed"))
-			if wErr := safeClientOut.WriteMessage(errResp); wErr != nil {
-				_, _ = fmt.Fprintf(safeLogW, "pipelock: failed to send error response: %v\n", wErr)
+			errResp := upstreamErrorResponse(rpcID, upstreamRequestError(err))
+			size := int64(len(errResp))
+			var writeErr error
+			if fwdOpts.receiptEffects.enabled {
+				reply := fwdOpts.localV3ReplyWriter(wireClientOut, safeLogW, effect)
+				writeErr = writeMCPDenial(fwdOpts, mcpResponseInspectionBlockAudit("upstream_error"), reply, errResp)
+				if writeErr != nil {
+					size = -1
+				}
+			} else {
+				writeErr = wireClientOut.WriteMessage(errResp)
 			}
-			emitTrackedTerminalOutcome(safeLogW, tracker, frame.ID, errResp, "upstream_error", fwdOpts)
+			// Keep the ID owned until its error is written, so an approved
+			// held call can't reuse it first.
+			outcome := decision.Outcome
+			if pending, ok := tracker.takeOwnedOutcome(frame.ID, registration); ok {
+				outcome = pending
+			}
+			outcome.settle(safeLogW, fwdOpts, "error", size, "upstream_error")
+			waitForWarning()
+			if writeErr != nil {
+				_, _ = fmt.Fprintf(safeLogW, "pipelock: failed to send error response: %v\n", writeErr)
+			}
 			continue
 		}
 
 		// Scan and forward response. Apply the optional per-read response
 		// timeout (no-op when disabled) so a hung HTTP upstream fails closed.
-		respReader = fwdOpts.withResponseTimeout(respReader)
-		foundInjection, scanErr := ForwardScanned(respReader, safeClientOut, safeLogW, tracker, fwdOpts)
+		untrackedCall := registration == nil && awaitReply && frame.Method == methodToolsCall
+		acknowledged := transport.IsHTTPAcknowledgement(respReader)
+		if acknowledged && effect != nil && awaitReply {
+			fwdOpts.finishV3HTTPAcknowledgement(ctx, safeLogW, effect, tracker, frame.ID, registration)
+		} else if acknowledged && (untrackedCall || tracker.markToolAcknowledged(frame.ID, registration)) {
+			// A reused outstanding ID has no registration of its own, so the
+			// shutdown drain can't report this call.
+			logMissingToolReply(safeLogW)
+		}
+		if transport.IsStreamingResponse(respReader) {
+			fwdOpts = fwdOpts.withNativePOSTStream(tracker, frame.ID, registration)
+			fwdOpts.WarnContext = ctx
+		}
+		fwdOpts = fwdOpts.withV3POST(effect, registration)
+		scanOpts := fwdOpts
+		if awaitReply && registration == nil {
+			scanOpts.untrackedPOST = &MCPFrame{ID: frame.ID, Method: frame.Method}
+		}
+		foundInjection, scanErr := ForwardScanned(fwdOpts.withResponseTimeout(respReader), wireClientOut, safeLogW, tracker, scanOpts)
+		if awaitReply && !acknowledged {
+			fwdOpts.finishV3Send(ctx, safeLogW, effect, true)
+		}
+		if errors.Is(scanErr, ael.ErrCapacity) || errors.Is(context.Cause(ctx), ael.ErrCapacity) {
+			settleBridgeCapacityOutcome(ctx, safeLogW, tracker, frame.ID, fwdOpts, decision.Outcome)
+			lastScanErr = ael.ErrCapacity
+			unlockInventory()
+			break
+		}
 		if errors.Is(scanErr, transport.ErrResponseTimeout) {
+			unlockInventory()
 			emitRequestScopedTimeout(
 				respReader,
-				safeClientOut,
+				fwdOpts.localV3ReplyWriter(wireClientOut, safeLogW, effect),
 				safeLogW,
 				tracker,
-				frame.ID,
+				frame,
 				"pipelock: upstream response timeout; failed request closed, session continues",
 				fwdOpts,
 			)
+			if isRPCNotification(frame.ID) {
+				decision.Outcome.settle(safeLogW, fwdOpts, "error", -1, "response_timeout")
+			}
 			lastScanErr = scanErr
-			unlockInventory()
 			continue
 		}
 		if scanErr != nil {
 			_, _ = fmt.Fprintf(safeLogW, "pipelock: scan error: %v\n", scanErr)
 			logMCPIncompleteResponse(safeLogW, fwdOpts, frame.Method, scanErr)
-			if errors.Is(scanErr, transport.ErrIncompleteResponse) || ctx.Err() != nil {
-				emitTrackedStreamError(ctx, safeLogW, tracker, frame.ID, fwdOpts, scanErr)
+			if isRPCNotification(frame.ID) {
+				settleBridgeNotificationScanError(ctx, safeLogW, fwdOpts, decision.Outcome, scanErr)
+			} else if errors.Is(scanErr, transport.ErrIncompleteResponse) || ctx.Err() != nil {
+				emitTrackedStreamError(ctx, safeLogW, tracker, frame, fwdOpts, scanErr)
 			} else {
-				emitTrackedIncompleteOutcome(safeLogW, tracker, frame.ID, "scan_error", fwdOpts)
+				emitTrackedIncompleteOutcome(safeLogW, tracker, frame, fwdOpts)
 			}
 			lastScanErr = scanErr
 		} else if !foundInjection {
 			commitMCPToolCall(baselineMetricsRecorder(fwdOpts, rec), mcpFrameBaselineIdentity(frame))
+		}
+
+		if isRPCNotification(frame.ID) {
+			if scanErr == nil {
+				decision.Outcome.settle(safeLogW, fwdOpts, "forwarded", -1, "notification_forwarded")
+			}
+		} else if !acknowledged {
+			if pending, ok := tracker.takeOwnedOutcome(frame.ID, registration); ok {
+				pending.settle(safeLogW, fwdOpts, "incomplete", -1, "upstream_no_response")
+				pending.warnMissingToolReply(safeLogW)
+			} else if untrackedCall && tracker.hasPendingID(frame.ID) {
+				// The stream ended without even a matching ID. Leave the
+				// earlier request's registration and receipt alone.
+				logMissingToolReply(safeLogW)
+			}
 		}
 
 		unlockInventory()
@@ -775,27 +1261,65 @@ func RunHTTPProxy(
 		// the Once and permanently prevent the GET stream.
 		if httpClient.SessionID() != "" {
 			getStreamOnce.Do(func() {
-				startGETStream(ctx, httpClient, safeClientOut, safeLogW, fwdOpts, getResponseTracker, &wg)
+				getOpts := fwdOpts
+				getOpts.v3Session, getOpts.v3POST = nil, nil
+				startGETStream(ctx, httpClient, wireClientOut, safeLogW, getOpts, getResponseTracker, &wg)
 			})
 		}
 	}
 
-	// Stop the GET stream and any held-call release before terminating the
-	// session. DeleteSession clears the negotiated version, so a release sent
-	// after it would leave without its modern request metadata; releases send
-	// on ctx, and DeleteSession uses its own context.
+	// Capacity stops intake immediately. Let admitted background work settle
+	// before deleting the upstream session, with I/O interrupted at the cutoff.
+	if opts.nativeCapacityStopError() != nil && !opts.receiptEffects.enabled {
+		heldWork.Wait()
+		wg.Wait()
+	}
 	cancel()
+	if opts.receiptEffects.enabled {
+		drainHeld()
+	}
 	if httpClient.SessionID() != "" {
 		httpClient.DeleteSession(safeLogW)
 	}
 	wg.Wait()
 	emitPendingIncompleteOutcomes(safeLogW, tracker, fwdOpts, "upstream_closed")
 
+	if err := opts.nativeCapacityStopError(); err != nil {
+		return err
+	}
+	if err := mcpLostReply(ctx); err != nil {
+		return err
+	}
 	return lastScanErr
+}
+
+// upstreamRequestError is what a client may be told about a failed send: our own
+// wording for a refused sign-in, and otherwise nothing about the cause.
+func upstreamRequestError(err error) error {
+	var refusal transport.AuthRefusalError
+	if errors.As(err, &refusal) {
+		return refusal
+	}
+	return errors.New("upstream HTTP request failed")
+}
+
+// logUpstreamSendError records a send that returned before a response body.
+// err is already limited to a status or our own refusal text.
+func logUpstreamSendError(logW io.Writer, err error) {
+	_, _ = fmt.Fprintf(logW, "pipelock: upstream error: %v\n", err)
+}
+
+// logAuthRefusal records the same fixed text when the refusal was delivered as
+// a sanitized JSON-RPC error instead of a send error.
+func logAuthRefusal(logW io.Writer) func(string) {
+	return func(explanation string) {
+		_, _ = fmt.Fprintf(logW, "pipelock: upstream error: %s\n", explanation)
+	}
 }
 
 func emitBridgeHeaderContractRefusal(logW io.Writer, outcome TrackedRequestOutcome, reason string, opts MCPProxyOpts) {
 	intent := outcome.Receipt
 	intent.Layer = mcpReceiptLayerHeaderContract
-	emitMCPBlockedOutcomeReceipt(opts.receiptEmitter(), opts.v2ReceiptEmitter(), opts.ReceiptGroup, logW, intent, -1, reason, opts.requireReceipts())
+	outcome.Receipt = intent
+	outcome.settle(logW, opts, mcpOutcomeStatusBlocked, -1, reason)
 }

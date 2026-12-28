@@ -19,6 +19,8 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -29,6 +31,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/cli/runtimeconfig"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/contract"
 	"github.com/luckyPipewrench/pipelock/internal/contract/runtime/contractruntimetest"
 	"github.com/luckyPipewrench/pipelock/internal/edition/licenseclocktest"
@@ -354,7 +357,7 @@ func newServerTestWebhook(t *testing.T) (string, <-chan serverTestWebhookEvent) 
 
 func waitForRuleBundleWebhookEvent(t *testing.T, events <-chan serverTestWebhookEvent) serverTestWebhookEvent {
 	t.Helper()
-	timer := time.NewTimer(5 * time.Second)
+	timer := time.NewTimer(testwait.Deadline(5 * time.Second))
 	defer timer.Stop()
 	for {
 		select {
@@ -377,6 +380,8 @@ func writeServerTestConfigWithWebhook(t *testing.T, webhookURL, mode string, all
 	return writeServerTestConfig(t, strings.Join([]string{
 		"version: 1",
 		"mode: " + mode,
+		"prompt_injection_detection:",
+		"  enabled: true",
 		"api_allowlist:",
 		"  - api.vendor.example",
 		"rules:",
@@ -400,72 +405,6 @@ func nonEmptyStrings(values ...string) []string {
 		}
 	}
 	return out
-}
-
-func TestNeedsHITLApprover(t *testing.T) {
-	tests := []struct {
-		name   string
-		mutate func(*config.Config)
-		want   bool
-	}{
-		{
-			name: "default taint policy can ask",
-			want: true,
-		},
-		{
-			name: "permissive taint observes only",
-			mutate: func(cfg *config.Config) {
-				cfg.Taint.Policy = config.ModePermissive
-			},
-			want: false,
-		},
-		{
-			name: "disabled taint with response warn does not need approver",
-			mutate: func(cfg *config.Config) {
-				cfg.Taint.Enabled = false
-			},
-			want: false,
-		},
-		{
-			name: "response ask needs approver even when taint permissive",
-			mutate: func(cfg *config.Config) {
-				cfg.Taint.Policy = config.ModePermissive
-				cfg.ResponseScanning.Action = config.ActionAsk
-			},
-			want: true,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			cfg := config.Defaults()
-			if tt.mutate != nil {
-				tt.mutate(cfg)
-			}
-			if got := needsHITLApprover(cfg); got != tt.want {
-				t.Fatalf("needsHITLApprover() = %v, want %v", got, tt.want)
-			}
-		})
-	}
-
-	if needsHITLApprover(nil) {
-		t.Fatal("needsHITLApprover(nil) = true, want false")
-	}
-	if got := newRuntimeApprover(nil); got != nil {
-		t.Fatal("newRuntimeApprover(nil) returned approver, want nil")
-	}
-
-	permissive := config.Defaults()
-	permissive.Taint.Policy = config.ModePermissive
-	if got := newRuntimeApprover(permissive); got != nil {
-		t.Fatal("newRuntimeApprover(permissive taint) returned approver, want nil")
-	}
-
-	approver := newRuntimeApprover(config.Defaults())
-	if approver == nil {
-		t.Fatal("newRuntimeApprover(defaults) = nil, want approver")
-	}
-	approver.Close()
 }
 
 // newTestServer builds a Server with an in-memory stderr sink and no
@@ -2142,7 +2081,7 @@ func TestServer_Reload_MCPResponseScanningFallbackEmitsNotice(t *testing.T) {
 	}
 }
 
-func TestServer_ReloadWarnsWhenHITLAskEnabledWithoutStartupApprover(t *testing.T) {
+func TestServer_ReloadToBalancedTaintSucceedsWithoutHITLApprover(t *testing.T) {
 	cfgPath := writeServerTestConfig(t, strings.Join([]string{
 		"mode: balanced",
 		"taint:",
@@ -2154,9 +2093,6 @@ func TestServer_ReloadWarnsWhenHITLAskEnabledWithoutStartupApprover(t *testing.T
 	s, buf := newTestServer(t, func(o *ServerOpts) {
 		o.ConfigFile = cfgPath
 	})
-	if s.hasApprover {
-		t.Fatal("permissive taint startup unexpectedly initialized HITL approver")
-	}
 
 	newCfg := s.proxy.CurrentConfig().Clone()
 	newCfg.Taint.Policy = config.ModeBalanced
@@ -2165,8 +2101,8 @@ func TestServer_ReloadWarnsWhenHITLAskEnabledWithoutStartupApprover(t *testing.T
 	if err := s.Reload(newCfg); err != nil {
 		t.Fatalf("Reload: %v", err)
 	}
-	if !buf.contains("HITL ask mode but approver was not initialized") {
-		t.Fatalf("stderr missing HITL reload warning:\n%s", buf.String())
+	if buf.contains("HITL ask mode") {
+		t.Fatalf("stderr unexpectedly mentioned retired HITL approver:\n%s", buf.String())
 	}
 }
 
@@ -2337,7 +2273,7 @@ func TestServer_Reload_BundleResolutionErrorRejectsBalancedCoverageDrop(t *testi
 	t.Setenv("XDG_DATA_HOME", xdgDataHome)
 	installServerTestStandardBundle(t, xdgDataHome, true)
 
-	s, buf := newTestServer(t, nil)
+	s, buf := newTestServer(t, wordingServerOpts(t))
 	oldLive := s.proxy.CurrentConfig()
 	oldScanner := s.proxy.ScannerPtr().Load()
 	requireBundlePatternSelected(t, oldLive.DLP.Patterns, oldLive.ResponseScanning.Patterns)
@@ -2347,7 +2283,7 @@ func TestServer_Reload_BundleResolutionErrorRejectsBalancedCoverageDrop(t *testi
 	}
 	buf.reset()
 
-	reloaded := config.Defaults()
+	reloaded := configtest.Defaults()
 	reloaded.KillSwitch.APIToken = "should-not-activate"
 	err := s.Reload(reloaded)
 	if err == nil {
@@ -2376,10 +2312,10 @@ func TestServer_Reload_CleanBundleResolutionStillApplies(t *testing.T) {
 	t.Setenv("XDG_DATA_HOME", xdgDataHome)
 	installServerTestStandardBundle(t, xdgDataHome, true)
 
-	s, _ := newTestServer(t, nil)
+	s, _ := newTestServer(t, wordingServerOpts(t))
 	requireBundlePatternSelected(t, s.proxy.CurrentConfig().DLP.Patterns, s.proxy.CurrentConfig().ResponseScanning.Patterns)
 
-	reloaded := config.Defaults()
+	reloaded := configtest.Defaults()
 	reloaded.KillSwitch.APIToken = "clean-reload-token"
 	if err := s.Reload(reloaded); err != nil {
 		t.Fatalf("clean bundle-resolved reload should apply: %v", err)
@@ -2391,12 +2327,190 @@ func TestServer_Reload_CleanBundleResolutionStillApplies(t *testing.T) {
 	requireBundlePatternSelected(t, live.DLP.Patterns, live.ResponseScanning.Patterns)
 }
 
+// With no phrase rule running there is nothing to weaken, so strict mode takes
+// an explicit off or warn.
+func TestServer_Reload_StrictTakesPhraseSettingWithNoRuleRunning(t *testing.T) {
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	const (
+		base   = "version: 1\nmode: strict\napi_allowlist: [api.vendor.example]\n"
+		own    = "  patterns:\n    - {name: Own, regex: purple elephant}\n"
+		listed = base + "response_scanning:\n  enabled: true\n" + own
+		// Response scanning is off, so the listed rule can't run.
+		dormant = base + "response_scanning:\n  enabled: false\n" + own
+		off     = "prompt_injection_detection: {enabled: false}\n"
+		warn    = "prompt_injection_detection: {action: warn}\n"
+	)
+	for name, tc := range map[string]struct {
+		start, section string
+		patterns       int
+		refused        bool
+	}{
+		"off":                   {base, off, 0, false},
+		"warn":                  {base, warn, 0, false},
+		"on":                    {base, "prompt_injection_detection: {enabled: true}\n", 0, false},
+		"off with own rule":     {listed, off, 1, true},
+		"warn with own rule":    {listed, warn, 1, true},
+		"off with dormant rule": {dormant, off, 1, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, buf := newTestServer(t, func(o *ServerOpts) { o.ConfigFile = writeServerTestConfig(t, tc.start) })
+			if live := s.proxy.CurrentConfig(); len(live.ResponseScanning.Patterns) != tc.patterns {
+				t.Fatalf("setup: %d patterns, want %d", len(live.ResponseScanning.Patterns), tc.patterns)
+			}
+			buf.reset()
+			candidate, err := config.Load(writeServerTestConfig(t, tc.start+tc.section))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := s.Reload(candidate); (err != nil) != tc.refused {
+				t.Fatalf("reload error = %v, want refused = %v\n%s", err, tc.refused, buf.String())
+			}
+		})
+	}
+}
+
+func TestFilterInertWordingWarningKeepsBundleToolRules(t *testing.T) {
+	old, updated := config.Defaults(), config.Defaults()
+	updated.PromptInjectionDetection = &config.PromptInjectionDetection{Action: config.ActionWarn}
+	warnings := []config.ReloadWarning{{Field: "mode"}, {Field: "prompt_injection_detection"}}
+	if got := filterInertWordingWarning(old, updated, nil, warnings); len(got) != 1 || got[0].Field != "mode" {
+		t.Errorf("no rule running: %+v", got)
+	}
+	if got := filterInertWordingWarning(old, updated, []*mcptools.ExtraPoisonPattern{{Name: "vendor"}}, warnings); len(got) != 2 {
+		t.Errorf("a bundle's tool rule was running: %+v", got)
+	}
+	// The core rules run on opt-in even when the config lists no pattern.
+	on := true
+	old.PromptInjectionDetection = &config.PromptInjectionDetection{Enabled: &on}
+	if got := filterInertWordingWarning(old, updated, nil, warnings); len(got) != 2 {
+		t.Errorf("the built-in rules were running: %+v", got)
+	}
+	if len(warnings) != 2 || warnings[1].Field != "prompt_injection_detection" {
+		t.Errorf("the caller's warnings changed: %+v", warnings)
+	}
+}
+
+// Turning phrase rules off leaves the bundle installed and working. The setting
+// is what gets reported and, in strict mode, refused. No bundle is called lost.
+func TestServer_Reload_PhraseRulesOffIsNotABundleLoss(t *testing.T) {
+	for name, tc := range map[string]struct {
+		mode    string
+		refused bool
+	}{
+		"strict":   {config.ModeStrict, true},
+		"balanced": {config.ModeBalanced, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			xdgDataHome := t.TempDir()
+			t.Setenv("XDG_DATA_HOME", xdgDataHome)
+			installServerTestStandardBundle(t, xdgDataHome, true)
+			cfgPath := writeServerTestConfigWithWebhook(t, "", tc.mode, false)
+			s, buf := newTestServer(t, func(o *ServerOpts) { o.ConfigFile = cfgPath })
+			live := s.proxy.CurrentConfig()
+			requireBundlePatternSelected(t, live.DLP.Patterns, live.ResponseScanning.Patterns)
+			buf.reset()
+
+			reloaded, err := config.Load(cfgPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			reloaded.PromptInjectionDetection = nil
+			reloaded.ApplyDefaults()
+			err = s.Reload(reloaded)
+			if (err != nil) != tc.refused || err != nil && !strings.Contains(err.Error(), "security downgrade from strict mode") {
+				t.Fatalf("reload error = %v, want refused = %v", err, tc.refused)
+			}
+			if got := s.proxy.CurrentConfig() == live; got != tc.refused {
+				t.Errorf("old policy kept = %v, want %v", got, tc.refused)
+			}
+			if !buf.contains("prompt_injection_detection - this config turns the built-in prompt-injection wording rules off") {
+				t.Errorf("stderr doesn't name the setting:\n%s", buf.String())
+			}
+			if buf.contains("cleanly removed") {
+				t.Errorf("stderr says the bundle was removed:\n%s", buf.String())
+			}
+			if degraded := s.proxy.CurrentConfig().Rules.DegradedBundles; slices.Contains(degraded, rules.StandardBundleName) {
+				t.Errorf("degraded bundles = %v", degraded)
+			}
+		})
+	}
+}
+
+// The setting stops an official bundle's phrase rules, so their absence isn't a
+// broken bundle. An operator's own rule in the new config doesn't change that.
+func TestBundlePhraseRulesToKeep(t *testing.T) {
+	const vendor = "vendor-rules"
+	old := configtest.Defaults()
+	old.ResponseScanning.Patterns = []config.ResponseScanPattern{{Name: "official", Bundle: rules.StandardBundleName}, {Name: "vendor", Bundle: vendor}}
+	toolRules := []*mcptools.ExtraPoisonPattern{{Name: "official", Bundle: rules.StandardBundleName}, {Name: "vendor", Bundle: vendor}}
+	ownRule := config.Defaults()
+	ownRule.ResponseScanning.Patterns = []config.ResponseScanPattern{{Name: "Own Rule", Regex: "purple elephant"}}
+	for name, tc := range map[string]struct {
+		updated *config.Config
+		want    int
+	}{"default": {config.Defaults(), 1}, "operator rule only": {ownRule, 1}, "opted in": {configtest.Defaults(), 2}} {
+		response, tool := bundlePhraseRulesToKeep(old, tc.updated, toolRules)
+		if len(response) != tc.want || len(tool) != tc.want || response[len(response)-1].Bundle != vendor || tool[len(tool)-1].Bundle != vendor {
+			t.Errorf("%s: kept %v and %v, want %d of each", name, response, tool, tc.want)
+		}
+		// A broken bundle takes both kinds of rule with it, and the refusal
+		// names each kept rule it would lose.
+		reason := bundleResolutionRejectReason(old, tc.updated, &rules.LoadResult{Errors: []rules.BundleError{{Name: vendor}}}, toolRules)
+		for _, lost := range []string{"response_scanning.patterns: ", "mcp_tool_scanning.tool_poison: "} {
+			if !strings.Contains(reason, lost) {
+				t.Errorf("%s: refusal %q doesn't name %q", name, reason, lost)
+			}
+		}
+		if strings.Contains(reason, "official") != (tc.want == 2) {
+			t.Errorf("%s: refusal = %q, want the official rules named = %v", name, reason, tc.want == 2)
+		}
+	}
+}
+
+// A bundle that breaks while phrase rules are being turned off still can't take
+// its live secret patterns with it.
+func TestServer_Reload_PhraseRulesOffStillProtectsBundleSecretPatterns(t *testing.T) {
+	xdgDataHome := t.TempDir()
+	t.Setenv("XDG_DATA_HOME", xdgDataHome)
+	installServerTestStandardBundle(t, xdgDataHome, true)
+	s, _ := newTestServer(t, wordingServerOpts(t))
+	live := s.proxy.CurrentConfig()
+	if err := os.Remove(filepath.Join(xdgDataHome, "pipelock", "rules", rules.StandardBundleName, "bundle.lock")); err != nil {
+		t.Fatal(err)
+	}
+	err := s.Reload(config.Defaults())
+	if err == nil || !strings.Contains(err.Error(), "bundle resolution error would drop live detection rules: dlp.patterns") {
+		t.Fatalf("error = %v, want the bundle refusal to name the secret patterns", err)
+	}
+	if strings.Contains(err.Error(), "response_scanning.patterns") {
+		t.Errorf("the refusal blames the phrase rules too: %v", err)
+	}
+	if s.proxy.CurrentConfig() != live {
+		t.Error("refused reload changed the live config")
+	}
+}
+
+// A tool rule counts as running only where tool definitions are scanned.
+func TestRunningBundleToolRules(t *testing.T) {
+	s := &Server{mcpToolExtraPoison: []*mcptools.ExtraPoisonPattern{{Name: "vendor"}}}
+	cfg := config.Defaults()
+	for _, tc := range []struct{ listen, scan, want bool }{
+		{true, true, true}, {true, false, false}, {false, true, false},
+	} {
+		s.hasMCPListen, cfg.MCPToolScanning.Enabled = tc.listen, tc.scan
+		if got := len(s.runningBundleToolRules(cfg)) > 0; got != tc.want {
+			t.Errorf("listener %v, tool scanning %v: running = %v, want %v", tc.listen, tc.scan, got, tc.want)
+		}
+	}
+}
+
 func TestServer_Reload_StrictCleanBundleRemovalRejectsAndKeepsRunningConfig(t *testing.T) {
 	xdgDataHome := t.TempDir()
 	t.Setenv("XDG_DATA_HOME", xdgDataHome)
 	installServerTestStandardBundle(t, xdgDataHome, true)
 
 	s, buf := newTestServer(t, func(o *ServerOpts) {
+		wordingServerOpts(t)(o)
 		o.Mode = config.ModeStrict
 		o.ModeChanged = true
 	})
@@ -2409,7 +2523,7 @@ func TestServer_Reload_StrictCleanBundleRemovalRejectsAndKeepsRunningConfig(t *t
 	}
 	buf.reset()
 
-	reloaded := config.Defaults()
+	reloaded := configtest.Defaults()
 	reloaded.Mode = config.ModeStrict
 	reloaded.KillSwitch.APIToken = "should-not-activate-after-clean-removal"
 	err := s.Reload(reloaded)
@@ -2433,6 +2547,9 @@ func TestServer_Reload_StrictCleanBundleRemovalRejectsAndKeepsRunningConfig(t *t
 	if !buf.contains("cleanly removed") || !buf.contains(rules.StandardBundleName) {
 		t.Fatalf("stderr missing clean removal warning:\n%s", buf.String())
 	}
+	if buf.contains("turns the built-in prompt-injection wording rules off") {
+		t.Fatalf("a removed bundle was blamed on the phrase setting:\n%s", buf.String())
+	}
 }
 
 func TestServer_Reload_BalancedToStrictCleanBundleRemovalRejects(t *testing.T) {
@@ -2440,7 +2557,7 @@ func TestServer_Reload_BalancedToStrictCleanBundleRemovalRejects(t *testing.T) {
 	t.Setenv("XDG_DATA_HOME", xdgDataHome)
 	installServerTestStandardBundle(t, xdgDataHome, true)
 
-	s, _ := newTestServer(t, nil)
+	s, _ := newTestServer(t, wordingServerOpts(t))
 	oldLive := s.proxy.CurrentConfig()
 	oldScanner := s.proxy.ScannerPtr().Load()
 	requireBundlePatternSelected(t, oldLive.DLP.Patterns, oldLive.ResponseScanning.Patterns)
@@ -2449,7 +2566,7 @@ func TestServer_Reload_BalancedToStrictCleanBundleRemovalRejects(t *testing.T) {
 		t.Fatalf("remove standard bundle: %v", err)
 	}
 
-	reloaded := config.Defaults()
+	reloaded := configtest.Defaults()
 	reloaded.Mode = config.ModeStrict
 	reloaded.KillSwitch.APIToken = "should-not-activate-balanced-to-strict"
 	err := s.Reload(reloaded)
@@ -2491,7 +2608,7 @@ func TestServer_Reload_BalancedCleanBundleRemovalAllowsAndEmitsAudit(t *testing.
 		t.Fatalf("remove standard bundle: %v", err)
 	}
 	buf.reset()
-	reloaded := config.Defaults()
+	reloaded := configtest.Defaults()
 	reloaded.KillSwitch.APIToken = "clean-removal-allowed"
 	if err := s.Reload(reloaded); err != nil {
 		t.Fatalf("balanced clean bundle removal should apply: %v", err)
@@ -2751,6 +2868,7 @@ func TestServer_Reload_StrictBundleResolutionErrorStillUsesStrictDowngradeGate(t
 	installServerTestStandardBundle(t, xdgDataHome, true)
 
 	s, _ := newTestServer(t, func(o *ServerOpts) {
+		wordingServerOpts(t)(o)
 		o.Mode = config.ModeStrict
 		o.ModeChanged = true
 	})
@@ -2762,7 +2880,7 @@ func TestServer_Reload_StrictBundleResolutionErrorStillUsesStrictDowngradeGate(t
 		t.Fatalf("remove standard bundle lock: %v", err)
 	}
 
-	reloaded := config.Defaults()
+	reloaded := configtest.Defaults()
 	reloaded.Mode = config.ModeStrict
 	err := s.Reload(reloaded)
 	if err == nil || !strings.Contains(err.Error(), "security downgrade from strict mode") {
@@ -3055,6 +3173,7 @@ func TestServer_Reload_StrictAllowsRuleBundleResolvedReloadAndRejectsRealDowngra
 	installServerTestStandardBundle(t, xdgDataHome, true)
 
 	s, _ := newTestServer(t, func(o *ServerOpts) {
+		wordingServerOpts(t)(o)
 		o.Mode = config.ModeStrict
 		o.ModeChanged = true
 	})
@@ -3170,6 +3289,38 @@ func TestFilterAllowedRuleBundleCoverageWarningsKeepsLocalDLPWeakening(t *testin
 	}
 }
 
+func TestFilterAllowedRuleBundleCoverageWarningsKeepsDLPExemptionExpansion(t *testing.T) {
+	const host = "gitlab.vendor.example"
+	old := config.Defaults()
+	old.Mode = config.ModeStrict
+	old.Rules.AllowDegraded = true
+	old.DLP.GitLabHosts = []string{host}
+	pattern, ok := dlpByName(old.DLP.Patterns, "GitLab CI Job Token")
+	if !ok || len(pattern.CredentialAudienceHosts) == 0 {
+		t.Fatal("missing enforced detector with a declared audience")
+	}
+	pattern.ExemptDomains = []string{host}
+	old.DLP.Patterns = []config.DLPPattern{
+		pattern,
+		{Name: "bundle-example", Regex: "sample-value-[0-9]+", Bundle: "community-dlp"},
+	}
+	updated := old.Clone()
+	updated.DLP.Patterns = updated.DLP.Patterns[:1]
+	filtered := filterAllowedRuleBundleCoverageWarnings(old, updated, config.ValidateReload(old, updated))
+	if reason := reloadDowngradeRejectReason(old, updated, filtered); reason != "" {
+		t.Fatalf("bundle loss alone rejected unexpectedly: %q, warnings = %+v", reason, filtered)
+	}
+
+	updated.DLP.GitLabHosts = nil
+	filtered = filterAllowedRuleBundleCoverageWarnings(old, updated, config.ValidateReload(old, updated))
+	if len(filtered) != 1 || filtered[0].Field != "dlp.patterns.exempt_domains" {
+		t.Fatalf("expected only the operator exemption warning, got %+v", filtered)
+	}
+	if reason := reloadDowngradeRejectReason(old, updated, filtered); reason == "" {
+		t.Fatal("strict reload accepted an expanded exemption")
+	}
+}
+
 func TestFilterAllowedRuleBundleCoverageWarningsKeepsLocalResponseWeakening(t *testing.T) {
 	oldCfg := config.Defaults()
 	newCfg := oldCfg.Clone()
@@ -3205,7 +3356,7 @@ func TestServer_StartupPartialStandardBundleKeepsResponseFallback(t *testing.T) 
 	t.Setenv("XDG_DATA_HOME", xdgDataHome)
 	installServerTestStandardBundle(t, xdgDataHome, false) // DLP-only standard bundle
 
-	s, _ := newTestServer(t, nil)
+	s, _ := newTestServer(t, wordingServerOpts(t))
 	live := s.proxy.CurrentConfig()
 
 	// DLP came from the bundle...
@@ -3697,6 +3848,28 @@ func TestServer_Reload_IgnoresFlightRecorderHeartbeatIntervalChange(t *testing.T
 	}
 	if !buf.contains("flight_recorder settings changed") {
 		t.Fatalf("stderr missing flight_recorder restart-only warning:\n%s", buf.String())
+	}
+}
+
+func TestServer_Reload_EgressProxyRequiresRestart(t *testing.T) {
+	s, buf := newTestServer(t, nil)
+	original := s.proxy.CurrentConfig().EgressProxy
+	updated := s.proxy.CurrentConfig().Clone()
+	updated.EgressProxy.URL = "http://parent.vendor.example:8080"
+	if err := s.Reload(updated); err != nil {
+		t.Fatal(err)
+	}
+	if live := s.proxy.CurrentConfig().EgressProxy; live != original {
+		t.Fatal("reload changed the live parent route")
+	}
+	if !buf.contains("egress_proxy changed") || !slices.Contains(s.reloadOutcome.RestartRequiredFields, "egress_proxy") {
+		t.Fatalf("restart-required egress proxy not reported: %s", buf.String())
+	}
+	if err := s.Reload(s.proxy.CurrentConfig().Clone()); err != nil {
+		t.Fatal(err)
+	}
+	if slices.Contains(s.reloadOutcome.RestartRequiredFields, "egress_proxy") {
+		t.Fatal("unchanged parent route requires a restart")
 	}
 }
 
@@ -4633,4 +4806,55 @@ func TestServer_StartJoinsLicenseExpiryWatcher(t *testing.T) {
 	case <-time.After(testwait.Deadline(5 * time.Second)):
 		t.Fatalf("Start did not return within 5s of Shutdown")
 	}
+}
+
+func TestStartupLookupLine(t *testing.T) {
+	t.Parallel()
+	cfg := config.Defaults()
+	cfg.Logging.Output = config.OutputBoth
+	cfg.Logging.File = "audit.jsonl"
+	abs, err := filepath.Abs("pipelock.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const lookup = "  Lookup: pipelock explain event <request-id> --config "
+	if runtime.GOOS == "windows" {
+		abs = "'" + strings.ReplaceAll(abs, "'", "''") + "'"
+	}
+	if got, want := startupLookupLine(cfg, "pipelock.yaml"), lookup+abs; got != want {
+		t.Fatalf("lookup line = %q, want %q", got, want)
+	}
+	spacedPath := filepath.Join(t.TempDir(), "first run.yaml")
+	escape := `'\''`
+	if runtime.GOOS == "windows" {
+		escape = "''"
+	}
+	if got, want := startupLookupLine(cfg, spacedPath), lookup+"'"+strings.ReplaceAll(spacedPath, "'", escape)+"'"; got != want {
+		t.Errorf("lookup line with a space in the config path = %q, want %q", got, want)
+	}
+	if got := startupLookupLine(cfg, "-"); got != "" {
+		t.Errorf("stdin config printed a lookup line naming a file: %q", got)
+	}
+	cfg.Logging.IncludeBlocked = false
+	if got := startupLookupLine(cfg, "pipelock.yaml"); got != "" {
+		t.Errorf("disabled blocked-event logging printed a lookup line: %q", got)
+	}
+	cfg.Logging.IncludeBlocked = true
+	cfg.Logging.Output = config.DefaultLogOutput
+	if got := startupLookupLine(cfg, "pipelock.yaml"); got != "" {
+		t.Fatalf("stdout-only logging printed a lookup line: %q", got)
+	}
+	cfg.Logging.Output = config.OutputFile
+	cfg.Logging.File = ""
+	if got := startupLookupLine(cfg, "pipelock.yaml"); got != "" {
+		t.Fatalf("no audit file printed a lookup line: %q", got)
+	}
+}
+
+// wordingServerOpts starts the server on a config that asks for the built-in
+// wording rules, so official bundle response rules are resolved.
+func wordingServerOpts(t *testing.T) func(*ServerOpts) {
+	t.Helper()
+	path := writeServerTestConfig(t, "api_allowlist: [api.vendor.example]\nprompt_injection_detection:\n  enabled: true\n")
+	return func(o *ServerOpts) { o.ConfigFile = path }
 }

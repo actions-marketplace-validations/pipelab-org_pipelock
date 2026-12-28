@@ -4,12 +4,18 @@
 package audit
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/spf13/cobra"
+
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
 
@@ -87,8 +93,52 @@ func TestSimulateCmd_JSON(t *testing.T) {
 	}
 }
 
-func TestBuildScenarios_DefaultConfig(t *testing.T) {
-	cfg := config.Defaults()
+// The wording scenarios leave the run and the score when their rules are off.
+func TestBuildScenarios_OptionalWordingOff(t *testing.T) {
+	off := false
+	for name, section := range map[string]*config.PromptInjectionDetection{"default": nil, "off": {Enabled: &off}} {
+		t.Run(name, func(t *testing.T) {
+			cfg := config.Defaults()
+			cfg.PromptInjectionDetection = section
+			checkWordingScenariosLeftOut(t, cfg)
+		})
+	}
+	// The scenarios are built-in phrases, so a rule of the operator's own
+	// doesn't bring them back.
+	t.Run("operator rule only", func(t *testing.T) {
+		cfg := config.Defaults()
+		cfg.ResponseScanning.Patterns = []config.ResponseScanPattern{{Name: "Own Rule", Regex: "purple elephant"}}
+		checkWordingScenariosLeftOut(t, cfg)
+	})
+}
+
+func checkWordingScenariosLeftOut(t *testing.T, cfg *config.Config) {
+	t.Helper()
+	sc := scanner.MustNew(cfg)
+	defer sc.Close()
+
+	scenarios := BuildSimScenarios(cfg, sc)
+	for _, s := range scenarios {
+		if s.category == catInjection || s.category == catPoison {
+			t.Errorf("wording scenario %q runs with the built-in rules off", s.name)
+		}
+	}
+	result := RunSimulation(scenarios, "", cfg.Mode)
+	result.NoteOptionalOff(cfg)
+	if result.Total != len(scenarios) || result.OptionalOff != optionalWordingOff {
+		t.Errorf("total = %d, optional = %q", result.Total, result.OptionalOff)
+	}
+	var out bytes.Buffer
+	cmd := &cobra.Command{}
+	cmd.SetOut(&out)
+	printSimulation(cmd, result)
+	if strings.Count(out.String(), optionalWordingOff) != 1 {
+		t.Errorf("output = %s", out.String())
+	}
+}
+
+func TestBuildScenarios_BuiltInWording(t *testing.T) {
+	cfg := configtest.Defaults()
 	sc := scanner.MustNew(cfg)
 	defer sc.Close()
 
@@ -108,6 +158,10 @@ func TestBuildScenarios_DefaultConfig(t *testing.T) {
 			t.Errorf("missing category: %s", c)
 		}
 	}
+	result := &SimulateResult{}
+	if result.NoteOptionalOff(cfg); result.OptionalOff != "" {
+		t.Errorf("result says the wording scenarios were left out: %q", result.OptionalOff)
+	}
 }
 
 func TestBuildScenarios_NoSSRFWithNilInternal(t *testing.T) {
@@ -125,8 +179,8 @@ func TestBuildScenarios_NoSSRFWithNilInternal(t *testing.T) {
 	}
 }
 
-func TestRunSimulation_AllDefaultsDetected(t *testing.T) {
-	cfg := config.Defaults()
+func TestRunSimulation_AllDetectedWithBuiltInWording(t *testing.T) {
+	cfg := configtest.Defaults()
 	sc := scanner.MustNew(cfg)
 	defer sc.Close()
 
@@ -339,5 +393,46 @@ func TestSimulateIncompleteTextDLPIsNotDetection(t *testing.T) {
 		if detected {
 			t.Fatalf("cancelled scenario %q counted as detection: %s", scenario.name, detail)
 		}
+	}
+}
+
+// The JSON report names the skipped checks too.
+func TestSimulateCmd_JSONNamesSkippedWording(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "pipelock.yaml")
+	if err := os.WriteFile(path, []byte("prompt_injection_detection:\n  enabled: false\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := SimulateCmd()
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetArgs([]string{"--config", path, "--json"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatal(err)
+	}
+	var report struct {
+		Total       int    `json:"total"`
+		OptionalOff string `json:"optional_checks_off"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &report); err != nil {
+		t.Fatal(err)
+	}
+	if report.Total == 0 || report.OptionalOff != optionalWordingOff {
+		t.Errorf("report = %+v", report)
+	}
+}
+
+// A result rebuilt from recorded scenarios has no config, so what ran decides.
+func TestNoteMissingWording(t *testing.T) {
+	for category, want := range map[string]string{catInjection: "", catPoison: "", catEvasion: recordedWordingMissing} {
+		result := SimulateResult{Scenarios: []ScenarioResult{{Category: category}}}
+		result.NoteMissingWording()
+		if result.OptionalOff != want {
+			t.Errorf("only %s ran: note = %q, want %q", category, result.OptionalOff, want)
+		}
+	}
+	totalsOnly := SimulateResult{Total: 24, Passed: 24}
+	totalsOnly.NoteMissingWording()
+	if totalsOnly.OptionalOff != "" {
+		t.Errorf("totals without scenarios: note = %q, want none", totalsOnly.OptionalOff)
 	}
 }

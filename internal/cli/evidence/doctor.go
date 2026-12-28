@@ -5,17 +5,24 @@ package evidence
 
 import (
 	"bytes"
+	"crypto/ed25519"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/luckyPipewrench/pipelock/internal/ael"
+	"github.com/luckyPipewrench/pipelock/internal/evidence/receiptinput"
+	"github.com/luckyPipewrench/pipelock/internal/evidencename"
 
 	"github.com/spf13/cobra"
 
@@ -26,6 +33,8 @@ import (
 )
 
 const (
+	// maxEvidenceDoctorFindings bounds the details kept per location. The first
+	// finding of each kind is always kept, so many of one kind can't hide another.
 	maxEvidenceDoctorFindings = 40
 
 	// maxEvidenceDoctorFiles bounds the doctor's own read. It is deliberately
@@ -45,7 +54,7 @@ const (
 	// under the bounded per-file limits. This budget still needs to exceed the
 	// ceiling so the doctor stays useful on the over-cap directories that
 	// motivated it.
-	maxEvidenceDoctorFiles = 16 * recorder.MaxEvidenceReadDirectoryEntries
+	maxEvidenceDoctorFiles = receiptinput.MaxDoctorFiles
 
 	// maxDoctorRefsPerFinding bounds per-finding detail. A directory with
 	// thousands of conflicts would otherwise emit megabytes of references and
@@ -57,7 +66,7 @@ type evidenceDoctorReport struct {
 	Dir              string
 	FilesRead        int
 	Findings         []evidenceDoctorFinding
-	Truncated        bool
+	Omitted          map[string]int // findings past the detail limit, by kind
 	ScanTruncated    bool
 	ReadIncomplete   bool
 	StructuralDamage bool
@@ -124,14 +133,18 @@ func (r evidenceDoctorReport) Conclusive() bool {
 // links-only mode because the doctor holds no pinned keys: judging key trust
 // here would flag every honest key change. verify-receipt judges key trust.
 func checkDoctorContinuity(dir string) []doctorContinuity {
-	bases, err := receipt.ContinuityBases(dir)
+	return checkDoctorContinuityDirs(dir, []string{dir})
+}
+
+func checkDoctorContinuityDirs(labelDir string, dirs []string) []doctorContinuity {
+	bases, err := receipt.ContinuityBasesDirs(dirs)
 	if err != nil {
-		return []doctorContinuity{{Dir: dir, Err: err.Error()}}
+		return []doctorContinuity{{Dir: labelDir, Err: err.Error()}}
 	}
 	out := make([]doctorContinuity, 0, len(bases))
 	for _, base := range bases {
-		c := doctorContinuity{Dir: dir, Base: base}
-		report, verifyErr := receipt.VerifyBase(dir, base, receipt.BaseVerifyOptions{LinksOnly: true})
+		c := doctorContinuity{Dir: labelDir, Base: base}
+		report, verifyErr := receipt.VerifyBaseDirs(dirs, base, receipt.BaseVerifyOptions{LinksOnly: true})
 		if verifyErr != nil {
 			c.Err = verifyErr.Error()
 		} else {
@@ -173,12 +186,26 @@ type doctorChainRef struct {
 	Label    string
 }
 
+// doctorNativeClaim is one signed receipt run the doctor may check for a
+// native close. signer and session come from the first receipt that names
+// the run. A later receipt that names a different session or signer sets
+// conflict and does not replace that binding: the writer lock is per session.
+type doctorNativeClaim struct {
+	signer   string
+	session  string
+	opened   time.Time // signed; zero when no open was read
+	closed   bool
+	conflict bool
+}
+
 type evidenceDoctor struct {
 	dir              string
 	location         recorder.EvidenceLocation
 	filesRead        int
 	findings         []evidenceDoctorFinding
-	truncated        bool
+	nativeRuns       map[string]doctorNativeClaim
+	nativeRead       map[string]nativeSight // paths VerifyRun consumed, as first seen
+	omitted          map[string]int
 	scanTruncated    bool
 	readIncomplete   bool
 	structuralDamage bool
@@ -188,6 +215,7 @@ type evidenceDoctor struct {
 	receiptRefs      map[string][]doctorChainRef
 	escrowRefs       map[string][]doctorEntryRef
 	continuity       []doctorContinuity
+	skipContinuity   bool
 }
 
 func doctorCmd() *cobra.Command {
@@ -199,7 +227,8 @@ func doctorCmd() *cobra.Command {
 
 The doctor reports duplicate sequence numbers, forked prev_hash values,
 receipt-chain sequence collisions, raw-escrow sidecar collisions, chain gaps,
-and missing genesis records. It exits nonzero when damage is found so operators
+missing genesis records, and a receipt run that closed without its signed
+native evidence close. It exits nonzero when damage is found so operators
 can use it in CI.
 
 Restart continuity is reported separately. Each process run writes its own
@@ -215,7 +244,7 @@ signed recovery seal. A valid seal is reported as an attested discontinuity:
 the damage stays a finding and the doctor still exits nonzero. A seal records
 what Pipelock observed; it does not prove the damage was accidental.`,
 		Args: cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
+		RunE: cliutil.WithOperatorPaths(func(cmd *cobra.Command, args []string) error {
 			report, err := runEvidenceDoctor(args[0])
 			if err != nil {
 				if writeErr := writeEvidenceCorpusMetric(prometheusTextfile, false); writeErr != nil {
@@ -240,7 +269,7 @@ what Pipelock observed; it does not prove the damage was accidental.`,
 				return cliutil.ExitCodeError(cliutil.ExitGeneral, errors.New("evidence doctor found restart-continuity link findings"))
 			}
 			return nil
-		},
+		}),
 	}
 	cmd.Flags().StringVar(&prometheusTextfile, "prometheus-textfile", "", "write the corpus-integrity result in Prometheus textfile format")
 	return cmd
@@ -300,15 +329,29 @@ func runEvidenceDoctorSnapshot(dir string, afterScan func()) (evidenceDoctorRepo
 		return evidenceDoctorReport{}, fmt.Errorf("%q is not a directory", dir)
 	}
 
+	switch err := receiptinput.RefuseDoctorTree(cleanDir, "evidence doctor", "the evidence doctor", maxEvidenceDoctorFiles); {
+	case errors.Is(err, receiptinput.ErrUnsupported):
+		return evidenceDoctorReport{}, err
+	case errors.Is(err, recorder.ErrEvidenceReadLimitExceeded):
+		return evidenceDoctorReport{
+			Dir: cleanDir, ReadIncomplete: true,
+			Findings: []evidenceDoctorFinding{{Kind: "directory_read_error", Message: err.Error()}},
+		}, nil
+	}
 	locations, err := recorder.DiscoverEvidenceLocations(cleanDir)
 	if err != nil {
 		// Discovery failures leave the corpus unavailable, without establishing
 		// corruption. Preserve a nonzero result and a zero health metric.
+		kind := "directory_read_error"
+		var pathErr *os.PathError
+		if errors.As(err, &pathErr) && evidencename.IsLegacyReceiptCandidate(filepath.Base(pathErr.Path)) {
+			kind = "file_read_unavailable"
+		}
 		return evidenceDoctorReport{
 			Dir:            cleanDir,
 			ReadIncomplete: true,
 			Findings: []evidenceDoctorFinding{{
-				Kind:    "directory_read_error",
+				Kind:    kind,
 				Message: "discover evidence locations: " + err.Error(),
 			}},
 		}, nil
@@ -316,11 +359,19 @@ func runEvidenceDoctorSnapshot(dir string, afterScan func()) (evidenceDoctorRepo
 	if len(locations) == 0 || locations[0].ID != "" {
 		locations = append([]recorder.EvidenceLocation{{Root: cleanDir, Dir: cleanDir}}, locations...)
 	}
+	for _, location := range locations {
+		if location.Dir != cleanDir {
+			if err := receiptinput.Refuse(location.Dir, "evidence doctor", "the evidence doctor"); errors.Is(err, receiptinput.ErrUnsupported) {
+				return evidenceDoctorReport{}, err
+			}
+		}
+	}
 	before, err := doctorCorpusInventory(locations)
 	if err != nil {
 		return inconclusiveDoctorReport(cleanDir, err), nil
 	}
-	report, scanErr := scanEvidenceDoctorLocations(cleanDir, locations)
+	nativeRead := make(map[string]nativeSight)
+	report, scanErr := scanEvidenceDoctorLocations(cleanDir, locations, nativeRead)
 	if afterScan != nil {
 		afterScan()
 	}
@@ -330,34 +381,42 @@ func runEvidenceDoctorSnapshot(dir string, afterScan func()) (evidenceDoctorRepo
 	}
 	afterRoot, rootErr := os.Stat(cleanDir)
 	after, inventoryErr := doctorCorpusInventory(afterLocations)
-	if discoverErr != nil || rootErr != nil || !os.SameFile(info, afterRoot) || inventoryErr != nil || !before.stableWith(after) {
+	if discoverErr != nil || rootErr != nil || !os.SameFile(info, afterRoot) || inventoryErr != nil || !before.stableWith(after) || !nativeStreamsUnchanged(nativeRead) {
 		return inconclusiveDoctorReport(cleanDir, recorder.ErrEvidenceChanged), nil
 	}
 	return report, scanErr
 }
 
-func scanEvidenceDoctorLocations(cleanDir string, locations []recorder.EvidenceLocation) (evidenceDoctorReport, error) {
+func scanEvidenceDoctorLocations(cleanDir string, locations []recorder.EvidenceLocation, nativeRead map[string]nativeSight) (evidenceDoctorReport, error) {
 	if len(locations) == 0 {
 		locations = []recorder.EvidenceLocation{{Root: cleanDir, Dir: cleanDir}}
 	}
-	report := evidenceDoctorReport{Dir: cleanDir}
+	epochManaged := len(locations) > 1 && recorder.IsEpochManagedLocations(locations)
+	report := evidenceDoctorReport{Dir: cleanDir, Omitted: make(map[string]int)}
+	epochDirs := make([]string, 0, len(locations))
 	for _, location := range locations {
+		epochDirs = append(epochDirs, location.Dir)
 		grouped, groupErr := hasReceiptGroupArtifacts(location.Dir)
 		if groupErr != nil {
 			return evidenceDoctorReport{}, groupErr
 		}
 		d := &evidenceDoctor{
-			dir:          location.Dir,
-			location:     location,
-			sidecarFiles: make(map[string]struct{}),
-			receiptRefs:  make(map[string][]doctorChainRef),
-			escrowRefs:   make(map[string][]doctorEntryRef),
+			dir:            location.Dir,
+			location:       location,
+			sidecarFiles:   make(map[string]struct{}),
+			receiptRefs:    make(map[string][]doctorChainRef),
+			escrowRefs:     make(map[string][]doctorEntryRef),
+			nativeRuns:     make(map[string]doctorNativeClaim),
+			nativeRead:     nativeRead,
+			skipContinuity: epochManaged,
 		}
 		d.scan()
 		report.Continuity = append(report.Continuity, d.continuity...)
 		report.FilesRead += d.filesRead
 		report.Findings = append(report.Findings, d.findings...)
-		report.Truncated = report.Truncated || d.truncated
+		for kind, count := range d.omitted {
+			report.Omitted[kind] += count
+		}
 		report.ScanTruncated = report.ScanTruncated || d.scanTruncated
 		report.ReadIncomplete = report.ReadIncomplete || d.readIncomplete
 		report.StructuralDamage = report.StructuralDamage || d.structuralDamage
@@ -370,13 +429,18 @@ func scanEvidenceDoctorLocations(cleanDir string, locations []recorder.EvidenceL
 			})
 		}
 	}
+	if epochManaged {
+		report.Continuity = append(report.Continuity, checkDoctorContinuityDirs(cleanDir, epochDirs)...)
+	}
 	return report, nil
 }
 
 func (d *evidenceDoctor) scan() {
 	d.scanSnapshot(func() {
 		d.scanFiles()
-		d.continuity = checkDoctorContinuity(d.dir)
+		if !d.skipContinuity {
+			d.continuity = checkDoctorContinuity(d.dir)
+		}
 	})
 }
 
@@ -398,6 +462,7 @@ func (d *evidenceDoctor) scanSnapshot(scan func()) {
 		// Neither damage nor health is established by an unstable corpus. Do
 		// not publish findings assembled from different versions of its files.
 		d.findings = nil
+		d.omitted = nil
 		d.structuralDamage = false
 		d.readIncomplete = true
 		d.continuity = []doctorContinuity{{Dir: d.dir, Err: err.Error()}}
@@ -448,6 +513,7 @@ func (d *evidenceDoctor) scanFiles() {
 	d.detectRecorderDamage()
 	d.detectEscrowCollisions()
 	d.detectReceiptDamage()
+	d.detectNativeRunDamage()
 }
 
 func readEvidenceDoctorDir(location recorder.EvidenceLocation) ([]os.DirEntry, int, error) {
@@ -608,6 +674,7 @@ func (d *evidenceDoctor) scanReceiptEntry(path string, entry recorder.Entry) {
 			Hash:     hash,
 			Label:    "action_receipt signer=" + shortDoctorHash(r.SignerKey),
 		})
+		d.noteNativeRun(entry.SessionID, r)
 	case "evidence_receipt":
 		raw, ok := rawEntryDetail(entry)
 		if !ok {
@@ -722,6 +789,246 @@ func (d *evidenceDoctor) detectEscrowCollisions() {
 	}
 }
 
+// noteNativeRun records the run an open or close names after that receipt
+// passes VerifyInternalConsistencyOnly. The doctor holds no pinned keys, so a
+// receipt re-signed with a different key is not caught here; use verify-receipt
+// with a trusted key.
+func (d *evidenceDoctor) noteNativeRun(session string, r receipt.Receipt) {
+	ctrl := r.ActionRecord.SessionControl
+	if ctrl == nil || d.nativeRuns == nil {
+		return
+	}
+	// A heartbeat names no run to audit. One that carries another payload does,
+	// and must not hide it behind its kind.
+	if ctrl.Kind == receipt.SessionControlHeartbeat && ctrl.Heartbeat != nil && ctrl.Open == nil && ctrl.Close == nil {
+		return
+	}
+	if err := receipt.VerifyInternalConsistencyOnly(r); err != nil {
+		d.addFinding("session_control_invalid", fmt.Sprintf("session %s chain_seq %d: %v", session, r.ActionRecord.ChainSeq, err))
+		return
+	}
+	run, shapeErr := nativeControlRun(ctrl)
+	if shapeErr != nil {
+		d.addFinding("session_control_invalid", fmt.Sprintf("session %s chain_seq %d: %v", session, r.ActionRecord.ChainSeq, shapeErr))
+		return
+	}
+	// The run ID becomes a directory name. Any other form, including an empty
+	// one, would skip the audit or look in the wrong place and could pass for
+	// a run from before native evidence.
+	if r.ActionRecord.RunNonce != run || !ael.ValidRunID(run) {
+		d.addFinding("session_control_invalid", fmt.Sprintf("session %s chain_seq %d: invalid run_nonce %q", session, r.ActionRecord.ChainSeq, run))
+		return
+	}
+	claim := d.nativeRuns[run]
+	if nativeClaimDisagrees(claim, ctrl.Kind, session, r) {
+		if !claim.conflict {
+			claim.conflict = true
+			d.addFinding("session_control_invalid", fmt.Sprintf("session %s chain_seq %d: run %s is claimed by more than one session or signer", session, r.ActionRecord.ChainSeq, run))
+		}
+		if ctrl.Kind == receipt.SessionControlClose {
+			claim.closed = true
+		}
+		d.nativeRuns[run] = claim
+		return
+	}
+	switch ctrl.Kind {
+	case receipt.SessionControlOpen:
+		claim.signer = r.SignerKey
+		claim.session = session
+		claim.opened = r.ActionRecord.Timestamp
+	case receipt.SessionControlClose:
+		claim.closed = true
+		if claim.session == "" {
+			claim.session = session
+		}
+		if claim.signer == "" {
+			claim.signer = r.SignerKey
+		}
+	}
+	d.nativeRuns[run] = claim
+}
+
+// nativeControlRun returns the run id from the one payload that matches kind.
+// A mismatched or missing payload is not a run the doctor may skip.
+func nativeControlRun(ctrl *receipt.SessionControl) (string, error) {
+	if ctrl == nil {
+		return "", errors.New("missing session control")
+	}
+	switch ctrl.Kind {
+	case receipt.SessionControlOpen:
+		if ctrl.Open == nil || ctrl.Heartbeat != nil || ctrl.Close != nil {
+			return "", errors.New("session_open payload does not match kind")
+		}
+		return ctrl.Open.RunNonce, nil
+	case receipt.SessionControlClose:
+		if ctrl.Close == nil || ctrl.Open != nil || ctrl.Heartbeat != nil {
+			return "", errors.New("session_close payload does not match kind")
+		}
+		return ctrl.Close.RunNonce, nil
+	case receipt.SessionControlHeartbeat:
+		return "", errors.New("heartbeat payload does not match kind")
+	default:
+		return "", errors.New("unsupported session control kind")
+	}
+}
+
+func nativeClaimDisagrees(claim doctorNativeClaim, kind receipt.SessionControlKind, session string, r receipt.Receipt) bool {
+	if claim.signer != "" && claim.signer != r.SignerKey {
+		return true
+	}
+	if claim.session != "" && claim.session != session {
+		return true
+	}
+	return kind == receipt.SessionControlOpen && !claim.opened.IsZero() && !claim.opened.Equal(r.ActionRecord.Timestamp)
+}
+
+// detectNativeRunDamage checks the native evidence of every run whose signed
+// receipt close is present. Receipt-chain verification does not read that file,
+// so a missing close or an invalid record is reported here.
+func (d *evidenceDoctor) detectNativeRunDamage() {
+	if len(d.nativeRuns) == 0 {
+		return
+	}
+	runs := make([]string, 0, len(d.nativeRuns))
+	for run, claim := range d.nativeRuns {
+		if claim.closed && claim.signer != "" {
+			runs = append(runs, run)
+		}
+	}
+	sort.Strings(runs)
+	var absent []string
+	for _, run := range runs {
+		claim := d.nativeRuns[run]
+		where := fmt.Sprintf("session %s run %s", claim.session, run)
+		if _, err := os.Lstat(filepath.Join(d.dir, "ael", run)); errors.Is(err, fs.ErrNotExist) {
+			absent = append(absent, run)
+			continue
+		} else if err != nil {
+			d.addIncompleteRead(where+" native evidence", err)
+			continue
+		}
+		// A live or unprobeable writer may still be closing. A missing lock file is
+		// taken as no writer: a writer keeps its lock file, copied evidence has none,
+		// and Windows can't probe one that is present. Probe before reading, so a
+		// stopped writer's bytes are final. A log that verifies has its signed close, so
+		// it needs no such proof. The snapshot is what catches a rewrite after that
+		// verify returns.
+		gone, probeErr := recorder.EvidenceRunWriterGone(d.dir, claim.session)
+		d.rememberNativeConsumed(run, claim.signer)
+		_, err := ael.VerifyRun(d.dir, run, claim.signer)
+		if err == nil {
+			continue
+		}
+		if (probeErr != nil && !errors.Is(probeErr, fs.ErrNotExist)) || (probeErr == nil && !gone) {
+			d.addIncompleteRead(where+" native evidence, whose writer may still be closing", err)
+			continue
+		}
+		switch {
+		case errors.Is(err, ael.ErrNoSignedClose):
+			d.addFinding("native_close_missing", where+" has a signed receipt close and no signed native close")
+		case recorder.IsEvidenceUnavailable(err), errors.Is(err, ael.ErrStreamTooLarge):
+			d.addIncompleteRead(where+" native evidence", err)
+		default:
+			d.addFinding("native_run_invalid", fmt.Sprintf("%s native evidence does not verify: %v", where, err))
+		}
+	}
+	// Runs from before native evidence never had a directory. One that opened
+	// after another run already had native evidence should have its own, unless
+	// an older binary wrote it, so it is neither damage nor health. The earlier
+	// run may have crashed before its receipt close; its directory still counts.
+	var firstNative time.Time
+	for run, claim := range d.nativeRuns {
+		if claim.opened.IsZero() {
+			continue
+		}
+		if _, err := os.Lstat(filepath.Join(d.dir, "ael", run)); err != nil {
+			if !errors.Is(err, fs.ErrNotExist) {
+				d.addIncompleteRead(fmt.Sprintf("session %s run %s native evidence", claim.session, run), err)
+			}
+			continue
+		}
+		if firstNative.IsZero() || claim.opened.Before(firstNative) {
+			firstNative = claim.opened
+		}
+	}
+	older := 0
+	for _, run := range absent {
+		claim := d.nativeRuns[run]
+		if claim.opened.IsZero() {
+			// Without its signed open nothing dates the run, so it can't be
+			// called older than native evidence.
+			d.addIncompleteRead(fmt.Sprintf("session %s run %s native evidence", claim.session, run), errors.New("directory is missing, and no signed open says when the run started"))
+			continue
+		}
+		if firstNative.IsZero() || !claim.opened.After(firstNative) {
+			older++
+			continue
+		}
+		d.addIncompleteRead(fmt.Sprintf("session %s run %s native evidence", claim.session, run), errors.New("directory is missing, though an earlier run has one"))
+	}
+	if older != 0 {
+		d.addFinding("native_run_absent", fmt.Sprintf("%d closed run(s) have no native evidence directory, which is normal only for runs recorded before native evidence existed", older))
+	}
+}
+
+// nativeConsumedPaths lists every file and directory VerifyRun reads for one
+// finished run. The published key path is included only when signer is the
+// lowercase hex key VerifyRun will accept; otherwise VerifyRun rejects the
+// signer before trusting a key file.
+func nativeConsumedPaths(dir, run, signerHex string) []string {
+	clean := filepath.Clean(dir)
+	runDir := filepath.Join(clean, "ael", run)
+	paths := []string{
+		filepath.Join(clean, "ael"),
+		runDir,
+		filepath.Join(runDir, "keys"),
+		filepath.Join(runDir, "recorders"),
+		filepath.Join(runDir, "manifest.json"),
+		filepath.Join(runDir, "recorders", "pipelock.jsonl"),
+	}
+	pub, err := hex.DecodeString(signerHex)
+	if err != nil || len(pub) != ed25519.PublicKeySize || strings.ToLower(signerHex) != signerHex {
+		return paths
+	}
+	sum := sha256.Sum256(pub)
+	return append(paths, filepath.Join(runDir, "keys", hex.EncodeToString(sum[:])+".pub"))
+}
+
+// rememberNativeConsumed records the identity of each path VerifyRun consumes.
+// The first sight wins. A missing path stays a recorded absence so a file that
+// appears later is a change. Any other stat or identity error means the audit
+// cannot end healthy.
+func (d *evidenceDoctor) rememberNativeConsumed(run, signer string) {
+	if d.nativeRead == nil {
+		d.readIncomplete = true
+		return
+	}
+	for _, path := range nativeConsumedPaths(d.dir, run, signer) {
+		if _, seen := d.nativeRead[path]; seen {
+			continue
+		}
+		info, err := os.Lstat(path)
+		if errors.Is(err, fs.ErrNotExist) {
+			d.nativeRead[path] = nativeSight{absent: true}
+			continue
+		}
+		label := path
+		if rel, relErr := filepath.Rel(d.dir, path); relErr == nil {
+			label = rel
+		}
+		if err != nil {
+			d.addIncompleteRead(label, err)
+			continue
+		}
+		identity, err := recorder.EvidenceMetadataIdentity(path, info)
+		if err != nil {
+			d.addIncompleteRead(label, err)
+			continue
+		}
+		d.nativeRead[path] = nativeSight{identity: identity}
+	}
+}
+
 func (d *evidenceDoctor) detectReceiptDamage() {
 	for chain, refs := range d.receiptRefs {
 		bySeq := make(map[uint64][]doctorChainRef)
@@ -802,8 +1109,12 @@ func (d *evidenceDoctor) addFinding(kind, message string) {
 	if doctorFindingDamaged(kind) {
 		d.structuralDamage = true
 	}
-	if len(d.findings) >= maxEvidenceDoctorFindings {
-		d.truncated = true
+	if len(d.findings) >= maxEvidenceDoctorFindings &&
+		slices.ContainsFunc(d.findings, func(f evidenceDoctorFinding) bool { return f.Kind == kind }) {
+		if d.omitted == nil {
+			d.omitted = make(map[string]int)
+		}
+		d.omitted[kind]++
 		return
 	}
 	d.findings = append(d.findings, evidenceDoctorFinding{Kind: kind, Message: message})
@@ -811,7 +1122,7 @@ func (d *evidenceDoctor) addFinding(kind, message string) {
 
 func doctorFindingDamaged(kind string) bool {
 	switch kind {
-	case "file_read_limit", "file_read_unavailable", "directory_read_error", "group_verification_required":
+	case "file_read_limit", "file_read_unavailable", "directory_read_error", "group_verification_required", "native_run_absent":
 		return false
 	default:
 		return true
@@ -825,88 +1136,6 @@ func (d *evidenceDoctor) addIncompleteRead(name string, err error) {
 		return
 	}
 	d.addFinding("file_read_unavailable", fmt.Sprintf("%s: evidence unavailable; restore access or stop the writer and retry: %v", name, err))
-}
-
-func printEvidenceDoctorReport(cmd *cobra.Command, report evidenceDoctorReport) {
-	out := cmd.OutOrStdout()
-
-	verdict := "healthy"
-	switch {
-	case !report.Conclusive():
-		// Absence of findings over a partial scan is not health.
-		verdict = "inconclusive"
-	case report.Damaged():
-		verdict = "damaged"
-	}
-	_, _ = fmt.Fprintf(out, "evidence doctor: %s (%s, %d JSONL file(s) read)\n", verdict, report.Dir, report.FilesRead)
-	if report.ScanTruncated {
-		_, _ = fmt.Fprintf(out,
-			"scan incomplete: skipped %d file(s) beyond the %d-file budget; absence of damage is NOT confirmed\n",
-			report.FilesSkipped, maxEvidenceDoctorFiles)
-	} else if report.ReadIncomplete {
-		_, _ = fmt.Fprintln(out, "scan incomplete: evidence was unavailable, exceeded the diagnostic read budget, or requires signed group verification; absence of damage is NOT confirmed")
-	} else if len(report.Findings) == 0 {
-		_, _ = fmt.Fprintln(out, "structure: no damage found")
-	} else {
-		_, _ = fmt.Fprintf(out, "structure: %d finding(s)\n", len(report.Findings))
-	}
-	printDoctorContinuity(out, report.Continuity)
-	if len(report.Findings) == 0 {
-		return
-	}
-
-	// Summary first. On a badly forked directory the per-finding detail runs to
-	// hundreds of lines, and an operator needs the shape before the specifics.
-	counts := make(map[string]int, len(report.Findings))
-	kinds := make([]string, 0, len(report.Findings))
-	for _, finding := range report.Findings {
-		if _, seen := counts[finding.Kind]; !seen {
-			kinds = append(kinds, finding.Kind)
-		}
-		counts[finding.Kind]++
-	}
-	sort.Strings(kinds)
-	_, _ = fmt.Fprintf(out, "summary: %d finding(s) across %d kind(s)\n", len(report.Findings), len(kinds))
-	for _, kind := range kinds {
-		_, _ = fmt.Fprintf(out, "  %s: %d\n", kind, counts[kind])
-	}
-
-	_, _ = fmt.Fprintln(out, "details:")
-	for _, finding := range report.Findings {
-		_, _ = fmt.Fprintf(out, "- %s: %s\n", finding.Kind, finding.Message)
-	}
-	if report.Truncated {
-		_, _ = fmt.Fprintf(out, "- output_truncated: showing first %d findings; more damage exists\n", maxEvidenceDoctorFindings)
-	}
-}
-
-// printDoctorContinuity prints restart continuity apart from structure. It
-// always states the limit, because a clean structural result is the easiest
-// thing to misread as proof that no run's evidence went missing.
-func printDoctorContinuity(out io.Writer, results []doctorContinuity) {
-	if len(results) == 0 {
-		return
-	}
-	_, _ = fmt.Fprintln(out, "restart continuity:")
-	for _, c := range results {
-		if c.Err != "" {
-			_, _ = fmt.Fprintf(out, "  %s: check incomplete: %s\n", c.Dir, c.Err)
-			continue
-		}
-		_, _ = fmt.Fprintf(out, "  base %q in %s: %d chain(s), %d linked, %d unlinked, %d link finding(s)\n",
-			c.Base, c.Dir, c.Chains, c.Linked, len(c.Unlinked), len(c.Findings))
-		for _, s := range c.Unlinked {
-			_, _ = fmt.Fprintf(out, "    unlinked: %s\n", s)
-		}
-		for _, s := range c.Discontinuities {
-			_, _ = fmt.Fprintf(out, "    linked across attested discontinuity: %s (damage remains)\n", s)
-		}
-		for _, f := range c.Findings {
-			_, _ = fmt.Fprintf(out, "    - %s: %s: %s\n", f.Kind, f.Session, f.Detail)
-		}
-	}
-	_, _ = fmt.Fprintln(out, "  note: an unlinked run claims no predecessor. That is normal for a first run or concurrent runs,")
-	_, _ = fmt.Fprintln(out, "  and it is also what a deleted link file looks like: structural checks do not establish restart continuity.")
 }
 
 // summarizeDoctorRefs renders at most maxDoctorRefsPerFinding references and

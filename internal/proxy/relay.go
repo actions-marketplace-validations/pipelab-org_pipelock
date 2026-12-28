@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/textproto"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -36,21 +37,30 @@ var hopByHopHeaders = []string{
 func removeHopByHopHeaders(h http.Header) {
 	// Parse Connection header for additional hop-by-hop names.
 	// e.g., "Connection: X-Foo, close" means X-Foo is also hop-by-hop.
-	if connValues := h.Values("Connection"); len(connValues) > 0 {
-		for _, v := range connValues {
-			for _, name := range strings.Split(v, ",") {
-				name = strings.TrimSpace(name)
-				if name != "" {
-					h.Del(name)
-				}
-			}
-		}
+	for _, name := range connectionNominations(h) {
+		h.Del(name)
 	}
 
 	// Remove the standard hop-by-hop headers.
 	for _, header := range hopByHopHeaders {
 		h.Del(header)
 	}
+}
+
+// connectionNominations returns the header names listed in Connection.
+// Names are trimmed of ASCII white space only, exactly as net/http/httputil
+// does before deleting them. Header DLP skips these names as stripped, so a
+// wider trim here would skip a name the reverse proxy still forwards.
+func connectionNominations(h http.Header) []string {
+	var names []string
+	for _, v := range h.Values("Connection") {
+		for name := range strings.SplitSeq(v, ",") {
+			if name = textproto.TrimString(name); name != "" {
+				names = append(names, name)
+			}
+		}
+	}
+	return names
 }
 
 // tunnelBufSize is the buffer size for tunnel relay reads.
@@ -60,6 +70,10 @@ const tunnelBufSize = 32 * 1024
 // idle clock, the absolute deadline, and the kill switch. It is capped at the
 // idle timeout so very short idle timeouts still reap promptly.
 const watchdogPollInterval = 250 * time.Millisecond
+
+type closeWriter interface {
+	CloseWrite() error
+}
 
 // bidirectionalCopy relays data between two connections until the tunnel goes
 // idle, an absolute deadline passes, the kill switch activates, or a side
@@ -172,7 +186,7 @@ func (tr *tunnelRelay) watchdog(done <-chan struct{}) {
 			return
 		case <-ticker.C:
 			if tr.ks != nil && tr.ks.IsActive() {
-				tr.closeBoth()
+				tr.closeBothWithError(errConnectKillSwitch)
 				return
 			}
 			if !tr.deadline.IsZero() && time.Now().After(tr.deadline) {
@@ -200,14 +214,14 @@ func (tr *tunnelRelay) copyDir(dst, src net.Conn) int64 {
 	var total int64
 	for {
 		if tr.ks != nil && tr.ks.IsActive() {
-			tr.closeBoth()
+			tr.closeBothWithError(errConnectKillSwitch)
 			return total
 		}
 		n, err := src.Read(buf)
 		if n > 0 {
 			tr.touch()
 			if tr.ks != nil && tr.ks.IsActive() {
-				tr.closeBoth()
+				tr.closeBothWithError(errConnectKillSwitch)
 				return total
 			}
 			written, wErr := dst.Write(buf[:n])
@@ -228,8 +242,8 @@ func (tr *tunnelRelay) copyDir(dst, src net.Conn) int64 {
 			if errors.Is(err, io.EOF) {
 				// Genuine end of this direction: signal the peer that no more
 				// data is coming, but leave the other direction free to drain.
-				if tc, ok := dst.(*net.TCPConn); ok {
-					_ = tc.CloseWrite()
+				if conn, ok := dst.(closeWriter); ok {
+					_ = conn.CloseWrite()
 				}
 			} else {
 				// Read error (watchdog/airlock close, reset, timeout): tear down.

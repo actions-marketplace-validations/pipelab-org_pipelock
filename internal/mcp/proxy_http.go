@@ -4,6 +4,7 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/blockreason"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/egressobserve"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/jsonrpc"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
@@ -61,12 +63,56 @@ func scanMCPListenerHeadersForTarget(
 	}
 
 	headersToScan := mcpListenerHeadersToScan(headers, cfg)
+	// Listener routing carriers that generic policy did not select still receive
+	// per-value immutable core inspection. Protocol-mandated carriers below keep
+	// their existing full and decoded-parameter checks, including when disabled.
+	if cfg != nil && cfg.Enabled && cfg.ScanHeaders {
+		forwardedNames := make([]string, 0, len(headers))
+		forwardedHeaders := make(map[string][]string, len(headers))
+		for name, values := range headers {
+			canonical := http.CanonicalHeaderKey(name)
+			if _, full := headersToScan[canonical]; full || !mcpListenerForwardedHeader(canonical) {
+				continue
+			}
+			if _, seen := forwardedHeaders[canonical]; !seen {
+				forwardedNames = append(forwardedNames, canonical)
+			}
+			forwardedHeaders[canonical] = append(forwardedHeaders[canonical], values...)
+		}
+		sort.Strings(forwardedNames)
+		for _, canonical := range forwardedNames {
+			values := forwardedHeaders[canonical]
+			for _, value := range values {
+				if value == "" {
+					continue
+				}
+				headerCheck := egressMetrics(ctx).BeginEgressCheck()
+				scanVal := value
+				if canonical == listenerAuthorization && len(values) == 1 {
+					scanVal = scanner.ScrubSigV4AuthorizationForTarget(value, target)
+					if scanVal != value {
+						egressTracker(ctx).sigV4Header()
+					}
+				}
+				result := sc.ScanTextForCoreDLP(ctx, scanVal)
+				egressTracker(ctx).observe(headersSite, egressobserve.Text(result), result.Findings())
+				headerCheck.Finish(egressobserve.Header(result, scanVal != value, false))
+				if !result.Clean {
+					return mcpListenerHeaderDLPFinding(canonical, result)
+				}
+			}
+		}
+	}
+
 	allValues := make([]string, 0)
 	type namedHeaderValue struct{ name, value string }
 	decodedParamValues := make([]namedHeaderValue, 0)
 	for name, values := range headersToScan {
 		if mcpListenerShouldScanHeaderNames(cfg) {
+			headerCheck := egressMetrics(ctx).BeginEgressCheck()
 			result := sc.ScanTextForDLP(ctx, name)
+			egressTracker(ctx).observe(headersSite, egressobserve.Text(result), result.Findings())
+			headerCheck.Finish(egressobserve.Text(result))
 			if !result.Clean {
 				return mcpListenerHeaderDLPFinding(name, result)
 			}
@@ -77,6 +123,7 @@ func scanMCPListenerHeadersForTarget(
 			if value == "" {
 				continue
 			}
+			headerCheck := egressMetrics(ctx).BeginEgressCheck()
 			scanVal := value
 			// Same rule as the forward-proxy header scan: a repeated
 			// Authorization header is not valid HTTP, and scrubbing each
@@ -84,33 +131,53 @@ func scanMCPListenerHeadersForTarget(
 			// joined scan with no access-key ID to find.
 			if http.CanonicalHeaderKey(name) == listenerAuthorization && len(values) == 1 {
 				scanVal = scanner.ScrubSigV4AuthorizationForTarget(value, target)
+				if scanVal != value {
+					egressTracker(ctx).sigV4Header()
+				}
 			}
 			allValues = append(allValues, scanVal)
 			result := sc.ScanTextForDLP(ctx, scanVal)
+			egressTracker(ctx).observe(headersSite, egressobserve.Text(result), result.Findings())
 			if !result.Clean {
+				headerCheck.Finish(egressobserve.Header(result, scanVal != value, false))
 				return mcpListenerHeaderDLPFinding(name, result)
 			}
 			if strings.HasPrefix(strings.ToLower(name), mcpParamHeaderPrefix) {
 				decoded, ok := decodeMCPHeaderValue(value)
 				if !ok {
+					obs := egressobserve.Header(result, false, true)
+					egressTracker(ctx).observe(headersSite, obs, nil)
+					headerCheck.Finish(obs)
 					return &mcpListenerHeaderDLPResult{header: name, reason: blockreason.BadRequest}
 				}
 				if response := sc.ScanResponse(ctx, decoded); !response.Clean {
+					obs := egressobserve.Header(result, false, true)
+					egressTracker(ctx).observe(headersSite, obs, nil)
+					headerCheck.Finish(obs)
 					if response.Failed() {
 						return &mcpListenerHeaderDLPResult{header: name, reason: blockreason.ParseError}
 					}
 					return &mcpListenerHeaderDLPResult{header: name, reason: blockreason.PromptInjection}
 				}
+				headerCheck.Finish(egressobserve.Text(result))
 				decodedParamValues = append(decodedParamValues, namedHeaderValue{name: strings.ToLower(name), value: decoded})
 				if decoded != value {
+					extraCheck := egressMetrics(ctx).BeginEgressCheck()
 					result = sc.ScanTextForDLP(ctx, decoded)
+					egressTracker(ctx).observe(headersSite, egressobserve.Text(result), result.Findings())
+					extraCheck.Finish(egressobserve.Text(result))
 					if !result.Clean {
 						return mcpListenerHeaderDLPFinding(name, result)
 					}
 				}
+			} else {
+				headerCheck.Finish(egressobserve.Header(result, scanVal != value, false))
 			}
 			if mcpListenerShouldScanHeaderNames(cfg) {
+				extraCheck := egressMetrics(ctx).BeginEgressCheck()
 				result = sc.ScanTextForDLP(ctx, name+scanVal)
+				egressTracker(ctx).observe(headersSite, egressobserve.Text(result), result.Findings())
+				extraCheck.Finish(egressobserve.Text(result))
 				if !result.Clean {
 					return mcpListenerHeaderDLPFinding(name, result)
 				}
@@ -120,7 +187,10 @@ func scanMCPListenerHeadersForTarget(
 
 	if len(allValues) > 1 {
 		sort.Strings(allValues)
+		headerCheck := egressMetrics(ctx).BeginEgressCheck()
 		result := sc.ScanTextForDLP(ctx, strings.Join(allValues, "\n"))
+		egressTracker(ctx).observe(headersSite, egressobserve.Text(result), result.Findings())
+		headerCheck.Finish(egressobserve.Text(result))
 		if !result.Clean {
 			return mcpListenerHeaderDLPFinding("(joined)", result)
 		}
@@ -136,7 +206,10 @@ func scanMCPListenerHeadersForTarget(
 		for i := range decodedParamValues {
 			joined[i] = decodedParamValues[i].value
 		}
+		headerCheck := egressMetrics(ctx).BeginEgressCheck()
 		result := sc.ScanTextForDLP(ctx, strings.Join(joined, "\n"))
+		egressTracker(ctx).observe(headersSite, egressobserve.Text(result), result.Findings())
+		headerCheck.Finish(egressobserve.Text(result))
 		if !result.Clean {
 			return mcpListenerHeaderDLPFinding("(joined decoded parameters)", result)
 		}
@@ -203,6 +276,18 @@ func mcpListenerHeadersToScan(headers http.Header, cfg *config.RequestBodyScanni
 	return out
 }
 
+// mcpListenerForwardedHeader mirrors forwardListenerUpstreamHeaders. It is
+// conservative about method-specific carriers: inspect before routing decides
+// which of these client-controlled bytes the upstream will receive.
+func mcpListenerForwardedHeader(name string) bool {
+	switch http.CanonicalHeaderKey(name) {
+	case listenerAuthorization, "Mcp-Session-Id", listenerProtocolVersion,
+		listenerMCPMethod, listenerMCPName, "A2a-Extensions", "A2a-Version", http.CanonicalHeaderKey(listenerLastEventID):
+		return true
+	}
+	return strings.HasPrefix(strings.ToLower(name), mcpParamHeaderPrefix)
+}
+
 func mcpListenerExplicitHeaders(headers http.Header, names []string) map[string][]string {
 	out := make(map[string][]string)
 	for _, name := range names {
@@ -257,6 +342,44 @@ func validateRPCStructure(msg []byte) string {
 	// Method must be a JSON string (starts with quote).
 	if env.Method[0] != '"' {
 		return "method must be a string"
+	}
+	return ""
+}
+
+// validateMCPClientReply checks the methodless JSON-RPC response sent to a
+// server-initiated request. In particular, it cannot carry request routing.
+func validateMCPClientReply(body []byte) string {
+	var env struct {
+		JSONRPC string          `json:"jsonrpc"`
+		Method  json.RawMessage `json:"method"`
+		Params  json.RawMessage `json:"params"`
+		ID      json.RawMessage `json:"id"`
+		Result  json.RawMessage `json:"result"`
+		Error   json.RawMessage `json:"error"`
+	}
+	if err := json.Unmarshal(body, &env); err != nil || env.JSONRPC != jsonrpc.Version ||
+		len(env.Method) != 0 || len(env.Params) != 0 || (len(env.Result) == 0) == (len(env.Error) == 0) {
+		return "invalid JSON-RPC response envelope"
+	}
+	var id any
+	decoder := json.NewDecoder(bytes.NewReader(env.ID))
+	decoder.UseNumber()
+	if err := decoder.Decode(&id); err != nil {
+		return "invalid JSON-RPC response ID"
+	}
+	switch id.(type) {
+	case string, json.Number:
+	default:
+		return "invalid JSON-RPC response ID"
+	}
+	if len(env.Error) != 0 {
+		var detail struct {
+			Code    *int    `json:"code"`
+			Message *string `json:"message"`
+		}
+		if err := json.Unmarshal(env.Error, &detail); err != nil || detail.Code == nil || detail.Message == nil {
+			return "invalid JSON-RPC response error"
+		}
 	}
 	return ""
 }

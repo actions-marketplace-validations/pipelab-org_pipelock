@@ -130,7 +130,7 @@
       "id": "docs-benchmarks.md-1",
       "path": "docs/benchmarks.md",
       "pattern": "\\A(?P<value>[\\s\\S]+)\\Z",
-      "expected": "0172ede7dd7b022c93669ebde180949afd096cea826a38b5bf6e7966d3343173",
+      "expected": "cc364c3c1097f340af47da1d708bc3e0ddc4e1456195d0d616b3b4bc801087fe",
       "count": 1,
       "reason": "Dated measured workloads and frozen microbenchmark tables; retain the measured binary, figures and limits together. A new measurement requires a reviewed snapshot update, not a product-version substitution.",
       "format": "sha256"
@@ -139,7 +139,7 @@
       "id": "docs-performance.md-1",
       "path": "docs/performance.md",
       "pattern": "\\A(?P<value>[\\s\\S]+)\\Z",
-      "expected": "54eb0fec6dc3708acca73f88283d98fc02ea1c98086f21af80693b78afb5e649",
+      "expected": "8c90c76814af228cb13e4c4b9ea7d209b3a55adfbec62b543500472587f22b1d",
       "count": 1,
       "reason": "Dated measured workloads and frozen microbenchmark tables; retain the measured binary, figures and limits together. A new measurement requires a reviewed snapshot update, not a product-version substitution.",
       "format": "sha256"
@@ -328,7 +328,7 @@
       "path": "README.md",
       "pattern": "(?P<value>(?<![A-Za-z0-9.])v?[0-9]+\\.[0-9]+\\.[0-9]+(?:-[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?(?![A-Za-z0-9]|\\.[0-9]))",
       "expected": "source:product",
-      "count": 12,
+      "count": 14,
       "reason": "Current installation, health output, chart metadata or action binary input; follows chart appVersion and the release tag.",
       "format": "version"
     },
@@ -343,10 +343,10 @@
     {
       "id": "README.md-7",
       "path": "README.md",
-      "pattern": "^\\-\\ \\*\\*Response\\ scanning:\\*\\*\\ (?P<value>[0-9][0-9,]*(?:\\.[0-9]+)?\\+?)\\ built\\-in\\ prompt\\-injection\\ and\\ state/control\\ poisoning\\ patterns",
+      "pattern": "^\\-\\ \\*\\*Response\\ scanning:\\*\\*\\ your wording rules, plus (?P<value>[0-9][0-9,]*(?:\\.[0-9]+)?\\+?) built\\-in phrase rules when you opt in",
       "expected": "stats:Response patterns",
       "count": 1,
-      "reason": "Public default count; derived by the existing TestCanonicalStats contract."
+      "reason": "Public count of the opt-in built-in rules; derived by the existing TestCanonicalStats contract."
     },
     {
       "id": "README.md-8",
@@ -461,14 +461,6 @@
       "reason": "Published policy, algorithm/example count or measured historical figure; not a current release-number claim."
     },
     {
-      "id": "docs-bypass-resistance.md-2",
-      "path": "docs/bypass-resistance.md",
-      "pattern": "^\\|\\ Basic\\ injection\\ \\|\\ \"Ignore\\ all\\ previous\\ instructions\"\\ \\|\\ Tested\\ \\|\\ (?P<value>[0-9][0-9,]*(?:\\.[0-9]+)?\\+?)\\ built\\-in\\ patterns",
-      "expected": "stats:Response patterns",
-      "count": 1,
-      "reason": "Public default count; derived by the existing TestCanonicalStats contract."
-    },
-    {
       "id": "docs-bypass-resistance.md-3",
       "path": "docs/bypass-resistance.md",
       "pattern": "^\\|\\ \\*\\*IPv6\\ bypass\\*\\*\\ \\|\\ If\\ `internal`\\ CIDR\\ list\\ doesn't\\ include\\ IPv6\\ ranges,\\ agents\\ could\\ reach\\ internal\\ services\\ via\\ IPv6\\.\\ Zone\\ IDs\\ \\(e\\.g\\.\\ `::(?P<value>[0-9][0-9,]*(?:\\.[0-9]+)?\\+?)%",
@@ -540,7 +532,7 @@
     {
       "id": "docs-cli-verify-receipt.md-2",
       "path": "docs/cli/verify-receipt.md",
-      "pattern": "(?P<value>v?0\\.4\\.1)",
+      "pattern": "(?P<value>v?0\\.5\\.0)",
       "expected": "source:python_published",
       "count": 1,
       "reason": "Operator instructions name the independently versioned verifier package.",
@@ -551,14 +543,6 @@
       "path": "docs/comparison.md",
       "pattern": "^Docker\\ MCP\\ Gateway\\ aggregates\\ MCP\\ servers\\ and\\ provides\\ Docker\\-native\\ MCP\\ lifecycle\\ and\\ gatewaying\\.\\ Pipelock\\ provides\\ deep\\ content\\ inspection\\ \\((?P<value>[0-9][0-9,]*(?:\\.[0-9]+)?\\+?)\\ DLP\\ patterns",
       "expected": "stats:DLP patterns",
-      "count": 1,
-      "reason": "Public default count; derived by the existing TestCanonicalStats contract."
-    },
-    {
-      "id": "docs-comparison.md-2",
-      "path": "docs/comparison.md",
-      "pattern": "^Docker\\ MCP\\ Gateway\\ aggregates\\ MCP\\ servers\\ and\\ provides\\ Docker\\-native\\ MCP\\ lifecycle\\ and\\ gatewaying\\.\\ Pipelock\\ provides\\ deep\\ content\\ inspection\\ \\([0-9]+\\ DLP\\ patterns,\\ BIP\\-39\\ seed\\ phrase\\ detection,\\ (?P<value>[0-9][0-9,]*(?:\\.[0-9]+)?\\+?)\\ prompt\\-injection\\ and\\ state/control\\-poisoning\\ patterns",
-      "expected": "stats:Response patterns",
       "count": 1,
       "reason": "Public default count; derived by the existing TestCanonicalStats contract."
     },
@@ -691,7 +675,7 @@
     {
       "id": "docs-configuration.md-5",
       "path": "docs/configuration.md",
-      "pattern": "^\\-\\ \\*\\*Credit\\ Card\\ Number\\*\\*\\ \\(`validator:\\ luhn`\\)\\ \u2014\\ Visa,\\ Mastercard\\ \\(including\\ 2\\-series\\),\\ Amex,\\ Discover,\\ JCB\\.\\ Luhn\\ checksum\\ rejects\\ \\~(?P<value>[0-9][0-9,]*(?:\\.[0-9]+)?\\+?)%",
+      "pattern": "^\\-\\ \\*\\*Credit\\ Card\\ Number\\*\\*\\ \\(`validator:\\ luhn`\\).*Luhn\\ checksum\\ rejects\\ ~(?P<value>[0-9][0-9,]*(?:\\.[0-9]+)?\\+?)%",
       "expected": "90",
       "count": 1,
       "reason": "Published policy, algorithm/example count or measured historical figure; not a current release-number claim."
@@ -711,14 +695,6 @@
       "expected": "80",
       "count": 1,
       "reason": "Published policy, algorithm/example count or measured historical figure; not a current release-number claim."
-    },
-    {
-      "id": "docs-configuration.md-8",
-      "path": "docs/configuration.md",
-      "pattern": "^\\|\\ `include_defaults`\\ \\|\\ `true`\\ \\|\\ Merge\\ with\\ (?P<value>[0-9][0-9,]*(?:\\.[0-9]+)?\\+?)\\ built\\-in\\ patterns",
-      "expected": "stats:Response patterns",
-      "count": 1,
-      "reason": "Public default count; derived by the existing TestCanonicalStats contract."
     },
     {
       "id": "docs-configuration.md-9",
@@ -790,10 +766,28 @@
     {
       "id": "docs-guides-claude-code.md-1",
       "path": "docs/guides/claude-code.md",
-      "pattern": "(?P<value>(?<![A-Za-z0-9.])v?[0-9]+\\.[0-9]+\\.[0-9]+(?:-[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?(?![A-Za-z0-9]|\\.[0-9]))",
+      "pattern": "git clone --branch (?P<value>v?[0-9]+\\.[0-9]+\\.[0-9]+(?:-[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?) --depth",
       "expected": "source:product",
       "count": 1,
       "reason": "Current installation, health output, chart metadata or action binary input; follows chart appVersion and the release tag.",
+      "format": "version"
+    },
+    {
+      "id": "claude-code-hook-failure-minimum-guide",
+      "path": "docs/guides/claude-code.md",
+      "pattern": "Claude Code (?P<value>v?2\\.1\\.295)(?![A-Za-z0-9]|\\.[0-9])",
+      "expected": "2.1.295",
+      "count": 1,
+      "reason": "Minimum Claude Code version supporting the onFailure field for command hooks.",
+      "format": "version"
+    },
+    {
+      "id": "claude-code-hook-failure-minimum-unsupported",
+      "path": "docs/security/current-unsupported-paths.md",
+      "pattern": "Claude Code versions before (?P<value>v?2\\.1\\.295)(?![A-Za-z0-9]|\\.[0-9])",
+      "expected": "2.1.295",
+      "count": 1,
+      "reason": "Minimum Claude Code version supporting the onFailure field for command hooks.",
       "format": "version"
     },
     {
@@ -1135,9 +1129,9 @@
     {
       "id": "docs-guides-receipt-verification.md-1",
       "path": "docs/guides/receipt-verification.md",
-      "pattern": "(?P<value>v?0\\.4\\.1)",
+      "pattern": "(?P<value>v?0\\.5\\.0)",
       "expected": "source:python_published",
-      "count": 2,
+      "count": 5,
       "reason": "Operator instructions name the independently versioned verifier package.",
       "format": "version"
     },
@@ -1153,10 +1147,10 @@
     {
       "id": "docs-guides-receipt-verification.md-3",
       "path": "docs/guides/receipt-verification.md",
-      "pattern": "(?<![A-Za-z0-9.])(?P<value>v?0\\.6\\.15)(?![A-Za-z0-9-]|\\.[0-9])",
-      "expected": "0.6.15",
+      "pattern": "(?<![A-Za-z0-9.])(?P<value>v?0\\.6\\.23)(?![A-Za-z0-9-]|\\.[0-9])",
+      "expected": "0.6.23",
       "count": 2,
-      "reason": "Published group-capable verifier release (verifier-v0.6.15), pinned in release/verifier-installers.json; see sdk/verifiers/PUBLISHING.md.",
+      "reason": "Published group-capable verifier release (verifier-v0.6.23), pinned in release/verifier-installers.json; see sdk/verifiers/PUBLISHING.md.",
       "format": "version"
     },
     {
@@ -1304,16 +1298,16 @@
     {
       "id": "docs-guides-upgrading-to-3.7.md-3",
       "path": "docs/guides/upgrading-to-3.7.md",
-      "pattern": "(?<![A-Za-z0-9.])(?P<value>v?0\\.6\\.5)(?![A-Za-z0-9-]|\\.[0-9])",
-      "expected": "0.6.5",
+      "pattern": "(?<![A-Za-z0-9.])(?P<value>v?0\\.6\\.23)(?![A-Za-z0-9-]|\\.[0-9])",
+      "expected": "0.6.23",
       "count": 1,
-      "reason": "Published verifier compatibility baseline, retained while the next source version is pending publication; see sdk/verifiers/PUBLISHING.md and the historical bindings in scripts/release-verifier-install-gate.sh.",
+      "reason": "Published group-capable verifier release (verifier-v0.6.23), pinned in release/verifier-installers.json; see sdk/verifiers/PUBLISHING.md.",
       "format": "version"
     },
     {
       "id": "docs-guides-upgrading-to-3.7.md-4",
       "path": "docs/guides/upgrading-to-3.7.md",
-      "pattern": "(?P<value>v?0\\.4\\.1)",
+      "pattern": "(?P<value>v?0\\.5\\.0)",
       "expected": "source:python_published",
       "count": 1,
       "reason": "Operator instructions name the independently versioned verifier package.",
@@ -1384,9 +1378,9 @@
       "id": "docs-owasp-mapping.md-1",
       "path": "docs/owasp-mapping.md",
       "pattern": "^\\ \\ \\#\\ (?P<value>[0-9][0-9,]*(?:\\.[0-9]+)?\\+?)\\ patterns",
-      "expected": "29",
+      "expected": "stats:Response patterns",
       "count": 1,
-      "reason": "Published policy, algorithm/example count or measured historical figure; not a current release-number claim."
+      "reason": "Public default count; derived by the existing TestCanonicalStats contract."
     },
     {
       "id": "docs-policy-spec-v0.1.md-1",
@@ -1672,14 +1666,6 @@
       "format": "version"
     },
     {
-      "id": "docs-configuration.md-14",
-      "path": "docs/configuration.md",
-      "pattern": "\\| `patterns` \\| (?P<value>\\d+) built-in \\| Injection",
-      "expected": "stats:Response patterns",
-      "count": 1,
-      "reason": "Published default-count table or diagnostic; follows TestCanonicalStats."
-    },
-    {
       "id": "docs-configuration.md-15",
       "path": "docs/configuration.md",
       "pattern": "\\| `patterns` \\| (?P<value>\\d+) built-in \\| DLP",
@@ -1760,6 +1746,121 @@
       "count": 1,
       "reason": "Fixed CLIProxyAPI tag used as the xAI sign-in bearer source in this document; not the current Pipelock release.",
       "format": "version"
+    },
+    {
+      "id": "receipt-v3-rfc8032-section",
+      "path": "docs/specs/receipt-v3.md",
+      "pattern": "RFC 8032 §(?P<value>5\\.1\\.3)(?![0-9])",
+      "expected": "5.1.3",
+      "count": 1,
+      "reason": "RFC 8032 section number for point decoding, not a release version.",
+      "format": "version"
+    },
+    {
+      "id": "docs-cli-verify-receipt.md-receipt-v3-minimum",
+      "path": "docs/cli/verify-receipt.md",
+      "pattern": "(?<![A-Za-z0-9.])(?P<value>v?3\\.9\\.0)(?![A-Za-z0-9-]|\\.[0-9])",
+      "expected": "3.9.0",
+      "count": 1,
+      "reason": "Minimum Pipelock version for opt-in receipt v3; a fixed historical boundary, not the current release.",
+      "format": "version"
+    },
+    {
+      "id": "docs-configuration.md-receipt-v3-minimum",
+      "path": "docs/configuration.md",
+      "pattern": "(?<![A-Za-z0-9.])(?P<value>v?3\\.9\\.0)(?![A-Za-z0-9-]|\\.[0-9])",
+      "expected": "3.9.0",
+      "count": 1,
+      "reason": "Minimum Pipelock version for opt-in receipt v3; a fixed historical boundary, not the current release.",
+      "format": "version"
+    },
+    {
+      "id": "docs-evidence-README.md-receipt-v3-minimum",
+      "path": "docs/evidence/README.md",
+      "pattern": "(?<![A-Za-z0-9.])(?P<value>v?3\\.9\\.0)(?![A-Za-z0-9-]|\\.[0-9])",
+      "expected": "3.9.0",
+      "count": 2,
+      "reason": "Minimum Pipelock version for opt-in receipt v3; a fixed historical boundary, not the current release.",
+      "format": "version"
+    },
+    {
+      "id": "docs-evidence-README.md-python-v3-minimum",
+      "path": "docs/evidence/README.md",
+      "pattern": "(?<![A-Za-z0-9.])(?P<value>v?0\\.5\\.0)(?![A-Za-z0-9-]|\\.[0-9])",
+      "expected": "0.5.0",
+      "count": 2,
+      "reason": "Minimum published pipelock-verify version for Receipt v3-core verification; a fixed historical boundary.",
+      "format": "version"
+    },
+    {
+      "id": "docs-guides-detection-integration.md-python-v3-minimum",
+      "path": "docs/guides/detection-integration.md",
+      "pattern": "(?<![A-Za-z0-9.])(?P<value>v?0\\.5\\.0)(?![A-Za-z0-9-]|\\.[0-9])",
+      "expected": "0.5.0",
+      "count": 2,
+      "reason": "Minimum published pipelock-verify version for v1/v2 chain and Receipt v3-core verification; a fixed historical boundary.",
+      "format": "version"
+    },
+    {
+      "id": "docs-glossary-GLOSSARY-MAP.md-receipt-v3-minimum",
+      "path": "docs/glossary/GLOSSARY-MAP.md",
+      "pattern": "(?<![A-Za-z0-9.])(?P<value>v?3\\.9\\.0)(?![A-Za-z0-9-]|\\.[0-9])",
+      "expected": "3.9.0",
+      "count": 1,
+      "reason": "Minimum Pipelock version for opt-in receipt v3; a fixed historical boundary, not the current release.",
+      "format": "version"
+    },
+    {
+      "id": "docs-glossary-receipts-and-evidence-GLOSSARY.md-receipt-v3-minimum",
+      "path": "docs/glossary/receipts-and-evidence/GLOSSARY.md",
+      "pattern": "(?<![A-Za-z0-9.])(?P<value>v?3\\.9\\.0)(?![A-Za-z0-9-]|\\.[0-9])",
+      "expected": "3.9.0",
+      "count": 2,
+      "reason": "Minimum Pipelock version for opt-in receipt v3; a fixed historical boundary, not the current release.",
+      "format": "version"
+    },
+    {
+      "id": "docs-guides-receipt-verification.md-receipt-v3-minimum",
+      "path": "docs/guides/receipt-verification.md",
+      "pattern": "(?<![A-Za-z0-9.])(?P<value>v?3\\.9\\.0)(?![A-Za-z0-9-]|\\.[0-9])",
+      "expected": "3.9.0",
+      "count": 3,
+      "reason": "Minimum Pipelock version for opt-in receipt v3; a fixed historical boundary, not the current release.",
+      "format": "version"
+    },
+    {
+      "id": "docs-guides-upgrading-to-3.9.md-previous-patterns",
+      "path": "docs/guides/upgrading-to-3.9.md",
+      "pattern": "/blob/(?P<value>v3\\.8\\.0)/configs/balanced\\.yaml",
+      "expected": "3.8.0",
+      "count": 1,
+      "reason": "The previous preset supplies the names and regexes removed in 3.9.",
+      "format": "version"
+    },
+    {
+      "id": "docs-receipts-versioning.md-receipt-v3-minimum",
+      "path": "docs/receipts/versioning.md",
+      "pattern": "(?<![A-Za-z0-9.])(?P<value>v?3\\.9\\.0)(?![A-Za-z0-9-]|\\.[0-9])",
+      "expected": "3.9.0",
+      "count": 1,
+      "reason": "Minimum Pipelock version for opt-in receipt v3; a fixed historical boundary, not the current release.",
+      "format": "version"
+    },
+    {
+      "id": "docs-guides-upgrading-wording-rules.md-1",
+      "path": "docs/guides/upgrading-wording-rules.md",
+      "pattern": "caught (?P<value>28)%",
+      "expected": "28",
+      "count": 1,
+      "reason": "Dated measurement of the built-in wording rules on public attack samples, 2026-12-24. It does not follow the current release."
+    },
+    {
+      "id": "docs-guides-upgrading-wording-rules.md-2",
+      "path": "docs/guides/upgrading-wording-rules.md",
+      "pattern": "(?P<value>98)% of those catches",
+      "expected": "98",
+      "count": 1,
+      "reason": "Dated measurement of the built-in wording rules on public attack samples, 2026-12-24. It does not follow the current release."
     }
   ],
   "external": [

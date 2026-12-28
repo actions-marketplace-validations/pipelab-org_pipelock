@@ -127,7 +127,7 @@ func TestForwardScanned_TrustedMCPResponseDoesNotContaminateSession(t *testing.T
 	}
 }
 
-func TestForwardScanned_PromptHitMarksSessionHostile(t *testing.T) {
+func TestForwardScanned_WordingPreservesExternalSourceTaint(t *testing.T) {
 	t.Parallel()
 
 	sc := testScannerWithAction(t, config.ActionWarn)
@@ -153,15 +153,12 @@ func TestForwardScanned_PromptHitMarksSessionHostile(t *testing.T) {
 	if !found {
 		t.Fatal("expected injection response to be detected")
 	}
-	if rec.RiskSnapshot().Level != session.TaintExternalHostile {
-		t.Fatalf("taint level = %v, want external_hostile", rec.RiskSnapshot().Level)
-	}
-	if !rec.RiskSnapshot().PromptHit {
-		t.Fatal("expected prompt_hit to be sticky")
+	if risk := rec.RiskSnapshot(); risk.Level != session.TaintExternalUntrusted || !risk.Contaminated || risk.PromptHit {
+		t.Fatalf("expected external source taint without a hostile latch: %+v", risk)
 	}
 }
 
-func TestForwardScanned_TrustedMCPPromptHitStillMarksSessionHostile(t *testing.T) {
+func TestForwardScanned_WordingPreservesTrustedSourceTaint(t *testing.T) {
 	t.Parallel()
 
 	sc := testScannerWithAction(t, config.ActionWarn)
@@ -189,11 +186,8 @@ func TestForwardScanned_TrustedMCPPromptHitStillMarksSessionHostile(t *testing.T
 		t.Fatal("expected injection response to be detected")
 	}
 	risk := rec.RiskSnapshot()
-	if risk.Level != session.TaintExternalHostile {
-		t.Fatalf("taint level = %v, want external_hostile", risk.Level)
-	}
-	if !risk.Contaminated || !risk.PromptHit {
-		t.Fatalf("trusted prompt hit should still contaminate as hostile: %+v", risk)
+	if risk.Level != session.TaintInternalGenerated || risk.Contaminated || risk.PromptHit {
+		t.Fatalf("expected trusted source classification without a hostile latch: %+v", risk)
 	}
 }
 
@@ -257,8 +251,8 @@ func TestForwardScanned_StrippedResponseObservesTaint(t *testing.T) {
 	if !rec.RiskSnapshot().Contaminated {
 		t.Fatal("stripped response should still observe external taint")
 	}
-	if rec.RiskSnapshot().Level != session.TaintExternalHostile {
-		t.Fatalf("taint level = %v, want external_hostile", rec.RiskSnapshot().Level)
+	if risk := rec.RiskSnapshot(); risk.Level != session.TaintExternalUntrusted || risk.PromptHit {
+		t.Fatalf("expected stripped response's external source taint without a hostile latch: %+v", risk)
 	}
 }
 
@@ -292,12 +286,12 @@ func TestScanHTTPInput_TaintProtectedWriteRequiresApproval(t *testing.T) {
 	if blocked == nil {
 		t.Fatal("expected taint policy to block without approval")
 	}
-	if blocked.ErrorMessage != "pipelock: protected_write_after_untrusted_external_exposure" {
+	if blocked.ErrorMessage != "pipelock: protected_write_after_untrusted_external_exposure; "+session.TaintApprovalUnavailableHint(session.ActionClassWrite) {
 		t.Fatalf("error = %q", blocked.ErrorMessage)
 	}
 }
 
-func TestScanHTTPInput_TaintApprovalIsOneShot(t *testing.T) {
+func TestScanHTTPInput_TaintAskBlocksDeterministically(t *testing.T) {
 	t.Parallel()
 
 	sc := testScannerWithAction(t, config.ActionWarn)
@@ -312,35 +306,30 @@ func TestScanHTTPInput_TaintApprovalIsOneShot(t *testing.T) {
 	})
 	msg := []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"write_file","arguments":{"path":"/repo/auth/middleware.go","content":"x"}}}`)
 
-	allowed := scanHTTPInput(msg, &bytes.Buffer{}, "sess", "sess", MCPProxyOpts{
+	blocked := scanHTTPInput(msg, &bytes.Buffer{}, "sess", "sess", MCPProxyOpts{
 		Scanner:   sc,
-		Approver:  testApproverForMCP(t, "y\n"),
 		Rec:       rec,
 		TaintCfg:  &cfg.Taint,
 		Transport: "mcp_http",
 	})
-	if allowed != nil {
-		t.Fatalf("expected approved request to pass, got block: %+v", allowed)
+	if blocked == nil {
+		t.Fatal("expected tainted protected write to block deterministically")
 	}
 	if !rec.RiskSnapshot().Contaminated {
-		t.Fatal("approval should not clear session contamination")
-	}
-
-	blocked := scanHTTPInput(msg, &bytes.Buffer{}, "sess", "sess", MCPProxyOpts{
-		Scanner:  sc,
-		Rec:      rec,
-		TaintCfg: &cfg.Taint,
-	})
-	if blocked == nil {
-		t.Fatal("expected second action to require approval again")
+		t.Fatal("refusal should preserve session contamination")
 	}
 }
 
-func TestScanHTTPInputDecision_ApprovedToolCarriesEnvelope(t *testing.T) {
+func TestScanHTTPInputDecision_TrustOverrideToolCarriesEnvelope(t *testing.T) {
 	t.Parallel()
 
 	sc := testScannerWithAction(t, config.ActionWarn)
 	cfg := config.Defaults()
+	cfg.Taint.TrustOverrides = []config.TaintTrustOverride{{
+		Scope:       "action",
+		ActionMatch: "mcp:write_file:/repo/auth/*",
+		ExpiresAt:   nowPlusHour(t),
+	}}
 	rec := &taintRecorder{}
 	rec.ObserveRisk(session.RiskObservation{
 		Source: session.TaintSourceRef{
@@ -353,14 +342,13 @@ func TestScanHTTPInputDecision_ApprovedToolCarriesEnvelope(t *testing.T) {
 
 	decision := scanHTTPInputDecision(msg, &bytes.Buffer{}, "sess", "sess", MCPProxyOpts{
 		Scanner:         sc,
-		Approver:        testApproverForMCP(t, "y\n"),
 		Rec:             rec,
 		TaintCfg:        &cfg.Taint,
 		Transport:       "mcp_http",
 		EnvelopeEmitter: envelope.NewEmitter(envelope.EmitterConfig{ConfigHash: "test"}),
 	})
 	if decision.Blocked != nil {
-		t.Fatalf("expected approved request to pass, got block: %+v", decision.Blocked)
+		t.Fatalf("expected trust-overridden request to pass, got block: %+v", decision.Blocked)
 	}
 
 	var rpc struct {
@@ -379,15 +367,12 @@ func TestScanHTTPInputDecision_ApprovedToolCarriesEnvelope(t *testing.T) {
 	if err := json.Unmarshal(envData, &meta); err != nil {
 		t.Fatalf("json.Unmarshal envelope error = %v", err)
 	}
-	if meta["auth"] != session.AuthorityOperatorOverride.String() {
-		t.Fatalf("auth = %v, want %q", meta["auth"], session.AuthorityOperatorOverride.String())
-	}
-	if meta["reauth"] != true {
-		t.Fatalf("reauth = %v, want true", meta["reauth"])
+	if meta["auth"] != session.AuthorityUserBroad.String() {
+		t.Fatalf("auth = %v, want %q", meta["auth"], session.AuthorityUserBroad.String())
 	}
 }
 
-func TestScanHTTPInputDecision_ApprovedTaintAskEmitsAudit(t *testing.T) {
+func TestScanHTTPInputDecision_DeniedTaintAskEmitsAudit(t *testing.T) {
 	sc := testScannerWithAction(t, config.ActionWarn)
 	cfg := config.Defaults()
 	rec := &taintRecorder{}
@@ -408,13 +393,12 @@ func TestScanHTTPInputDecision_ApprovedTaintAskEmitsAudit(t *testing.T) {
 
 	decision := scanHTTPInputDecision(msg, &bytes.Buffer{}, "sess", "sess", MCPProxyOpts{
 		Scanner:     sc,
-		Approver:    testApproverForMCP(t, "y\n"),
 		Rec:         rec,
 		TaintCfg:    &cfg.Taint,
 		AuditLogger: logger,
 	})
-	if decision.Blocked != nil {
-		t.Fatalf("expected approved request to pass, got block: %+v", decision.Blocked)
+	if decision.Blocked == nil {
+		t.Fatal("expected tainted protected write to block deterministically")
 	}
 
 	for _, ev := range sink.events {
@@ -436,7 +420,7 @@ func TestScanHTTPInputDecision_ApprovedTaintAskEmitsAudit(t *testing.T) {
 		}
 		return
 	}
-	t.Fatal("expected approved taint ask to emit taint_decision audit event")
+	t.Fatal("expected denied taint ask to emit taint_decision audit event")
 }
 
 func TestEvaluateMCPTaint_TrustOverrideHonorsScope(t *testing.T) {
@@ -750,8 +734,8 @@ func TestEvaluateMCPTaint_TrustOverrideIgnoresMoreSevereBenignSource(t *testing.
 		Rec:      rec,
 		TaintCfg: &cfg.Taint,
 	}, "write_file", `{"path":"/repo/auth/middleware.go","content":"x"}`)
-	if decision.Result.Decision != session.PolicyBlock {
-		t.Fatalf("decision = %v, want block when a second source still contaminates", decision.Result.Decision)
+	if decision.Result.Reason != session.TaskPermissionRequired {
+		t.Fatalf("decision = %v, want task permission check after hostile exposure", decision.Result)
 	}
 }
 
@@ -791,15 +775,12 @@ func TestEvaluateMCPTaint_TrustOverrideIgnoresOriginOutrankingALaterSource(t *te
 		Rec:      rec,
 		TaintCfg: &cfg.Taint,
 	}, "write_file", `{"path":"/repo/auth/middleware.go","content":"x"}`)
-	if decision.Result.Decision != session.PolicyBlock {
-		t.Fatalf("decision = %v, want block when a later source still contaminates", decision.Result.Decision)
+	if decision.Result.Reason != session.TaskPermissionRequired {
+		t.Fatalf("decision = %v, want task permission check after hostile exposure", decision.Result)
 	}
 }
 
-// A single hostile source must stay nameable. This is the availability half of
-// the ambiguity rule: if escalation alone erased attribution, the operator's
-// narrowest remedy would never work and the override knob would be dead.
-func TestEvaluateMCPTaint_TrustOverrideStillMatchesSingleEscalatingSource(t *testing.T) {
+func TestEvaluateMCPTaint_TrustOverrideDoesNotConferTaskPermission(t *testing.T) {
 	t.Parallel()
 
 	sc := testScannerWithAction(t, config.ActionWarn)
@@ -823,8 +804,46 @@ func TestEvaluateMCPTaint_TrustOverrideStillMatchesSingleEscalatingSource(t *tes
 		Rec:      rec,
 		TaintCfg: &cfg.Taint,
 	}, "write_file", `{"path":"/repo/auth/middleware.go","content":"x"}`)
-	if decision.Result.Decision != session.PolicyAllow {
-		t.Fatalf("decision = %v, want allow for the one source the override names", decision.Result.Decision)
+	if decision.Result.Reason != session.TaskPermissionRequired {
+		t.Fatalf("decision = %v, want task permission even for the single source the override names", decision.Result)
+	}
+}
+
+func TestEvaluateMCPTaint_HTTPBodyConstrainedOverrideNeverMatchesMCP(t *testing.T) {
+	t.Parallel()
+
+	sc := testScannerWithAction(t, config.ActionWarn)
+	cfg := config.Defaults()
+	rec := &taintRecorder{}
+	rec.ObserveRisk(session.RiskObservation{
+		Source: session.TaintSourceRef{
+			URL:   "https://docs.vendor.example/untrusted",
+			Kind:  "http_response",
+			Level: session.TaintExternalUntrusted,
+		},
+	})
+	cfg.Taint.TrustOverrides = []config.TaintTrustOverride{
+		{
+			Scope:       "action",
+			ActionMatch: "*",
+			GraphQL:     &config.TaintTrustOverrideGraphQL{OperationTypes: []string{"query"}},
+			ExpiresAt:   nowPlusHour(t),
+		},
+		{
+			Scope:       "action",
+			ActionMatch: "*",
+			JSONFields:  map[string][]string{"channel": {"D0123456789"}},
+			ExpiresAt:   nowPlusHour(t),
+		},
+	}
+
+	decision := evaluateMCPTaint(MCPProxyOpts{
+		Scanner:  sc,
+		Rec:      rec,
+		TaintCfg: &cfg.Taint,
+	}, "write_file", `{"path":"/repo/auth/middleware.go","content":"x"}`)
+	if decision.Result.Decision != session.PolicyAsk {
+		t.Fatalf("decision = %v, want PolicyAsk (HTTP body-constrained override must not match MCP)", decision.Result)
 	}
 }
 
@@ -894,5 +913,117 @@ func TestEvaluateMCPTaint_RuntimeTaskOverrideHonorsBoundary(t *testing.T) {
 	decision = evaluateMCPTaint(MCPProxyOpts{Rec: rec, TaintCfg: &cfg.Taint}, "write_file", `{"path":"/repo/auth/middleware.go","content":"x"}`)
 	if decision.Result.Decision != session.PolicyAsk {
 		t.Fatalf("decision after task boundary = %v, want ask", decision.Result.Decision)
+	}
+}
+
+// A stdio response is external only when the operator declared the proven
+// server; an undeclared stdio server keeps today's internal_generated default.
+// riskAtDeliveryWriter snapshots session risk at the moment a response is
+// written, which is the earliest point a client could send a dependent call.
+type riskAtDeliveryWriter struct {
+	rec   *taintRecorder
+	risks []session.SessionRisk
+}
+
+func (w *riskAtDeliveryWriter) WriteMessage(_ []byte) error {
+	w.risks = append(w.risks, w.rec.RiskSnapshot())
+	return nil
+}
+
+func TestForwardScanned_CleanResponseTaintRecordedBeforeDelivery(t *testing.T) {
+	t.Parallel()
+	sc := testScannerWithAction(t, config.ActionWarn)
+	rec := &taintRecorder{}
+	cfg := config.Defaults()
+	writer := &riskAtDeliveryWriter{rec: rec}
+	if _, err := ForwardScanned(
+		transport.NewStdioReader(bytes.NewBufferString(cleanResponse+"\n")),
+		writer,
+		&bytes.Buffer{},
+		nil,
+		MCPProxyOpts{Scanner: sc, Rec: rec, TaintCfg: &cfg.Taint, TaintExternalSource: true},
+	); err != nil {
+		t.Fatalf("ForwardScanned() error = %v", err)
+	}
+	if len(writer.risks) != 1 {
+		t.Fatalf("delivered %d messages, want 1", len(writer.risks))
+	}
+	if risk := writer.risks[0]; !risk.Contaminated || risk.Level != session.TaintExternalUntrusted {
+		t.Fatalf("at delivery: contaminated=%v level=%v, want external taint recorded before the client sees the response", risk.Contaminated, risk.Level)
+	}
+}
+
+func TestForwardScanned_StdioDeclaredExternalContaminatesSession(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name        string
+		declared    bool
+		wantLevel   session.TaintLevel
+		wantTainted bool
+	}{
+		{"declared", true, session.TaintExternalUntrusted, true},
+		{"undeclared", false, session.TaintInternalGenerated, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			sc := testScannerWithAction(t, config.ActionWarn)
+			rec := &taintRecorder{}
+			cfg := config.Defaults()
+			declared := tc.declared
+			var out bytes.Buffer
+			if _, err := ForwardScanned(
+				transport.NewStdioReader(bytes.NewBufferString(cleanResponse+"\n")),
+				transport.NewStdioWriter(&out),
+				&bytes.Buffer{},
+				nil,
+				MCPProxyOpts{Scanner: sc, Rec: rec, TaintCfg: &cfg.Taint, TaintExternalSource: declared},
+			); err != nil {
+				t.Fatalf("ForwardScanned() error = %v", err)
+			}
+			risk := rec.RiskSnapshot()
+			if risk.Contaminated != tc.wantTainted || risk.Level != tc.wantLevel {
+				t.Fatalf("contaminated=%v level=%v, want %v %v", risk.Contaminated, risk.Level, tc.wantTainted, tc.wantLevel)
+			}
+		})
+	}
+}
+
+func TestAfterHostileMCPOverrides(t *testing.T) {
+	for _, tc := range []struct {
+		name, tool, args string
+		class            session.ActionClass
+		afterHostile     bool
+		wantReason       string
+	}{
+		{"exact", "write_file", `{"path":"/repo/config.yml","content":"ready"}`, session.ActionClassWrite, true, session.TaintTrustOverrideAfterHostile},
+		{"ordinary", "write_file", `{"path":"/repo/config.yml","content":"ready"}`, session.ActionClassWrite, false, session.TaskPermissionRequired},
+		{"distinct targets", "write_file", `{"path":"/repo/config.yml","target":"/repo/other.yml","content":"ready"}`, session.ActionClassWrite, true, session.TaskPermissionRequired},
+		{"case differs", "write_file", `{"path":"/repo/Config.yml","content":"ready"}`, session.ActionClassWrite, true, session.TaskPermissionRequired},
+		{"different sensitivity targets", "write_file", `{"path":"/repo/auth/config.yml","target":"/repo/other.yml","content":"ready"}`, session.ActionClassWrite, true, session.TaskPermissionRequired},
+		{"secret", "read_secret", `{"path":"/repo/.env"}`, session.ActionClassSecret, true, session.TaskPermissionRequired},
+		{"exec", "execute_command", `{"command":"pwd"}`, session.ActionClassExec, true, session.TaskPermissionRequired},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := config.Defaults()
+			rec := &taintRecorder{}
+			rec.ObserveRisk(session.RiskObservation{
+				Source: session.TaintSourceRef{Kind: "mcp_response", Level: session.TaintExternalHostile},
+			})
+			opts := MCPProxyOpts{Rec: rec, TaintCfg: &cfg.Taint}
+			baseline := evaluateMCPTaint(opts, tc.tool, tc.args)
+			if baseline.ActionClass != tc.class || baseline.Result.Reason != session.TaskPermissionRequired || len(baseline.OverrideRefs) == 0 {
+				t.Fatalf("fixture: class=%v result=%+v refs=%v", baseline.ActionClass, baseline.Result, baseline.OverrideRefs)
+			}
+			if tc.name == "distinct targets" && len(baseline.OverrideRefs) != 2 {
+				t.Fatalf("fixture has no competing target: %v", baseline.OverrideRefs)
+			}
+			cfg.Taint.TrustOverrides = []config.TaintTrustOverride{{
+				Scope: "action", AfterHostile: tc.afterHostile, ActionMatch: baseline.OverrideRefs[0], ExpiresAt: nowPlusHour(t),
+			}}
+			got := evaluateMCPTaint(opts, tc.tool, tc.args)
+			if got.Result.Reason != tc.wantReason || (got.Result.Decision == session.PolicyAllow) != (tc.wantReason == session.TaintTrustOverrideAfterHostile) {
+				t.Fatalf("decision=%+v, want %q", got.Result, tc.wantReason)
+			}
+		})
 	}
 }

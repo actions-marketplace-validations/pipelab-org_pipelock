@@ -4,11 +4,13 @@
 package scanner
 
 import (
+	"encoding/hex"
 	"reflect"
 	"regexp"
 	"sync"
 	"testing"
 
+	"github.com/luckyPipewrench/pipelock/internal/cardtest"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 )
 
@@ -30,7 +32,7 @@ func TestAssembledSyntaxReuseKeepsScannerPolicy(t *testing.T) {
 		return p
 	}
 	first, second := makePlan(false), makePlan(true)
-	if &first.assembled.raw[0].nodes[0] != &second.assembled.raw[0].nodes[0] {
+	if &first.assembled.raw[0].next[0] != &second.assembled.raw[0].next[0] {
 		t.Fatal("identical syntax recompiled")
 	}
 	if len(first.assembled.shapes) == 0 || len(second.assembled.shapes) == 0 {
@@ -44,8 +46,30 @@ func TestAssembledSyntaxReuseKeepsScannerPolicy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(rebound.shapeGroups[textDLPCardPatterns][0]) == 0 || len(first.assembled.shapeGroups[textDLPCardPatterns][0]) != 0 {
+	if len(rebound.shapeGroups[textDLPCardPatterns][0][0]) == 0 || len(first.assembled.shapeGroups[textDLPCardPatterns][0][0]) != 0 {
 		t.Fatal("card partition crossed scanner instances")
+	}
+
+	// Raw-literal rules with identical regexes must also recompute hasRaw when
+	// genericCard changes across consecutive plans.
+	rawFirst, err := newReassemblyPlan([]*compiledPattern{{name: "CardPrefix", re: regexp.MustCompile(`3019[0-9]{10}`)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawSecond, err := newReassemblyPlan([]*compiledPattern{{name: "CardPrefix", re: regexp.MustCompile(`3019[0-9]{10}`), genericCard: true}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rawFirst.assembled.hasRaw[textDLPCardPatterns][0][0] || !rawSecond.assembled.hasRaw[textDLPCardPatterns][0][0] {
+		t.Fatalf("hasRaw card partition stale across reload: first=%v second=%v",
+			rawFirst.assembled.hasRaw[textDLPCardPatterns][0][0],
+			rawSecond.assembled.hasRaw[textDLPCardPatterns][0][0])
+	}
+	pan := cardtest.Issuer("3019", 14)
+	budget := &assembledBudget{patterns: textDLPCardPatterns}
+	res := assembledLayer(rawSecond, hex.EncodeToString([]byte(pan)), budget, 0)
+	if len(res.findings) == 0 {
+		t.Fatalf("rebound raw card plan missed encoded card %q", pan)
 	}
 }
 

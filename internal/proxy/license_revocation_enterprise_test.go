@@ -17,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -72,7 +73,7 @@ func TestLicenseRevocationClosesMainListenerConnect(t *testing.T) {
 	}
 	select {
 	case <-live:
-	case <-time.After(3 * time.Second):
+	case <-time.After(testwait.Deadline(3 * time.Second)):
 		t.Fatal("positive control: CONNECT probe not delivered")
 	}
 	if !p.SetLicenseRevoked(p.CurrentConfig(), true) {
@@ -110,26 +111,39 @@ func TestLicenseRevocationClosesMainListenerWebSocket(t *testing.T) {
 
 func TestLicenseRevocationClosesConnectBeforeClientHello(t *testing.T) {
 	t.Parallel()
-	target, _ := airlockProbeHoldListener(t)
-	addr, p, cleanup := setupForwardProxyWithInstance(t, revocationConnectionConfig)
-	defer cleanup()
-	conn := dialProxy(t, addr)
-	defer func() { _ = conn.Close() }()
-	if _, err := fmt.Fprintf(conn, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n", target.Addr(), target.Addr()); err != nil {
-		t.Fatal(err)
+	for _, tc := range []struct {
+		name      string
+		intercept bool
+	}{
+		{name: "raw"},
+		{name: "intercept", intercept: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			target, _ := airlockProbeHoldListener(t)
+			addr, p, cleanup := setupForwardProxyWithInstance(t, func(cfg *config.Config) {
+				revocationConnectionConfig(cfg)
+				cfg.TLSInterception.Enabled = tc.intercept
+			})
+			defer cleanup()
+			conn := dialProxy(t, addr)
+			defer func() { _ = conn.Close() }()
+			if _, err := fmt.Fprintf(conn, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n", target.Addr(), target.Addr()); err != nil {
+				t.Fatal(err)
+			}
+			resp, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: http.MethodConnect})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusOK || !p.CurrentConfig().ForwardProxy.SNIVerificationEnabled() {
+				t.Fatal("positive control: CONNECT not admitted with SNI verification")
+			}
+			if !p.SetLicenseRevoked(p.CurrentConfig(), true) {
+				t.Fatal("revocation not published")
+			}
+			requireRevocationClose(t, conn)
+		})
 	}
-	resp, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: http.MethodConnect})
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusOK || !p.CurrentConfig().ForwardProxy.SNIVerificationEnabled() {
-		t.Fatal("positive control: CONNECT not admitted with SNI verification")
-	}
-	if !p.SetLicenseRevoked(p.CurrentConfig(), true) {
-		t.Fatal("revocation not published")
-	}
-	requireRevocationClose(t, conn)
 }
 
 func requireLicenseRevocationOutcome(t *testing.T, rph *receiptProxyHelper) {
@@ -171,8 +185,17 @@ func revocationReceiptConnectionConfig(cfg *config.Config) {
 
 // Frames arriving while revocation wakes a blocked read must not become DLP findings.
 func TestWSReceiptsAfterRevocation(t *testing.T) {
-	for _, op := range []ws.OpCode{ws.OpText, ws.OpPing} {
-		t.Run(opCodeLabel(op), func(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		op     ws.OpCode
+		closed bool
+	}{
+		{"text", ws.OpText, false},
+		{"control", ws.OpPing, false},
+		{"closed_text", ws.OpText, true},
+		{"closed_control", ws.OpPing, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			backend, stop := wsEchoServer(t)
 			defer stop()
 			addr, p, cleanup := setupWSProxyDefaultWithProxy(t, revocationReceiptConnectionConfig)
@@ -190,15 +213,25 @@ func TestWSReceiptsAfterRevocation(t *testing.T) {
 			if !p.SetLicenseRevoked(p.CurrentConfig(), true) {
 				t.Fatal("revocation not published")
 			}
-			if err := wsutil.WriteClientMessage(conn, op, []byte("plain2")); err != nil {
-				t.Fatal(err)
+			if tc.closed {
+				_ = conn.Close()
 			}
-			if err := conn.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
-				t.Fatal(err)
-			}
-			_, _, readErr := wsutil.ReadServerData(conn)
-			if !errors.Is(readErr, io.EOF) && !errors.Is(readErr, net.ErrClosed) {
-				t.Errorf("revocation must close without a policy frame: %v", readErr)
+			// Revocation may close the socket before this final frame is written.
+			// The signed outcome below must still establish the revocation reason.
+			if err := wsutil.WriteClientMessage(conn, tc.op, []byte("plain2")); err != nil {
+				t.Logf("post-revocation write: %v", err)
+			} else {
+				if err := conn.SetReadDeadline(time.Now().Add(testwait.Deadline(3 * time.Second))); err != nil {
+					t.Fatal(err)
+				}
+				// Closing with the final frame unread can reset TCP. Check the
+				// first byte directly so a reset cannot hide a policy frame.
+				var b [1]byte
+				n, readErr := conn.Read(b[:])
+				closed := errors.Is(readErr, io.EOF) || errors.Is(readErr, net.ErrClosed) || errors.Is(readErr, syscall.ECONNRESET)
+				if n != 0 || !closed {
+					t.Errorf("revocation must close without a policy frame: read %d bytes, err %v", n, readErr)
+				}
 			}
 			testwait.For(t, 3*time.Second, func() bool {
 				entries, err := os.ReadDir(rph.dir)

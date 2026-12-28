@@ -5,10 +5,14 @@ package scanner
 import (
 	"bytes"
 	"fmt"
+	"math"
 	"math/bits"
 	"regexp"
 	"regexp/syntax"
 	"unicode/utf8"
+
+	"github.com/luckyPipewrench/pipelock/internal/carddlp"
+	"github.com/luckyPipewrench/pipelock/internal/jsonnumber"
 )
 
 // Each byte lane counts consecutive compatible raw symbols for one phase.
@@ -20,6 +24,8 @@ type assembledShape struct {
 	id           int
 	minimum      int
 	window       int
+	minDigits    uint8
+	minDigitRun  int
 	local        *regexp.Regexp
 	validate     *compiledPattern
 	validateRule bool
@@ -47,38 +53,16 @@ func newAssembledShape(id int, expr string) (*assembledShape, error) {
 	// A finite grammar bounds the bytes of any match, including folded runes.
 	if n := reassemblyMaxBytes(tree); n > 0 && n <= maxReassembledTokenLen {
 		s.window = n
+		s.minDigits = regexpTreeMinASCIIDigits(tree)
+		s.minDigitRun = regexpTreeMinDigitRun(tree)
 		s.local = mustCompileScannerRegexp(tree.String())
 	}
-	// Join the existing regex-derived shape analysis. A rune-length lower
-	// bound is also a byte-length lower bound, including folded UTF-8 runes.
-	gate := analyzeRegexShape(tree)
-	if gate == nil {
-		for i := range s.members {
-			s.members[i] = true
-		}
-	} else {
-		for b := 0; b < 128; b++ {
-			s.members[b] = gate.class.has(byte(b))
-		}
-		// A matched non-ASCII rune contributes its exact UTF-8 bytes. Taking
-		// their union is conservative: incompatible byte combinations may
-		// admit work, but every genuine rune still satisfies the run screen.
-		for _, r := range gate.nonASCII {
-			for _, b := range []byte(string(r)) {
-				s.members[b] = true
-			}
-		}
-	}
-	for offset := range 8 {
-		for n := 1; n <= 8-offset; n++ {
-			for value, member := range s.members {
-				if member {
-					segment := (value >> uint(8-offset-n)) & ((1 << uint(n)) - 1)
-					s.segments[offset][n][segment/64] |= uint64(1) << uint(segment%64)
-				}
-			}
-		}
-	}
+	// Derive the tightest sound contiguous sub-expression screen. Every match
+	// of tree contains a contiguous match of any top-level concat slice, so
+	// screening on a strictly tighter mandatory sub-slice preserves 100% of
+	// genuine matches while keeping s.window and s.local bound to the full tree.
+	s.minimum, s.members = selectAssembledScreenSubtree(tree, s.minimum)
+	fillShapeSegments(&s.segments, &s.members)
 	for codec, c := range reassemblyCodecs {
 		// Any interval of minimum*8 bits contains at least this many complete
 		// symbols. Reserve one additional symbol so a cue's final pair can
@@ -107,6 +91,121 @@ func newAssembledShape(id int, expr string) (*assembledShape, error) {
 
 func shapePhase(hit uint64) int { return bits.TrailingZeros64(hit) / 8 }
 
+func shapeMembersFromTree(tree *syntax.Regexp) [256]bool {
+	var members [256]bool
+	gate := analyzeRegexShape(tree)
+	if gate == nil {
+		for i := range members {
+			members[i] = true
+		}
+		return members
+	}
+	for b := 0; b < 128; b++ {
+		if gate.class.has(byte(b)) {
+			members[b] = true
+		}
+	}
+	// A matched non-ASCII rune contributes its exact UTF-8 bytes. Taking
+	// their union is conservative: incompatible byte combinations may
+	// admit work, but every genuine rune still satisfies the run screen.
+	for _, r := range gate.nonASCII {
+		for _, b := range []byte(string(r)) {
+			members[b] = true
+		}
+	}
+	return members
+}
+
+func fillShapeSegments(segments *[8][9][4]uint64, members *[256]bool) {
+	for offset := range 8 {
+		for n := 1; n <= 8-offset; n++ {
+			for value, member := range members {
+				if member {
+					segment := (value >> uint(8-offset-n)) & ((1 << uint(n)) - 1)
+					segments[offset][n][segment/64] |= uint64(1) << uint(segment%64)
+				}
+			}
+		}
+	}
+}
+
+func shapeSegmentsCompatible(segments *[8][9][4]uint64, offset, width, value int) bool {
+	consumed := 0
+	for consumed < width {
+		n := min(width-consumed, 8-offset)
+		segment := (value >> uint(width-consumed-n)) & ((1 << uint(n)) - 1)
+		if segments[offset][n][segment/64]&(uint64(1)<<uint(segment%64)) == 0 {
+			return false
+		}
+		consumed += n
+		offset = 0
+	}
+	return true
+}
+
+// shapeScreenScore estimates the per-symbol false-cue rate in base64 (the
+// widest 6-bit RFC 4648 alphabet) so sub-expression screening chooses the
+// contiguous mandatory sub-slice that minimizes false step hits.
+func shapeScreenScore(members *[256]bool, minLen int) float64 {
+	threshold := minLen*8/6 - 2
+	if threshold < 1 {
+		return math.Inf(1)
+	}
+	threshold = min(128, threshold)
+	var segments [8][9][4]uint64
+	fillShapeSegments(&segments, members)
+	compat := 0
+	for pos := range 4 {
+		offset := (pos * 6) % 8
+		for value := range 64 {
+			if shapeSegmentsCompatible(&segments, offset, 6, value) {
+				compat++
+			}
+		}
+	}
+	symFrac := float64(compat) / 256.0
+	return math.Pow(symFrac, float64(threshold))
+}
+
+func selectAssembledScreenSubtree(tree *syntax.Regexp, fullMin int) (int, [256]bool) {
+	bestMin := fullMin
+	bestMembers := shapeMembersFromTree(tree)
+	bestScore := shapeScreenScore(&bestMembers, bestMin)
+
+	core := tree
+	for core.Op == syntax.OpCapture && len(core.Sub) == 1 {
+		core = core.Sub[0]
+	}
+	if core.Op != syntax.OpConcat || len(core.Sub) <= 1 {
+		return bestMin, bestMembers
+	}
+	for a := range len(core.Sub) {
+		for b := a + 1; b <= len(core.Sub); b++ {
+			if a == 0 && b == len(core.Sub) {
+				continue
+			}
+			var sub *syntax.Regexp
+			if b == a+1 {
+				sub = core.Sub[a]
+			} else {
+				sub = &syntax.Regexp{Op: syntax.OpConcat, Flags: core.Flags, Sub: core.Sub[a:b]}
+			}
+			subMin := shapeMinLen(sub)
+			if subMin*8/6-2 < 1 {
+				continue
+			}
+			subMembers := shapeMembersFromTree(sub)
+			score := shapeScreenScore(&subMembers, subMin)
+			if score < bestScore*0.5 {
+				bestMin = subMin
+				bestMembers = subMembers
+				bestScore = score
+			}
+		}
+	}
+	return bestMin, bestMembers
+}
+
 // Shapes live with their immutable owning plan, including across reloads.
 func getAssembledShape(id int, expr string) (*assembledShape, error) {
 	return newAssembledShape(id, expr)
@@ -132,6 +231,104 @@ func (s *assembledShape) compatible(offset, width, value int) bool {
 		offset = 0
 	}
 	return true
+}
+
+// maxAssembledPredecodeBytes bounds the raw view length for lazy per-(codec, phase)
+// lane pre-decoding during shape screening. Receipt fragments and short segments
+// fall well inside this bound; longer inputs retain the streaming origin cursor.
+const maxAssembledPredecodeBytes = 65535 // lane digit counts are uint16; a lane is never longer than its text
+
+// disableAssembledPredecodeForTest forces the legacy streaming path for differential tests.
+var disableAssembledPredecodeForTest bool
+
+// phaseTape packs accepted symbols once per codec. Every phase is a bit
+// offset in this same sequence, including phases starting mid-byte. Only
+// complete class runs need a contiguous grammar window.
+type phaseTape struct {
+	data, window []byte
+	bits         int
+}
+
+func (t *phaseTape) pack(text string, codec int) {
+	c := &reassemblyCodecs[codec]
+	size := len(text)*c.width/8 + 1
+	if cap(t.data) < size {
+		t.data = make([]byte, 0, size)
+	}
+	data := t.data[:0]
+	var acc uint16
+	n := 0
+	for i := range len(text) {
+		v := c.values[text[i]]
+		if v < 0 {
+			continue
+		}
+		acc = acc<<c.width | uint16(v&63)
+		n += c.width
+		if n >= 8 {
+			n -= 8
+			data = append(data, byte((acc>>n)&255))
+		}
+	}
+	t.bits = len(data)*8 + n
+	// One trailing byte holds leftover bits or a zero for aligned reads.
+	t.data = append(data, byte((acc<<(8-n))&255))
+}
+
+func (t *phaseTape) at(bit int) byte {
+	i := bit / 8
+	pair := uint16(t.data[i])<<8 | uint16(t.data[i+1])
+	return byte((pair >> (8 - (bit & 7))) & 255)
+}
+
+func (s *assembledShape) runPredecoded(t *phaseTape, position assembledPosition, cache *assembledGrammarCache) bool {
+	width := reassemblyCodecs[position.codec].width
+	offset := position.phase * width
+	length := (t.bits - offset) / 8
+	count := (position.symbols - position.phase) * width / 8
+	if count <= 0 || count > length {
+		return false
+	}
+	required := min(s.minimum, maxReassembledTokenLen)
+	consecutive := 0
+	for p := count - 1; p >= max(0, count-required); p-- {
+		if !s.members[t.at(offset+p*8)] {
+			break
+		}
+		consecutive++
+	}
+	if consecutive == 0 {
+		return false
+	}
+	for p := count; consecutive < required; p++ {
+		if p >= length || !s.members[t.at(offset+p*8)] {
+			return false
+		}
+		consecutive++
+	}
+	if s.local == nil {
+		return true
+	}
+	window := s.window + utf8.UTFMax
+	lo := max(0, count-window)
+	hi := min(length, lo+2*window)
+	if cap(t.window) < hi-lo {
+		t.window = make([]byte, hi-lo)
+	}
+	data := t.window[:hi-lo]
+	for i := range data {
+		data[i] = t.at(offset + (lo+i)*8)
+	}
+	// The old whole-lane digit floor is implied by this narrower floor.
+	if s.validate == nil && s.glued == nil {
+		if !hasMinimumASCIIDigits(data, s.minDigits) || !hasASCIIDigitRun(data, s.minDigitRun) {
+			return false
+		}
+		if cache.receipt == nil {
+			return s.local.Match(data)
+		}
+	}
+	return cache.receipt.receiptGrammarMatch(s, data)
 }
 
 // The symbol screen is a conservative bit projection. Confirm a complete
@@ -165,6 +362,7 @@ type assembledGrammarKey struct {
 type assembledGrammarCache struct {
 	entries map[assembledGrammarKey]*assembledGrammarEntry
 	origins map[assembledOriginKey]assembledOriginEntry
+	receipt *sharedDecodes
 }
 
 // A cue that confirms a genuine match lies inside it, so its last complete
@@ -215,17 +413,39 @@ func (s *assembledShape) grammarNear(text string, position assembledPosition, ca
 		entry.scratch = data
 		return entry.result
 	}
-	var result bool
-	if s.validate != nil {
-		_, _, result = s.validate.firstAcceptedSpan(string(data), nil)
-	} else {
-		result = s.local.Match(data)
-	}
-	// The glued-candidate screen reads only the decoded window, so it is part
-	// of the cached admission result.
-	result = result || s.gluedNear(string(data))
+	result := cache.receipt.receiptGrammarMatch(s, data)
 	entry.previous, entry.scratch = data, entry.previous[:0]
 	entry.valid, entry.result = true, result
+	return result
+}
+
+func (s *assembledShape) matchGrammar(data []byte) bool {
+	var result bool
+	switch {
+	case s.validate != nil && s.validate.cardPrefixRetry:
+		// An accepted ordinary or glued card span passes the same checksum.
+		// Keep the bounded grammar screen, and also admit underscore-flanked
+		// canonical candidates that RE2's \b treats as mid-word.
+		windowText := string(data)
+		result = jsonnumber.HasShippedCardCandidate(windowText, s.validate.validate) &&
+			(s.local.Match(data) || (s.glued != nil && s.gluedNear(windowText)) ||
+				carddlp.Visit(windowText, false, func(c carddlp.Candidate) bool { return s.validate.validate(windowText[c.Start:c.End]) }))
+	case s.validate != nil:
+		windowText := string(data)
+		_, _, result = s.validate.firstAcceptedSpan(windowText, nil)
+		if !result && s.glued != nil {
+			result = s.gluedNear(windowText)
+		}
+	default:
+		// The digit floor is for this exact grammar and decoded window.
+		// The separate glued grammar has its own matching requirements.
+		// Every match holds minDigitRun consecutive ASCII digits, so a window
+		// without that run cannot match the local grammar.
+		result = hasMinimumASCIIDigits(data, s.minDigits) && hasASCIIDigitRun(data, s.minDigitRun) && s.local.Match(data)
+		if !result && s.glued != nil {
+			result = s.gluedNear(string(data))
+		}
+	}
 	return result
 }
 

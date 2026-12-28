@@ -9,11 +9,12 @@ import (
 	"io"
 	"strings"
 
+	"github.com/luckyPipewrench/pipelock/internal/evidence/receiptinput"
+
 	"github.com/spf13/cobra"
 
 	"github.com/luckyPipewrench/pipelock/internal/cliutil"
 	contractreceipt "github.com/luckyPipewrench/pipelock/internal/contract/receipt"
-	"github.com/luckyPipewrench/pipelock/internal/jsonscan"
 	actionreceipt "github.com/luckyPipewrench/pipelock/internal/receipt"
 )
 
@@ -32,7 +33,8 @@ func newReceiptCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "receipt PATH",
 		Short: "Verify a single Pipelock receipt",
-		Long: `Verifies a single Pipelock receipt written as JSON.
+		Long: `Verifies a single Pipelock receipt in a regular JSON file up to 8 MiB.
+Save piped input to a regular file before verification.
 
 Legacy ActionReceipt v1 files require --key for trusted provenance. Pass
 --allow-unpinned for loud structural-only verification against the embedded
@@ -41,9 +43,9 @@ required unless --allow-unpinned is used for structural checks only.`,
 		Args:          exactOneArg,
 		SilenceUsage:  true,
 		SilenceErrors: true,
-		RunE: func(cmd *cobra.Command, args []string) error {
+		RunE: cliutil.WithOperatorPaths(func(cmd *cobra.Command, args []string) error {
 			return runReceipt(cmd.OutOrStdout(), cmd.ErrOrStderr(), args[0], opts)
-		},
+		}),
 	}
 	cmd.SetFlagErrorFunc(usageFlagError)
 
@@ -83,6 +85,13 @@ type receiptReport struct {
 }
 
 func runReceipt(stdout, stderr io.Writer, target string, opts receiptOptions) error {
+	command, reader := "receipt", "the standalone receipt reader"
+	if opts.recheckSource != "" {
+		command, reader = "receipt --recheck-source", "the receipt recheck verifier"
+	}
+	if err := receiptinput.Refuse(target, command, reader); err != nil {
+		return cliutil.ExitCodeError(cliutil.ExitConfig, err)
+	}
 	keyHex, err := resolveSignerKey(strings.TrimSpace(opts.signerKey))
 	if err != nil {
 		return cliutil.ExitCodeError(cliutil.ExitConfig, fmt.Errorf("resolve signer key: %w", err))
@@ -92,32 +101,20 @@ func runReceipt(stdout, stderr io.Writer, target string, opts receiptOptions) er
 	if err != nil {
 		return cliutil.ExitCodeError(cliutil.ExitConfig, fmt.Errorf("read receipt: %w", err))
 	}
-	if err := jsonscan.RejectUnsafeNumbers(data); err != nil {
+	isEvidence, err := actionreceipt.IsStandaloneEvidenceReceipt(data)
+	if err != nil {
+		err = fmt.Errorf("parsing receipt: %w", err)
 		report := receiptReport{Path: target, Valid: false, Error: err.Error()}
 		emitReceiptReport(stdout, stderr, report, opts.jsonOutput)
-		return cliutil.ExitCodeError(cliutil.ExitConfig, fmt.Errorf("parse receipt: %w", err))
+		return cliutil.ExitCodeError(cliutil.ExitConfig, err)
 	}
-
-	recordType, detectErr := detectSingleReceiptRecordType(data)
-	if detectErr != nil {
-		report := receiptReport{Path: target, Valid: false, Error: detectErr.Error()}
-		emitReceiptReport(stdout, stderr, report, opts.jsonOutput)
-		return cliutil.ExitCodeError(cliutil.ExitConfig, detectErr)
-	}
-
-	switch recordType {
-	case recordTypeEvidenceV2:
+	if isEvidence {
 		return runEvidenceReceipt(stdout, stderr, target, data, keyHex, opts)
-	case recordTypeActionV1, "":
-		if opts.anySet() || opts.recheckSource != "" {
-			return cliutil.ExitCodeError(cliutil.ExitConfig, fmt.Errorf("EvidenceReceipt expectation flags require record_type=%s", recordTypeEvidenceV2))
-		}
-		return runActionReceipt(stdout, stderr, target, data, keyHex, opts)
-	default:
-		report := receiptReport{Path: target, Valid: false, Error: "unsupported receipt record_type"}
-		emitReceiptReport(stdout, stderr, report, opts.jsonOutput)
-		return cliutil.ExitCodeError(cliutil.ExitConfig, fmt.Errorf("unsupported receipt record_type"))
 	}
+	if opts.anySet() || opts.recheckSource != "" {
+		return cliutil.ExitCodeError(cliutil.ExitConfig, fmt.Errorf("EvidenceReceipt expectation flags require record_type=%s", recordTypeEvidenceV2))
+	}
+	return runActionReceipt(stdout, stderr, target, data, keyHex, opts)
 }
 
 func runActionReceipt(stdout, stderr io.Writer, clean string, data []byte, keyHex string, opts receiptOptions) error {

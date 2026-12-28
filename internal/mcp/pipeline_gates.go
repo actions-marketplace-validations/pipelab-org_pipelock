@@ -38,6 +38,7 @@ const (
 	blockingGateAirlockMissing = "airlock_unavailable"
 	blockingGateDoW            = "dow"
 	blockingGateFrozenTool     = "frozen_tool"
+	blockingGateToolDefinition = "tool_definition_refused"
 	blockingGateChain          = "chain"
 	blockingGateParseError     = "parse_error"
 	blockingGateTaintBlock     = "taint_block"
@@ -79,6 +80,20 @@ func frameParseErrFailsClosed(err error) bool {
 	// parse-error blocks even when content scanning is disabled.
 	var block *redact.BlockError
 	return errors.Is(err, ErrInvalidMethodType) || errors.As(err, &block)
+}
+
+// messageParseRefusalReason names a parse failure without the parser's details, which
+// quote the message. A refusal goes to the log, the receipt and the agent, so neither a
+// request nor a server may put its own text there.
+func messageParseRefusalReason(err error) string {
+	switch {
+	case redact.IsDuplicateKeyBlock(err):
+		return "duplicate JSON object key"
+	case errors.Is(err, ErrInvalidMethodType):
+		return ErrInvalidMethodType.Error()
+	default:
+		return "invalid JSON"
+	}
 }
 
 // MCPInputEvaluation aggregates the outputs of the configured inbound
@@ -166,17 +181,11 @@ type MCPInputEvaluation struct {
 	// mutated by earlier gates which is why it runs last.
 	TaintDecision taintDecision
 
-	// TaintAuditDecision preserves the raw policy result before any
-	// HITL approval mutates authority / reauth fields for envelope
-	// emission. TaintAuditDecisionSet is true when the decision should
+	// TaintAuditDecision preserves the raw policy result before refusal
+	// formatting. TaintAuditDecisionSet is true when the decision should
 	// be logged by the caller.
 	TaintAuditDecision    taintDecision
 	TaintAuditDecisionSet bool
-
-	// TaintApproved is true iff the taint gate ran, produced a
-	// PolicyAsk decision, and an approver allowed the call. False
-	// in every other case including when the gate did not run.
-	TaintApproved bool
 
 	// BindingAction is the session-binding action ("block" or "warn")
 	// when a binding violation was detected. Empty when binding did not
@@ -192,6 +201,8 @@ type MCPInputEvaluation struct {
 	// the session baseline). Empty when binding did not fire.
 	BindingReason string
 
+	DefinitionRefusal tools.DefinitionRefusal
+
 	// FrozenToolName is the tool name that tripped the stdio frozen
 	// tool gate. Empty when the gate did not run or did not block.
 	FrozenToolName string
@@ -204,6 +215,61 @@ type MCPInputEvaluation struct {
 	// taint snapshot and any receipt carry it.
 	CrossAgentEscalate    bool
 	CrossAgentObservation decide.CrossAgentResult
+}
+
+// otherGatesNeutral reports that no gate outside the request's content and
+// tool-policy verdicts gives a refusal a reason to score. A gate whose action
+// is warn is an observation that adds no points alone, so it adds none beside
+// a refusal that adds none either. Every other gate action, including an
+// unrecognized one, keeps the refusal scored.
+func (e MCPInputEvaluation) otherGatesNeutral(baselineAction string) bool {
+	observedOnly := func(action string) bool { return action == "" || action == config.ActionWarn }
+	return e.BlockingGate == "" && observedOnly(e.BindingAction) && observedOnly(e.ChainAction) &&
+		observedOnly(baselineAction) && (e.DoWAllowed || observedOnly(e.DoWAction)) &&
+		!e.TaintAuditDecisionSet && !e.CrossAgentEscalate
+}
+
+// plainToolPolicyRefusal recognizes a completed rule block with no other
+// enforced finding. Use the final content verdict so redacted DLP evidence
+// still counts.
+func (e MCPInputEvaluation) plainToolPolicyRefusal(content InputVerdict, scoringAction, baselineAction string) bool {
+	return e.PolicyVerdict.RuleDecision && e.PolicyVerdict.Action == config.ActionBlock &&
+		scoringAction == config.ActionBlock && content.Clean &&
+		e.A2AEffectiveAction == "" && e.otherGatesNeutral(baselineAction)
+}
+
+// neutralInputRefusal reports a refusal whose every cause must leave the
+// session score alone: a plain tool-policy rule decision (DR-481), wording in
+// the request (DR-489, DR-490), or both. The request is still refused. Any
+// independent gate, secret, URL, address or incomplete-inspection finding
+// keeps the refusal scored.
+func (e MCPInputEvaluation) neutralInputRefusal(content InputVerdict, scoringAction, baselineAction string) bool {
+	if e.plainToolPolicyRefusal(content, scoringAction, baselineAction) {
+		return true
+	}
+	if !content.IsWordingOnly() || !e.otherGatesNeutral(baselineAction) ||
+		(e.A2AEffectiveAction != "" && !e.A2AResult.IsWordingOnly()) {
+		return false
+	}
+	// An observation only leaves an enforced wording refusal alone. When the
+	// refusal is a warning raised by an escalated session, the observation is
+	// part of that warning and must still interrupt the clean-request streak.
+	if scoringAction == config.ActionWarn &&
+		(e.BindingAction != "" || e.ChainAction != "" || baselineAction != "" || (!e.DoWAllowed && e.DoWAction != "")) {
+		return false
+	}
+	if !e.PolicyVerdict.Matched {
+		return true
+	}
+	return e.PolicyVerdict.RuleDecision &&
+		(e.PolicyVerdict.Action == config.ActionBlock || e.PolicyVerdict.Action == config.ActionWarn)
+}
+
+// a2aWordingOnlyRefusal reports an A2A refusal caused only by wording: the
+// A2A scan found wording alone and the general content scan of the same
+// request found nothing else, such as an address or secret.
+func (e MCPInputEvaluation) a2aWordingOnlyRefusal() bool {
+	return e.A2AResult.IsWordingOnly() && (e.ContentVerdict.Clean || e.ContentVerdict.IsWordingOnly())
 }
 
 func applyMCPAirlockGate(opts MCPProxyOpts, eval *MCPInputEvaluation, method string) bool {
@@ -348,9 +414,6 @@ func applyDoWGate(opts MCPProxyOpts, eval *MCPInputEvaluation, enforcementIdenti
 		return true
 	}
 	subjectKey := opts.DoWSubjectKey
-	if subjectKey == "" {
-		subjectKey = opts.DoWSessionKey
-	}
 	if opts.DoWEnforceSubjectTrust && subjectKey == "" {
 		eval.DoWAllowed = false
 		eval.DoWAction = config.ActionBlock
@@ -396,6 +459,18 @@ type sessionBindingCheck struct {
 	Method              string
 	ToolName            string
 	EnforcementIdentity string
+}
+
+func applyToolDefinitionGate(opts MCPProxyOpts, frame MCPFrame, eval *MCPInputEvaluation) bool {
+	if !frame.IsToolsCall() {
+		return false
+	}
+	eval.DefinitionRefusal = opts.toolCfg().RefusalForCall(frame.ToolCallName)
+	if eval.DefinitionRefusal == "" {
+		return false
+	}
+	eval.BlockingGate = blockingGateToolDefinition
+	return true
 }
 
 func evaluateSessionBinding(check sessionBindingCheck) (action, reason string) {
@@ -485,9 +560,8 @@ func evaluateSessionBinding(check sessionBindingCheck) (action, reason string) {
 //     the stateful gates above so every configured gate contributes
 //     its audit signals before the block verdict is emitted.
 //   - taint evaluation for tools/call and A2A method identities. Reads
-//     session state the earlier gates may have updated. PolicyAsk
-//     triggers the inline approver dialog (HITL); approved sets
-//     TaintApproved.
+//     session state the earlier gates may have updated. PolicyAsk fails
+//     closed immediately without interactive prompting.
 //
 // Adaptive signal recording, audit logging, and receipt emission
 // stay in the caller because those side effects happen at the
@@ -507,6 +581,7 @@ func EvaluateMCPInputGates(
 	scanEnabled bool,
 ) MCPInputEvaluation {
 	eval := MCPInputEvaluation{}
+	ctx = withEgressMetrics(ctx, opts.Metrics)
 
 	sc := opts.scanner()
 	policyCfg := opts.policyCfg()
@@ -515,7 +590,9 @@ func EvaluateMCPInputGates(
 
 	// content scan.
 	if scanEnabled {
+		inputCheck := opts.Metrics.BeginEgressCheck()
 		eval.ContentVerdict = scanRequestForAgent(ctx, msg, sc, scanAction, onParseError, opts.addressProtectionAgent())
+		inputCheck.Finish(mcpInputObservation(eval.ContentVerdict, true))
 	} else {
 		eval.ContentVerdict = InputVerdict{Clean: true}
 		// Always backfill ID / Method from the frame so downstream
@@ -528,7 +605,9 @@ func EvaluateMCPInputGates(
 		// credential floor. Scan the already-redacted message, retain only core
 		// DLP evidence, and leave every configurable finding disabled.
 		if sc != nil {
+			floorCheck := opts.Metrics.BeginEgressCheck()
 			floorVerdict := scanRequestForAgent(ctx, msg, sc, config.ActionWarn, onParseError, opts.addressProtectionAgent())
+			floorCheck.Finish(mcpInputObservation(floorVerdict, false))
 			if floorVerdict.Error != "" {
 				eval.ContentVerdict.Clean = false
 				eval.ContentVerdict.Error = floorVerdict.Error
@@ -553,7 +632,7 @@ func EvaluateMCPInputGates(
 		eval.ContentVerdict.ID = frame.ID
 		eval.ContentVerdict.Method = frame.Method
 		eval.ContentVerdict.Clean = false
-		eval.ContentVerdict.Error = frame.ParseErr.Error()
+		eval.ContentVerdict.Error = messageParseRefusalReason(frame.ParseErr)
 	}
 
 	method := eval.ContentVerdict.Method
@@ -579,7 +658,10 @@ func EvaluateMCPInputGates(
 		// A2A body scan. Runs before the enforcement gates so an
 		// A2A body block short-circuits them.
 		if a2aCfg != nil && a2aCfg.Enabled {
+			a2aCheck := opts.Metrics.BeginEgressCheck()
 			eval.A2AResult = ScanA2ARequestBody(ctx, msg, sc, a2aCfg)
+			a2aCheck.Finish(eval.A2AResult.EgressObservation())
+			opts.egress.observe(a2aSite, eval.A2AResult.EgressObservation(), eval.A2AResult.DLPFindings)
 			if !eval.A2AResult.Clean {
 				action := eval.A2AResult.Action
 				if action == "" {
@@ -610,7 +692,7 @@ func EvaluateMCPInputGates(
 
 	// DoW. Applies to tools/call by tool name and to A2A methods by the
 	// namespaced method identity.
-	if applyDoWGate(opts, &eval, enforcementIdentity, frame, msg) {
+	if applyToolDefinitionGate(opts, frame, &eval) || applyDoWGate(opts, &eval, enforcementIdentity, frame, msg) {
 		return eval
 	}
 
@@ -632,7 +714,11 @@ func EvaluateMCPInputGates(
 
 	// policy.
 	if policyCfg != nil {
-		eval.PolicyVerdict = policyCfg.CheckRequest(msg)
+		if opts.ListenerDoor != nil {
+			eval.PolicyVerdict = policyCfg.CheckDoorRequest(msg, opts.v3DoorIdentity)
+		} else {
+			eval.PolicyVerdict = policyCfg.CheckRequest(msg)
+		}
 	}
 
 	// chain. Mutates chain-matcher session state; ordering
@@ -663,18 +749,17 @@ func EvaluateMCPInputGates(
 		return eval
 	}
 
-	// taint. Applies to tools/call and A2A method identities. PolicyAsk
-	// triggers the inline approver dialog so HITL runs in the
-	// request-processing goroutine, matching the pre-refactor call site.
+	// taint. Applies to tools/call and A2A method identities. PolicyAsk fails
+	// closed deterministically without interactive prompting.
 	taintIdentity := mcpFrameCollisionSafeCallableIdentity(frame, eval.ContentVerdict.Method)
-	if taintIdentity != "" {
+	if taintIdentity != "" || frame.IsToolsCall() {
 		// Cross-agent contamination was already observed before the
 		// short-circuiting gates above; the cross_agent source is on the
 		// session, so the taint snapshot below still carries it as evidence.
 		taintOpts := opts
 		taintOpts.TaintCfg = opts.taintCfg()
 		taintOpts.TaintCfgFn = nil
-		eval.TaintDecision = evaluateMCPTaint(taintOpts, taintIdentity, mcpFrameCallableArgs(frame))
+		eval.TaintDecision = evaluateMCPTaskTaint(taintOpts, taintIdentity, mcpFrameCallableArgs(frame), mcpTaskAction(taintOpts, frame))
 		switch eval.TaintDecision.Result.Decision {
 		case session.PolicyBlock:
 			eval.TaintAuditDecision = eval.TaintDecision
@@ -684,14 +769,16 @@ func EvaluateMCPInputGates(
 		case session.PolicyAsk:
 			eval.TaintAuditDecision = eval.TaintDecision
 			eval.TaintAuditDecisionSet = true
-			preview := strings.TrimSpace(fmt.Sprintf("%s %s", taintIdentity, eval.TaintDecision.ActionRef))
-			approved, hasApprover := taintDecisionRequiresApproval(opts, taintIdentity, taintApprovalReason(eval.TaintDecision), preview)
-			if !hasApprover || !approved {
+			if eval.TaintDecision.Result.Reason == session.TaskPermissionRequired {
+				resolveMCPTaskApproval(opts, &eval.TaintDecision)
+				eval.TaintAuditDecision = eval.TaintDecision
 				eval.BlockingGate = blockingGateTaintAskDenied
 				return eval
 			}
-			approveTaintDecision(&eval.TaintDecision)
-			eval.TaintApproved = true
+			eval.TaintDecision.approvalUnavailable = true
+			eval.TaintDecision.refusalRemedy = session.TaintRemedyConfigScope
+			eval.BlockingGate = blockingGateTaintAskDenied
+			return eval
 		}
 	}
 
@@ -751,8 +838,8 @@ func EvaluateMCPInputGates(
 //     after the stateful gates so audit signals are recorded before
 //     the block verdict is emitted.
 //   - taint evaluation for tools/call and A2A method identities. Reads
-//     session state the earlier gates may have updated. PolicyAsk
-//     triggers the inline approver dialog; approved sets TaintApproved.
+//     session state the earlier gates may have updated. PolicyAsk fails
+//     closed immediately without interactive prompting.
 //
 // The helper populates MCPInputEvaluation without writing to
 // logW, emitting audit logs, recording metrics, or firing
@@ -787,6 +874,7 @@ func evaluateMCPInputGatesStdio(
 	scanEnabled bool,
 ) MCPInputEvaluation {
 	eval := MCPInputEvaluation{}
+	ctx = withEgressMetrics(ctx, opts.Metrics)
 
 	sc := opts.scanner()
 	policyCfg := opts.policyCfg()
@@ -797,11 +885,15 @@ func evaluateMCPInputGatesStdio(
 	// WebSocket so operator-visible enablement semantics do not vary by
 	// transport.
 	if scanEnabled {
+		inputCheck := opts.Metrics.BeginEgressCheck()
 		eval.ContentVerdict = scanRequestForAgent(ctx, msg, sc, scanAction, onParseError, opts.addressProtectionAgent())
+		inputCheck.Finish(mcpInputObservation(eval.ContentVerdict, true))
 	} else {
 		eval.ContentVerdict = InputVerdict{Clean: true, ID: frame.ID, Method: frame.Method}
 		if sc != nil {
+			floorCheck := opts.Metrics.BeginEgressCheck()
 			floorVerdict := scanRequestForAgent(ctx, msg, sc, config.ActionWarn, onParseError, opts.addressProtectionAgent())
+			floorCheck.Finish(mcpInputObservation(floorVerdict, false))
 			if floorVerdict.Error != "" {
 				eval.ContentVerdict.Clean = false
 				eval.ContentVerdict.Error = floorVerdict.Error
@@ -826,7 +918,7 @@ func evaluateMCPInputGatesStdio(
 		eval.ContentVerdict.ID = frame.ID
 		eval.ContentVerdict.Method = frame.Method
 		eval.ContentVerdict.Clean = false
-		eval.ContentVerdict.Error = frame.ParseErr.Error()
+		eval.ContentVerdict.Error = messageParseRefusalReason(frame.ParseErr)
 	}
 
 	method := eval.ContentVerdict.Method
@@ -843,7 +935,10 @@ func evaluateMCPInputGatesStdio(
 		observeCrossAgentEmit(&eval, opts, session.CrossAgentBoundaryA2ARequest)
 
 		if a2aCfg != nil && a2aCfg.Enabled {
+			a2aCheck := opts.Metrics.BeginEgressCheck()
 			eval.A2AResult = ScanA2ARequestBody(ctx, msg, sc, a2aCfg)
+			a2aCheck.Finish(eval.A2AResult.EgressObservation())
+			opts.egress.observe(a2aSite, eval.A2AResult.EgressObservation(), eval.A2AResult.DLPFindings)
 			if !eval.A2AResult.Clean {
 				action := eval.A2AResult.Action
 				if action == "" {
@@ -892,7 +987,7 @@ func evaluateMCPInputGatesStdio(
 
 	// DoW. Applies to tools/call by tool name and to A2A methods by the
 	// namespaced method identity.
-	if applyDoWGate(opts, &eval, enforcementIdentity, frame, msg) {
+	if applyToolDefinitionGate(opts, frame, &eval) || applyDoWGate(opts, &eval, enforcementIdentity, frame, msg) {
 		return eval
 	}
 
@@ -956,18 +1051,17 @@ func evaluateMCPInputGatesStdio(
 		return eval
 	}
 
-	// taint. Applies to tools/call and A2A method identities. PolicyAsk
-	// triggers the inline approver dialog so HITL runs in the
-	// request-processing goroutine, matching the pre-refactor call site.
+	// taint. Applies to tools/call and A2A method identities. PolicyAsk fails
+	// closed deterministically without interactive prompting.
 	taintIdentity := mcpFrameCollisionSafeCallableIdentity(frame, eval.ContentVerdict.Method)
-	if taintIdentity != "" {
+	if taintIdentity != "" || frame.IsToolsCall() {
 		// Cross-agent contamination was already observed before the
 		// short-circuiting gates above; the cross_agent source is on the
 		// session, so the taint snapshot below still carries it as evidence.
 		taintOpts := opts
 		taintOpts.TaintCfg = opts.taintCfg()
 		taintOpts.TaintCfgFn = nil
-		eval.TaintDecision = evaluateMCPTaint(taintOpts, taintIdentity, mcpFrameCallableArgs(frame))
+		eval.TaintDecision = evaluateMCPTaskTaint(taintOpts, taintIdentity, mcpFrameCallableArgs(frame), mcpTaskAction(taintOpts, frame))
 		switch eval.TaintDecision.Result.Decision {
 		case session.PolicyBlock:
 			eval.TaintAuditDecision = eval.TaintDecision
@@ -977,14 +1071,16 @@ func evaluateMCPInputGatesStdio(
 		case session.PolicyAsk:
 			eval.TaintAuditDecision = eval.TaintDecision
 			eval.TaintAuditDecisionSet = true
-			preview := strings.TrimSpace(fmt.Sprintf("%s %s", taintIdentity, eval.TaintDecision.ActionRef))
-			approved, hasApprover := taintDecisionRequiresApproval(opts, taintIdentity, taintApprovalReason(eval.TaintDecision), preview)
-			if !hasApprover || !approved {
+			if eval.TaintDecision.Result.Reason == session.TaskPermissionRequired {
+				resolveMCPTaskApproval(opts, &eval.TaintDecision)
+				eval.TaintAuditDecision = eval.TaintDecision
 				eval.BlockingGate = blockingGateTaintAskDenied
 				return eval
 			}
-			approveTaintDecision(&eval.TaintDecision)
-			eval.TaintApproved = true
+			eval.TaintDecision.approvalUnavailable = true
+			eval.TaintDecision.refusalRemedy = session.TaintRemedyConfigScope
+			eval.BlockingGate = blockingGateTaintAskDenied
+			return eval
 		}
 	}
 

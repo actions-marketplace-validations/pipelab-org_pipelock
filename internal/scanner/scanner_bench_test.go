@@ -11,7 +11,9 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/google/uuid"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 )
 
 func benchConfig() *config.Config {
@@ -24,7 +26,7 @@ func benchConfig() *config.Config {
 }
 
 func benchResponseConfig() *config.Config {
-	cfg := benchConfig()
+	cfg := configtest.EnableBuiltInLanguageRules(benchConfig())
 	cfg.ResponseScanning.Enabled = true
 	cfg.ResponseScanning.Action = "warn"
 	return cfg
@@ -419,6 +421,52 @@ func BenchmarkMatchDomain(b *testing.B) {
 // match. This is the cost profile that matters for legitimate traffic when
 // the subsequence-combination search size is changed.
 func BenchmarkScan_ManyQueryParamsAllowed(b *testing.B) {
+	benchmarkManyQueryParams(b, func(i int) string { return fmt.Sprintf("value%d-token", i) })
+}
+
+// BenchmarkScan_OrdinaryMix is the varied forward-proxy URL mix: a short
+// path, a long path, many query parameters, percent-encoding, a versioned
+// filename, and UUIDs. Every URL must stay allowed; this bench is a speed
+// measurement, not a detection fixture.
+func BenchmarkScan_OrdinaryMix(b *testing.B) {
+	s := MustNew(benchConfig())
+	b.Cleanup(s.Close)
+	var query strings.Builder
+	for i := range 12 {
+		if i > 0 {
+			query.WriteByte('&')
+		}
+		fmt.Fprintf(&query, "field%d=value%d-token", i, i)
+	}
+	urls := []string{
+		"https://example.com/ok",
+		"https://cdn.example.com/assets/v1/" + strings.Repeat("segment/", 24) + "app-1.2.3.min.js",
+		"https://api.example.com/search?" + query.String(),
+		"https://example.com/a%2Fb%2Fc?q=hello%20world&x=%252Fnext",
+		"https://example.com/pkg/lib-1.2.3.tgz",
+		"https://example.com/items/6ba7b810-9dad-11d1-80b4-00c04fd430c8?id=6ba7b811-9dad-11d1-80b4-00c04fd430c8",
+	}
+	for _, target := range urls {
+		if result := s.Scan(context.Background(), target); !result.Allowed {
+			b.Fatalf("mix URL was refused: %s (%s)", target, result.Reason)
+		}
+	}
+	b.ResetTimer()
+	var n int
+	for b.Loop() {
+		s.Scan(context.Background(), urls[n%len(urls)])
+		n++
+	}
+}
+
+func BenchmarkScan_ManyUUIDQueryParamsAllowed(b *testing.B) {
+	benchmarkManyQueryParams(b, func(i int) string {
+		return uuid.NewSHA1(uuid.NameSpaceURL, fmt.Appendf(nil, "field-%d", i)).String()
+	})
+}
+
+func benchmarkManyQueryParams(b *testing.B, value func(int) string) {
+	b.Helper()
 	s := MustNew(benchConfig())
 	b.Cleanup(s.Close)
 
@@ -427,11 +475,13 @@ func BenchmarkScan_ManyQueryParamsAllowed(b *testing.B) {
 		if i > 0 {
 			q.WriteByte('&')
 		}
-		fmt.Fprintf(&q, "field%d=value%d-token", i, i)
+		fmt.Fprintf(&q, "field%d=%s", i, value(i))
 	}
 	target := "https://example.com/api?" + q.String()
 	b.ResetTimer()
 	for b.Loop() {
-		s.Scan(context.Background(), target)
+		if result := s.Scan(context.Background(), target); !result.Allowed {
+			b.Fatalf("benchmark URL was refused: %s", result.Reason)
+		}
 	}
 }

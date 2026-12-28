@@ -18,10 +18,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/luckyPipewrench/pipelock/internal/testport"
+
 	"github.com/luckyPipewrench/pipelock/internal/envelope"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/emitformat"
+	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
 
 const (
@@ -144,7 +147,7 @@ func TestSyslogSink_EmitReturnsBeforeSlowWriter(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Emit returned error: %v", err)
 		}
-	case <-time.After(250 * time.Millisecond):
+	case <-time.After(testwait.Deadline(250 * time.Millisecond)):
 		t.Fatal("Emit blocked on syslog writer")
 	}
 
@@ -233,7 +236,7 @@ func TestSyslogSink_CloseDrainsQueuedEvents(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Close: %v", err)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(testwait.Deadline(2 * time.Second)):
 		t.Fatal("timeout waiting for Close")
 	}
 	if got := writer.count.Load(); got != 3 {
@@ -366,7 +369,7 @@ func TestSyslogSink_CloseTimeoutBoundsWait(t *testing.T) {
 	}()
 	select {
 	case <-waitDone:
-	case <-time.After(2 * time.Second):
+	case <-time.After(testwait.Deadline(2 * time.Second)):
 		t.Fatal("worker did not exit after writer close")
 	}
 }
@@ -522,7 +525,7 @@ func TestSyslogSink_SuccessHealthTransitionIsAtomic(t *testing.T) {
 		close(done)
 	}()
 
-	deadline := time.After(2 * time.Second)
+	deadline := time.After(testwait.Deadline(2 * time.Second))
 	for writer.count.Load() != 1 {
 		select {
 		case <-deadline:
@@ -639,7 +642,7 @@ func TestNewSyslogSink_And_Emit(t *testing.T) {
 				t.Errorf("message missing %q:\n%s", want, msg)
 			}
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(testwait.Deadline(2 * time.Second)):
 		t.Fatal("timeout waiting for syslog message")
 	}
 }
@@ -668,7 +671,7 @@ func TestSyslogSink_Emit_CriticalSeverity(t *testing.T) {
 		if !contains(msg, `"severity":"critical"`) {
 			t.Errorf("expected critical severity in message:\n%s", msg)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(testwait.Deadline(2 * time.Second)):
 		t.Fatal("timeout waiting for syslog message")
 	}
 }
@@ -697,7 +700,7 @@ func TestSyslogSink_Emit_InfoSeverity(t *testing.T) {
 		if !contains(msg, `"severity":"info"`) {
 			t.Errorf("expected info severity in message:\n%s", msg)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(testwait.Deadline(2 * time.Second)):
 		t.Fatal("timeout waiting for syslog message")
 	}
 }
@@ -738,16 +741,9 @@ func TestNewSyslogSink_InvalidAddress(t *testing.T) {
 }
 
 func TestNewSyslogSink_DialFailure(t *testing.T) {
-	// Bind a TCP port, then close it - guarantees nothing is listening.
-	lc := net.ListenConfig{}
-	ln, err := lc.Listen(context.Background(), "tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
-	addr := ln.Addr().String()
-	_ = ln.Close()
+	addr := testport.Addr(t)
 
-	_, err = NewSyslogSink("tcp://" + addr)
+	_, err := NewSyslogSink("tcp://" + addr)
 	if err == nil {
 		t.Error("expected error for unreachable address")
 	}
@@ -812,7 +808,7 @@ func TestMakeSyslogMessage_CEF(t *testing.T) {
 	if err != nil {
 		t.Fatalf("makeSyslogMessage CEF: %v", err)
 	}
-	want := "CEF:0|Pipelock|Pipelock|1.2.3|header_dlp|header_dlp: header token|6|act=block cat=header_dlp msg=header token pipelockEvent=header_dlp pipelockInstance=test-instance pipelockSeverity=warn rt=2026-07-05T12:00:00Z suser=agent-a"
+	want := "CEF:0|Pipelock|Pipelock|1.2.3|header_dlp|header_dlp: header token|6|act=block cat=header_dlp dvchost=test-instance msg=header token pipelockEvent=header_dlp pipelockInstance=test-instance pipelockSeverity=warn rt=2026-07-05T12:00:00Z suser=agent-a"
 	if msg.message != want {
 		t.Fatalf("message =\n%s\nwant\n%s", msg.message, want)
 	}
@@ -1048,7 +1044,7 @@ func (w *blockingSyslogWriter) waitStarted(t *testing.T) {
 	t.Helper()
 	select {
 	case <-w.started:
-	case <-time.After(2 * time.Second):
+	case <-time.After(testwait.Deadline(2 * time.Second)):
 		t.Fatal("timeout waiting for syslog writer")
 	}
 }
@@ -1067,7 +1063,7 @@ func (w *blockingSyslogWriter) messages() []string {
 
 func waitSinkClosed(t *testing.T, sink *SyslogSink) {
 	t.Helper()
-	deadline := time.After(2 * time.Second)
+	deadline := time.After(testwait.Deadline(2 * time.Second))
 	ticker := time.NewTicker(time.Millisecond)
 	defer ticker.Stop()
 	for {

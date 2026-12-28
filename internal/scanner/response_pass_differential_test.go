@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 )
 
 // The reference side of these comparisons is matchPatternsAgainst with no
@@ -83,12 +84,13 @@ func TestResponsePassRandomGrammarPipeline(t *testing.T) {
 			continue
 		}
 		pf := newResponsePreFilter(patterns)
+		program := responseMatchingProgram(pf)
 		for range 8 {
 			content := responsePassBody(rnd, trees)
 			memo := newResponseMatchMemo(len(content))
 			want := matchPatternsAgainst(patterns, content)
-			first := memo.match(pf, patterns, content)
-			again := memo.match(pf, patterns, content)
+			first := memo.matchTransformed(pf, patterns, content, program, matchingPrimary)
+			again := memo.matchTransformed(pf, patterns, content, program, matchingPrimary)
 			checks++
 			if len(want) > 0 {
 				positives++
@@ -111,7 +113,7 @@ func TestResponsePassCustomPatternScanParity(t *testing.T) {
 	prefixes := []string{"", "(?i)", "(?m)", "(?s)", "(?im)"}
 	dirty, total := 0, 0
 	for round := range 6 {
-		cfg := config.Defaults()
+		cfg := configtest.Defaults()
 		cfg.Internal = nil
 		var trees []*syntax.Regexp
 		for range 8 {
@@ -127,7 +129,8 @@ func TestResponsePassCustomPatternScanParity(t *testing.T) {
 			cfg.ResponseScanning.Patterns = append(cfg.ResponseScanning.Patterns, config.ResponseScanPattern{Name: "fixture", Regex: expr})
 		}
 		cfg.ResponseScanning.Enabled = round%3 != 0
-		optimized, reference := MustNew(cfg), MustNew(cfg)
+		optimized, ordinary, reference := MustNew(cfg), MustNew(cfg), MustNew(cfg)
+		ordinary.responseVerdicts.screen.off = true // the matcher's own path
 		responsePassPureReference(reference)
 		for range 12 {
 			body := responsePassBody(rnd, trees)
@@ -140,8 +143,12 @@ func TestResponsePassCustomPatternScanParity(t *testing.T) {
 			if !reflect.DeepEqual(got, want) {
 				t.Fatalf("round %d: optimized scan changed the result: got clean=%v n=%d want clean=%v n=%d", round, got.Clean, len(got.Matches), want.Clean, len(want.Matches))
 			}
+			if unscreened := ordinary.ScanResponseWithSuppress(t.Context(), body, "", nil); !reflect.DeepEqual(unscreened, want) {
+				t.Fatalf("round %d: unscreened scan changed the result: got clean=%v want clean=%v", round, unscreened.Clean, want.Clean)
+			}
 		}
 		optimized.Close()
+		ordinary.Close()
 		reference.Close()
 	}
 	if dirty < total/4 {

@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/luckyPipewrench/pipelock/internal/ael"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/httpstream"
 	"github.com/luckyPipewrench/pipelock/internal/mcp"
@@ -49,16 +50,130 @@ func IsSSECompressed(h http.Header) bool {
 	return responseencoding.HasNonIdentityContentEncoding(h)
 }
 
+// abortSSEStream preserves the upstream status even if no event was
+// delivered, but prevents a clean end of body after a failed stream.
+func abortSSEStream(ctx context.Context, flusher http.Flusher, err error) {
+	if flusher != nil {
+		flusher.Flush()
+	}
+	_ = httpstream.Abort(ctx, err)
+}
+
+// effectiveSSEAction resolves the SSE default before comparing policies.
+// An omitted YAML action means block, but StricterAction ignores empty values.
+func effectiveSSEAction(cfg *config.Config, isA2A bool) string {
+	sse := cfg.ResponseScanning.SSEStreaming
+	if sse.Action == "" {
+		sse.Action = config.ActionBlock
+	}
+	if !isA2A {
+		return sse.Action
+	}
+	action := cfg.A2AScanning.Action
+	if cfg.ResponseScanning.Enabled {
+		action = config.StricterAction(cfg.ResponseScanning.Action, action)
+	}
+	if sse.Enabled {
+		action = config.StricterAction(sse.Action, action)
+	}
+	return action
+}
+
 // SSEDispatchOptions selects which streaming scanner runs for an SSE
 // response. Exactly one of A2A and Generic is consulted at a time:
 // IsA2A=true picks the A2A field-aware scanner, otherwise the generic
 // LLM SSE scanner runs (still flushing pass-through when GenericSSE
 // is nil or disabled).
 type SSEDispatchOptions struct {
-	IsA2A      bool
-	A2A        *config.A2AScanning
-	GenericSSE *config.GenericSSEScanning
-	Generic    mcp.GenericSSEScanOptions
+	nativeAdmission receipt.EmitOpts
+	IsA2A           bool
+	A2A             *config.A2AScanning
+	GenericSSE      *config.GenericSSEScanning
+	Generic         mcp.GenericSSEScanOptions
+	// A2AHoldback holds A2A events because the stream's effective action, the
+	// strictest of the A2A, response and event-stream actions, is not warn.
+	A2AHoldback bool
+	// OnDelivery, when set, runs before and after client writes and flushes
+	// on whichever scanner runs (A2A, generic, or pass-through). Transports
+	// use it to record exposure under the task current at each check. It runs
+	// on the scanning goroutine and must be cheap: the response observer
+	// suppresses repeats.
+	OnDelivery func()
+}
+
+// sseDeliveryWriter records the current task's exposure on both sides of a write.
+type sseDeliveryWriter struct {
+	w       io.Writer
+	observe func()
+}
+
+func (d sseDeliveryWriter) Write(p []byte) (int, error) {
+	d.observe()
+	n, err := d.w.Write(p)
+	d.observe()
+	return n, err
+}
+
+// sseDeliveryFlusher checks on both sides of the flush that releases buffered
+// bytes to the client.
+type sseDeliveryFlusher struct {
+	f       http.Flusher
+	observe func()
+}
+
+func (d sseDeliveryFlusher) Flush() {
+	d.observe()
+	defer d.observe()
+	d.f.Flush()
+}
+
+type sseDeliveryErrorFlusher struct {
+	sseDeliveryFlusher
+}
+
+func (d sseDeliveryErrorFlusher) FlushError() error {
+	d.observe()
+	defer d.observe()
+	return d.f.(interface{ FlushError() error }).FlushError()
+}
+
+func (d sseDeliveryErrorFlusher) CanObserveFlush() bool {
+	return httpstream.CanObserveFlush(d.f)
+}
+
+const nativeSSEFindingRecords = 2
+
+func (p *Proxy) sseFindingDelivery(ctx context.Context, cfg *config.Config, opts receipt.EmitOpts) func(error, func() (bool, error)) error {
+	if !p.v3ReceiptsEnabled() {
+		return nil
+	}
+	return func(finding error, deliver func() (bool, error)) error {
+		opts := opts
+		opts.ActionID = receipt.NewActionID()
+		opts.Verdict, opts.Layer, opts.Pattern = config.ActionWarn, LayerSSEStream, finding.Error()
+		token, err := p.admitEffect(ctx, cfg, opts, boundaryDownstreamDelivery)
+		if err != nil {
+			return fmt.Errorf("%w: admit SSE finding: %w", mcp.ErrReceiptRequired, err)
+		}
+		defer p.settleEffect(ctx, opts, token)
+		var writeErr error
+		confirmErr := token.ConfirmDelivery(ctx, func() (bool, error) {
+			var observed bool
+			observed, writeErr = deliver()
+			return observed, nil
+		})
+		if confirmErr != nil {
+			p.logReceiptEmissionFailure(opts, confirmErr)
+		}
+		return writeErr
+	}
+}
+
+func (p *Proxy) legacySSEFindingConfirmer(cfg *config.Config, opts receipt.EmitOpts, emit func(*config.Config, receipt.EmitOpts) error) func(error) error {
+	if p.v3ReceiptsEnabled() {
+		return nil
+	}
+	return sseFindingReceiptConfirmer(cfg, opts, emit)
 }
 
 // sseFindingReceiptConfirmer admits warned events before their wire write.
@@ -69,6 +184,11 @@ func sseFindingReceiptConfirmer(cfg *config.Config, opts receipt.EmitOpts, emit 
 		return nil
 	}
 	return func(finding error) error {
+		opts, err := opts.ReserveNativeChild(nativeSSEFindingRecords)
+		if err != nil {
+			return err
+		}
+		defer opts.NativeLease.Release()
 		opts.ActionID = receipt.NewActionID()
 		opts.Verdict = config.ActionWarn
 		opts.Layer = LayerSSEStream
@@ -99,10 +219,32 @@ func DispatchSSEScan(
 	sc *scanner.Scanner,
 	opts SSEDispatchOptions,
 ) error {
-	if opts.IsA2A {
-		return mcp.ScanA2AStreamWithOptions(ctx, body, w, flusher, sc, mcp.A2AStreamOptions{Config: opts.A2A, Warning: opts.Generic})
+	if opts.OnDelivery != nil {
+		w = sseDeliveryWriter{w: w, observe: opts.OnDelivery}
+		if flusher != nil {
+			wrapped := sseDeliveryFlusher{f: flusher, observe: opts.OnDelivery}
+			if _, ok := flusher.(interface{ FlushError() error }); ok {
+				flusher = sseDeliveryErrorFlusher{wrapped}
+			} else {
+				flusher = wrapped
+			}
+		}
 	}
-	return mcp.ScanGenericSSEStreamWithOptions(ctx, body, w, flusher, sc, opts.GenericSSE, opts.Generic)
+	var err error
+	if opts.IsA2A {
+		err = mcp.ScanA2AStreamWithOptions(ctx, body, w, flusher, sc, mcp.A2AStreamOptions{Config: opts.A2A, Warning: opts.Generic, Holdback: opts.A2AHoldback})
+	} else {
+		err = mcp.ScanGenericSSEStreamWithOptions(ctx, body, w, flusher, sc, opts.GenericSSE, opts.Generic)
+	}
+	if errors.Is(err, mcp.ErrReceiptRequired) {
+		return err
+	}
+	cause := context.Cause(ctx)
+	if isNativeCapacityStop(cause) && !IsSSEStreamFinding(err) &&
+		(!IsSSEStreamScanError(err) || errors.Is(err, ctx.Err()) || errors.Is(err, cause)) {
+		return ael.ErrCapacity
+	}
+	return err
 }
 
 // IsSSEStreamFinding reports whether err originated from a streaming
@@ -147,6 +289,19 @@ func SSEStreamLayer(opts SSEDispatchOptions) string {
 		return LayerA2AStream
 	}
 	return LayerSSEStream
+}
+
+// containStreamScan runs one stream's scan on a goroutine that no HTTP server
+// recovers. A failure in it ends that stream as an incomplete scan, with the
+// evidence of one, and leaves the process and every other connection alone.
+// The panic value is dropped because it may contain response content.
+func containStreamScan(scan func() error) (err error) {
+	defer func() {
+		if recover() != nil {
+			err = fmt.Errorf("%w: scanner stopped unexpectedly", mcp.ErrSSEStreamScanError)
+		}
+	}()
+	return scan()
 }
 
 // HijackResponseForSSE rewrites resp.Body to a streaming scanner that
@@ -205,7 +360,9 @@ func HijackResponseForSSE(
 		// nil flusher: httputil.ReverseProxy detects text/event-stream and
 		// flushes per write to the client, so the per-event flush behavior
 		// happens downstream of this pipe write.
-		scanErr := DispatchSSEScan(ctx, upstream, httpstream.Writer{Writer: pw}, nil, sc, opts)
+		scanErr := containStreamScan(func() error {
+			return DispatchSSEScan(ctx, upstream, httpstream.Writer{Writer: pw}, nil, sc, opts)
+		})
 		_ = upstream.Close()
 		// Reverse-proxy outcomes are emitted after the body copier observes
 		// the pipe close. Publish the final scan state first so an incomplete
@@ -220,5 +377,22 @@ func HijackResponseForSSE(
 		}
 	}()
 
+	if opts.nativeAdmission.NativeLease != nil {
+		return &nativeSSEBody{PipeReader: pr, upstream: upstream, finished: done}
+	}
 	return pr
+}
+
+// The handler's reservation must outlive the final stream evidence.
+type nativeSSEBody struct {
+	*io.PipeReader
+	upstream io.Closer
+	finished <-chan struct{}
+}
+
+func (b *nativeSSEBody) Close() error {
+	err := b.PipeReader.Close()
+	_ = b.upstream.Close()
+	<-b.finished
+	return err
 }

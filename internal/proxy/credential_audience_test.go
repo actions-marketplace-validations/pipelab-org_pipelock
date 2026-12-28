@@ -22,6 +22,7 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/contract/proxydecision"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
@@ -39,13 +40,16 @@ func TestCredentialAudienceHosts_BodyAndHeaderCarriers(t *testing.T) {
 			body := `{"credential":"` + tc.credential + `"}`
 			var bodyAllows []scanner.CredentialAudienceAllow
 			_, bodyResult := scanRequestBody(context.Background(), BodyScanRequest{
-				Body:                      strings.NewReader(body),
-				ContentType:               "application/json",
-				MaxBytes:                  cfg.RequestBodyScanning.MaxBodyBytes,
-				Scanner:                   sc,
-				Target:                    tc.target,
-				AudienceSurface:           "body",
-				OnCredentialAudienceAllow: func(allow scanner.CredentialAudienceAllow) error { bodyAllows = append(bodyAllows, allow); return nil },
+				Body:            strings.NewReader(body),
+				ContentType:     "application/json",
+				MaxBytes:        cfg.RequestBodyScanning.MaxBodyBytes,
+				Scanner:         sc,
+				Target:          tc.target,
+				AudienceSurface: "body",
+				OnCredentialAudienceAllows: func(allow []scanner.CredentialAudienceAllow) error {
+					bodyAllows = append(bodyAllows, allow...)
+					return nil
+				},
 			})
 			if bodyResult.Clean || len(bodyAllows) != 0 {
 				t.Fatalf("body audience result=%+v allows=%+v", bodyResult, bodyAllows)
@@ -59,8 +63,8 @@ func TestCredentialAudienceHosts_BodyAndHeaderCarriers(t *testing.T) {
 				headers.Set("Authorization", "Bot "+tc.credential)
 			}
 			var headerAllows []scanner.CredentialAudienceAllow
-			headerResult := scanRequestHeadersForTargetWithAudience(context.Background(), headers, cfg, sc, tc.target, nil, func(allow scanner.CredentialAudienceAllow) error {
-				headerAllows = append(headerAllows, allow)
+			headerResult := scanRequestHeadersForTargetWithAudience(context.Background(), headers, cfg, sc, tc.target, nil, func(allow []scanner.CredentialAudienceAllow) error {
+				headerAllows = append(headerAllows, allow...)
 				return nil
 			})
 			if headerResult != nil && !headerResult.Clean {
@@ -166,7 +170,7 @@ func TestGoogleOAuthAudience_AuthorizationOnly(t *testing.T) {
 			}
 			headers := http.Header{tc.header: []string{value}}
 			var allows []scanner.CredentialAudienceAllow
-			result := scanRequestHeadersForTargetWithAudience(t.Context(), headers, cfg, sc, target, nil, func(allow scanner.CredentialAudienceAllow) error { allows = append(allows, allow); return nil })
+			result := scanRequestHeadersForTargetWithAudience(t.Context(), headers, cfg, sc, target, nil, func(allow []scanner.CredentialAudienceAllow) error { allows = append(allows, allow...); return nil })
 			clean := result == nil || result.Clean
 			if clean != tc.clean || (len(allows) == 1) != tc.clean {
 				t.Fatalf("header %q clean=%t allows=%#v result=%#v", tc.header, clean, allows, result)
@@ -371,7 +375,7 @@ func TestCredentialAudienceHosts_RuntimeBodyKnobsApplyWhenConfigured(t *testing.
 }
 
 func TestCredentialAudienceReceiptExtensionFallbackKeepsSignedReceipt(t *testing.T) {
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	sc := scanner.MustNew(cfg)
 	t.Cleanup(sc.Close)
@@ -428,7 +432,7 @@ func fakeSlackBotToken() string {
 // extension carries the audience detail without becoming a signed
 // authorization claim.
 func TestRecordCredentialAudienceAllow_EmitsReceiptWithExtension(t *testing.T) {
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	sc := scanner.MustNew(cfg)
 	t.Cleanup(sc.Close)
@@ -737,7 +741,7 @@ func TestReverseProxy_EmitCredentialAudienceReceipt_HashAndV2Fallback(t *testing
 	var v2Ptr atomic.Pointer[proxydecision.Emitter]
 	v2Ptr.Store(v2)
 
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	var cfgPtr atomic.Pointer[config.Config]
 	cfgPtr.Store(cfg)
@@ -985,6 +989,11 @@ func TestInterceptTunnel_BuiltInCredentialAudience(t *testing.T) {
 		{name: "GitLab.com PAT", host: "gitlab.com", path: "/api/v4/user", token: fakeGitLabPAT(), tokenPrefix: "glpat-", pattern: "GitLab PAT", core: true},
 		{name: "Web API bot token", host: "slack.com", path: "/api/auth.test", token: fakeSlackBotToken(), tokenPrefix: "xoxb-", pattern: "Slack Token", core: true},
 		{name: "hosted MCP user token", host: "mcp.slack.com", path: "/mcp", token: "xoxp-" + strings.Repeat("a", 24), tokenPrefix: "xoxp-", pattern: "Slack Token", core: true},
+		{name: "Cloud Code", host: "cloudcode-pa.googleapis.com", path: "/v1internal:generateContent", token: "ya29." + strings.Repeat("a", 24), tokenPrefix: "ya29.", pattern: "Google OAuth Token"},
+		{name: "Cloud Code daily", host: "daily-cloudcode-pa.googleapis.com", path: "/v1internal:loadCodeAssist", token: "ya29." + strings.Repeat("a", 24), tokenPrefix: "ya29.", pattern: "Google OAuth Token"},
+		{name: "AI code config", host: "aicode.googleapis.com", path: "/v1alpha:fetchConfig", token: "ya29." + strings.Repeat("a", 24), tokenPrefix: "ya29.", pattern: "Google OAuth Token"},
+		{name: "Google telemetry", host: "play.googleapis.com", path: "/log", token: "ya29." + strings.Repeat("a", 24), tokenPrefix: "ya29.", pattern: "Google OAuth Token"},
+		{name: "Google user info", host: "www.googleapis.com", path: "/oauth2/v2/userinfo", token: "ya29." + strings.Repeat("a", 24), tokenPrefix: "ya29.", pattern: "Google OAuth Token"},
 		{name: "Gmail API access token", host: "gmail.googleapis.com", path: "/gmail/v1/users/me/profile", token: "ya29." + strings.Repeat("a", 24), tokenPrefix: "ya29.", pattern: "Google OAuth Token"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1180,10 +1189,10 @@ func TestWSRelayRecordCredentialAudienceAllow_FailedEmitDoesNotDedupe(t *testing
 	relay := &wsRelay{proxy: p, cfg: cfg, targetURL: "wss://api.openai.com/v1", requestID: "ws-dedupe", agent: "agent-1"}
 	allow := scanner.CredentialAudienceAllow{PatternName: "OpenAI API Key", Surface: "websocket_frame", Destination: "api.openai.com"}
 
-	if err := relay.recordCredentialAudienceAllow(allow); err == nil {
+	if err := relay.recordCredentialAudienceAllows([]scanner.CredentialAudienceAllow{allow}); err == nil {
 		t.Fatal("first record with a closed recorder under require_receipts returned nil, want error")
 	}
-	if err := relay.recordCredentialAudienceAllow(allow); err == nil {
+	if err := relay.recordCredentialAudienceAllows([]scanner.CredentialAudienceAllow{allow}); err == nil {
 		t.Fatal("duplicate after a failed emit returned nil (false confirmation), want error")
 	}
 }
@@ -1204,7 +1213,7 @@ func TestWSRelayRecordCredentialAudienceAllow_ConfirmedEmitDedupes(t *testing.T)
 	relay := &wsRelay{proxy: p, cfg: cfg, targetURL: "wss://api.openai.com/v1", requestID: "ws-dedupe-ok", agent: "agent-1"}
 	allow := scanner.CredentialAudienceAllow{PatternName: "OpenAI API Key", Surface: "websocket_frame", Destination: "api.openai.com"}
 	for i := range 2 {
-		if err := relay.recordCredentialAudienceAllow(allow); err != nil {
+		if err := relay.recordCredentialAudienceAllows([]scanner.CredentialAudienceAllow{allow}); err != nil {
 			t.Fatalf("call %d: %v", i, err)
 		}
 	}
@@ -1447,6 +1456,111 @@ func TestInterceptTunnel_CredentialEndpointAdmission(t *testing.T) {
 				}
 			} else if resp.StatusCode != http.StatusForbidden || upstreamHits.Load() != 0 {
 				t.Fatalf("credential reached upstream: status=%d hits=%d", resp.StatusCode, upstreamHits.Load())
+			}
+		})
+	}
+}
+
+func TestSlackHostedFileCredentialAudience(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.RequestBodyScanning.HeaderMode = config.HeaderModeAll
+	sc := scanner.MustNew(cfg)
+	defer sc.Close()
+
+	const target = "https://files.slack.com/files-pri/TTEST-FTEST/screenshot.png"
+	const token = "xox" + "b-test-fixture-not-a-real-credential"
+	for _, tc := range []struct {
+		name, method, url, header, value string
+		allow                            bool
+	}{
+		{"private GET", http.MethodGet, target, "Authorization", "Bearer " + token, true},
+		{"write", http.MethodPost, target, "Authorization", "Bearer " + token, false},
+		{"upload", http.MethodGet, "https://files.slack.com/upload/v1/test", "Authorization", "Bearer " + token, false},
+		{"untrusted host", http.MethodGet, "https://files.slack.com.vendor.example/files-pri/test", "Authorization", "Bearer " + token, false},
+		{"wrong header", http.MethodGet, target, "X-Token", token, false},
+		{"wrong scheme", http.MethodGet, strings.Replace(target, "https:", "wss:", 1), "Authorization", "Bearer " + token, false},
+		{"wrong port", http.MethodGet, strings.Replace(target, ".com/", ".com:9443/", 1), "Authorization", "Bearer " + token, false},
+		{"partial token", http.MethodGet, target, "Authorization", "Bearer other_" + token, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := httptest.NewRequestWithContext(t.Context(), tc.method, tc.url, nil)
+			r.Header.Set(tc.header, tc.value)
+			r.Header.Set("Accept", "image/png")
+			ctx := context.WithValue(r.Context(), headerDLPMethodKey{}, r.Method)
+			result := scanRequestHeadersForTarget(ctx, r.Header, cfg, sc, tc.url)
+			if allowed := result == nil || result.Clean; allowed != tc.allow {
+				t.Fatalf("allowed = %t, want %t", allowed, tc.allow)
+			}
+		})
+	}
+}
+
+func TestSlackHostedFileHTTPTransports(t *testing.T) {
+	const target = "https://files.slack.com/files-pri/TTEST-FTEST/screenshot.png"
+	const token = "xox" + "b-test-fixture-not-a-real-credential"
+	bearer := "Bearer " + token
+	for _, transport := range []string{"forward", "intercept", "fetch"} {
+		t.Run(transport, func(t *testing.T) {
+			for _, tc := range []struct {
+				name, method, url, body string
+				want                    int
+			}{
+				{"download", http.MethodGet, target, "", http.StatusOK},
+				{"write", http.MethodPost, target, "", http.StatusForbidden},
+				{"query", http.MethodGet, target + "?credential=" + token, "", http.StatusForbidden},
+				{"body", http.MethodGet, target, token, http.StatusForbidden},
+			} {
+				if transport == "fetch" && (tc.method != http.MethodGet || tc.body != "") {
+					continue
+				}
+				t.Run(tc.name, func(t *testing.T) {
+					hits := 0
+					rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+						hits++
+						if r.Method != http.MethodGet || r.URL.Hostname() != "files.slack.com" || r.Header.Get("Authorization") != bearer {
+							t.Error("mock upstream received the wrong method, authority or authorization")
+						}
+						w := httptest.NewRecorder()
+						_, _ = w.WriteString("ok")
+						resp := w.Result()
+						resp.Request = r
+						return resp, nil
+					})
+					p := newForwardBoundaryProxy(t, func(cfg *config.Config) {
+						cfg.RequestBodyScanning.Enabled = true
+						cfg.RequestBodyScanning.ScanHeaders = true
+						cfg.RequestBodyScanning.Action = config.ActionBlock
+					}, rt)
+					req := httptest.NewRequestWithContext(t.Context(), tc.method, tc.url, strings.NewReader(tc.body))
+					req.Header.Set("Authorization", bearer)
+					req.Header.Set("Content-Type", "text/plain")
+					w := httptest.NewRecorder()
+					want := tc.want
+					switch transport {
+					case "forward":
+						p.handleForwardHTTP(w, req)
+					case "intercept":
+						ic := &InterceptContext{
+							TargetHost: "files.slack.com", TargetPort: "443", Config: p.cfgPtr.Load(),
+							Scanner: p.scannerPtr.Load(), Logger: p.logger, Metrics: p.metrics,
+							Proxy: p, RequestID: "slack-download-test", ClientIP: "192.0.2.1", Agent: agentAnonymous,
+						}
+						newInterceptHandler(ic, rt).ServeHTTP(w, req)
+					case "fetch":
+						// Fetch constructs its own request and never relays inbound Authorization.
+						want = http.StatusForbidden
+						req = httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/fetch?url="+url.QueryEscape(tc.url), nil)
+						req.Header.Set("Authorization", bearer)
+						p.handleFetch(w, req)
+					}
+					wantHits := 0
+					if want == http.StatusOK {
+						wantHits = 1
+					}
+					if w.Code != want || hits != wantHits {
+						t.Fatalf("status=%d hits=%d, want status=%d hits=%d", w.Code, hits, want, wantHits)
+					}
+				})
 			}
 		})
 	}

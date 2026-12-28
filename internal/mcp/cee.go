@@ -5,7 +5,6 @@ package mcp
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -17,6 +16,7 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/egressobserve"
 	"github.com/luckyPipewrench/pipelock/internal/extract"
 	"github.com/luckyPipewrench/pipelock/internal/identitykey"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
@@ -292,8 +292,8 @@ func mcpCEEFragmentSessionKey(sessionKey, path string) string {
 	if path == "" {
 		return sessionKey
 	}
-	digest := sha256.Sum256([]byte(path))
-	return sessionKey + "|mcp-arg|" + fmt.Sprintf("%x", digest[:])
+	digest := fingerprint("cee-fragment-path", []byte(path))
+	return sessionKey + "|mcp-arg|" + fmt.Sprintf("%x", digest)
 }
 
 type ceeRecordMCPOptions struct {
@@ -314,7 +314,8 @@ type ceeRecordMCPOptions struct {
 	// audit observes the entropy budget and ordinary fragment actions.
 	// Inspection limits, owner mismatch, capacity, and a reassembled core
 	// credential still refuse.
-	audit bool
+	audit  bool
+	egress *mcpEgressTracker
 }
 
 // ceeFragmentBlockClientReason is the neutral client-visible reason for a
@@ -365,8 +366,11 @@ func ceeRecordMCP(opts ceeRecordMCPOptions) string {
 		// streams falls back to scanning the whole raw frame. Record the same
 		// partition-fallback counter the forward proxy uses so operators see the
 		// degraded-inspection signal on the MCP transport too.
-		if fallbackReason != "" && m != nil {
-			m.RecordCrossRequestJSONPartitionFallback(fallbackReason)
+		if fallbackReason != "" {
+			opts.egress.markIncomplete()
+			if m != nil {
+				m.RecordCrossRequestJSONPartitionFallback(fallbackReason)
+			}
 		}
 	}
 	if len(opts.entropyPayload) == 0 && len(fragmentPayloads) == 0 {
@@ -457,7 +461,16 @@ func ceeRecordMCP(opts ceeRecordMCPOptions) string {
 				SourceRequestID: captureRPCID(opts.frame.ID),
 			})
 		}
+		var fragmentCheck metrics.EgressCheck
+		if len(appends) > 0 {
+			fragmentCheck = m.BeginEgressCheck()
+		}
 		appendResult, streamMatches := buffer.AppendAndScanOwnedBatch(context.Background(), identity, appends, opts.sc)
+		fragmentStatus := egressobserve.Fragments(appendResult, streamMatches, len(appends), opts.sc == nil)
+		fragmentCheck.Finish(fragmentStatus)
+		if len(appends) > 0 {
+			opts.egress.observeFragments(fragmentStatus, streamMatches)
+		}
 		for i, path := range paths {
 			payload := fragmentPayloads[path]
 			if appendResult.OwnerMismatch {
@@ -527,6 +540,9 @@ func ceeRecordMCP(opts ceeRecordMCPOptions) string {
 				switch {
 				case inspectionLimit && primary.PatternName == scanner.UninspectableEncodedContentPattern:
 					operatorReason = scanner.DecodeFragmentLimitOperatorReason
+					if detail := primary.InspectionDetail(); detail != "" {
+						operatorReason = "cross-request fragment refused: " + primary.PatternName + "; " + detail
+					}
 				case inspectionLimit:
 					operatorReason = fmt.Sprintf("cross-request fragment refused: %s; reduce nesting or number size in the JSON tool arguments at their source (typed JSON number and depth limits are fixed)", primary.PatternName)
 				case coreFragment:
@@ -548,10 +564,17 @@ func ceeRecordMCP(opts ceeRecordMCPOptions) string {
 						*opts.denialAudit = mcpCEEFragmentDenialAudit(operatorReason)
 						switch {
 						case inspectionLimit && primary.PatternName == scanner.UninspectableEncodedContentPattern:
-							*opts.denialAudit = mcpCeeFragmentDecodeLimitDenialAudit()
+							denial := mcpCeeFragmentDecodeLimitDenialAudit()
+							if primary.InspectionDetail() != "" {
+								denial.pattern = operatorReason
+							}
+							*opts.denialAudit = denial
 						case inspectionLimit:
 							*opts.denialAudit = mcpCeeFragmentLimitDenialAudit()
 						}
+					}
+					if detail := primary.InspectionDetail(); detail != "" {
+						return ceeFragmentBlockClientReason + "; " + detail
 					}
 					return ceeFragmentBlockClientReason
 				}
@@ -601,12 +624,12 @@ const (
 
 func mcpCEEFragmentFindingKey(stream string, payload []byte, patternName string) (string, mcpCEEFragmentStreamKind) {
 	if strings.HasSuffix(stream, mcpCEESingletonStreamSuffix) {
-		digest := sha256.Sum256(payload)
-		return strings.TrimSuffix(stream, mcpCEESingletonStreamSuffix) + "|" + fmt.Sprintf("%x", digest[:]) + "|" + patternName, mcpCEEFragmentSingletonStream
+		digest := fingerprint("cee-fragment-finding", payload)
+		return strings.TrimSuffix(stream, mcpCEESingletonStreamSuffix) + "|" + fmt.Sprintf("%x", digest) + "|" + patternName, mcpCEEFragmentSingletonStream
 	}
 	if index := strings.Index(stream, mcpCEEArgumentStreamSuffix+"$"); index >= 0 {
-		digest := sha256.Sum256(payload)
-		return stream[:index] + "|" + fmt.Sprintf("%x", digest[:]) + "|" + patternName, mcpCEEFragmentArgumentStream
+		digest := fingerprint("cee-fragment-finding", payload)
+		return stream[:index] + "|" + fmt.Sprintf("%x", digest) + "|" + patternName, mcpCEEFragmentArgumentStream
 	}
 	return "", mcpCEEFragmentRawStream
 }

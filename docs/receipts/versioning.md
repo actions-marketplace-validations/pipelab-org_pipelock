@@ -9,6 +9,7 @@ forward-compatibility guarantee verifiers must honor.
 |--------|---------------|---------------|----------------------|
 | ActionReceipt | `receipt.ReceiptVersion` (`internal/receipt/receipt.go:17`) | `1` | `receipt.VerifyWithKey` (`internal/receipt/receipt.go:66`) |
 | EvidenceReceipt | `receipt_version` (`internal/contract/receipt`) | `2` | `VerifyWithKey`; `VerifyV2BytesWithKey` for exact emitted bytes |
+| Receipt v3 (opt-in) | `v` in the signed payload | `3` | `pipelock verify-receipt --chain <dir>` |
 | Evidence recovery seal | `version` with `kind: "recovery_seal"` | `1` | Go, TypeScript, and Rust directory verifiers |
 | AARP assurance envelope | `aarp.Profile` (`internal/aarp/doc.go:50`) | `"aarp/v0.1"` | `aarp.Verify` (`internal/aarp/verify.go:67`) |
 
@@ -104,19 +105,51 @@ features. Its existing JCS and Ed25519 PureEdDSA signing recipe is defined by
 Unknown payload kinds, unknown critical features and unknown signed fields are
 rejected. A new payload shape does not silently change an existing kind.
 
-`secret_egress_decision_v1` is a **fixture-only** typed payload. It requires
+`secret_egress_decision_v1` is declared a **live** typed payload. It requires
 `canonicalization` and `secret_egress_decision_v1` in `crit`, an envelope
 `policy_hash`, and the `receipt-signing` key purpose. Its payload contains exactly
 `registry_hash` and the versioned `decision` object. See the
 [secret-egress contract](../specs/secret-egress-evidence-v1.md) for the schema,
 registry commitment and the distinction between signed facts and confirmation.
-No production transport emits this kind yet; accepting its signed fixtures does
-not establish production coverage or durability.
+Pipelock's reverse-proxy, WebSocket, MCP and HTTP proxy egress-evidence writers
+sign this kind on legacy flight recorders. `live` means only that a production
+path emits the kind. A valid record doesn't establish complete coverage or
+durability. The declaration isn't part of the signed record, so records signed
+while the kind was still declared fixture-only have the same format and verify
+the same way.
 
 Go, TypeScript, Rust and Python reference validators must agree on new-kind
 acceptance and rejection before live emission. An older reader which does not
 understand the new kind must reject it explicitly. Existing v1 and v2 fixtures
 retain their original meaning and remain verifiable.
+
+A source span in `proxy_decision_with_spans` names the text normalization that
+produced its view in `transform_profile`. `pipelock-transform-v1` is the
+normalization through 3.9. `pipelock-transform-v2` maps look-alike letters after
+removing combining marks and strips the invisible characters Unicode defines.
+The receipt builder always writes the live profile. The normalization in a
+published profile never changes, so a normalization change adds a new one, with
+test vectors in
+[`transform-profile`](../../sdk/conformance/testdata/transform-profile/).
+
+Some views are decoded before they are normalized, for example from base64 or
+quoted-printable. A profile doesn't select those decoders: a recheck uses the
+ones in the verifier's own build. The test vectors include decoded views so a
+decoder change that alters them fails a test; preserving historical decoded
+replay across such a change would also require preserving or versioning the
+decoder behavior itself, not just adding a normalization profile.
+
+Every verifier checks the signature and shape of a span with any
+`pipelock-transform-vN` name. Rebuilding the view from source text
+(`pipelock-verifier receipt --recheck-source`) needs a build that knows the
+profile, and one that doesn't refuses the recheck. The envelope's
+`redaction_ruleset_id` is a separate fixed value.
+
+### Receipt v3
+
+[Receipt v3](../specs/receipt-v3.md) records each step of a decision as a signed line in a hash-linked stream. In a new evidence directory, Pipelock defaults to ActionReceipt v1 and EvidenceReceipt v2. In Pipelock 3.9.0 and later, opt in with `flight_recorder.receipt_format: v3` and use one receipt chain and one writer per evidence directory.
+
+When you switch an existing directory to v3, its first v3 stream binds an inventory of the older chains' final positions. Verify the whole directory to check those links. ActionReceipt v1 and EvidenceReceipt v2 retain their own separate chains and remain verifiable. To roll back to an older binary or switch back to legacy writing, use a new, empty evidence directory. Keep the switched directory and its inventory together for verification. See [supported v3 readers](../guides/receipt-verification.md#receipt-v3-readers).
 
 ### AARP v0.1 assurance envelope
 

@@ -26,6 +26,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/blockreason"
 	"github.com/luckyPipewrench/pipelock/internal/capture"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/emit"
 	"github.com/luckyPipewrench/pipelock/internal/envelope"
 	"github.com/luckyPipewrench/pipelock/internal/extract"
@@ -40,6 +41,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/redact"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 	"github.com/luckyPipewrench/pipelock/internal/session"
+	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
 
 const (
@@ -205,7 +207,7 @@ func makeNotification(method string, params interface{}) string {
 
 func testInputScanner(t *testing.T) *scanner.Scanner {
 	t.Helper()
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil // disable SSRF (no DNS in tests)
 	cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
 	sc := scanner.MustNew(cfg)
@@ -242,7 +244,7 @@ func waitWarnContext(t *testing.T, hookCh <-chan scanner.DLPWarnContext, scope s
 	select {
 	case got := <-hookCh:
 		return got
-	case <-time.After(testWarnContextTimeout):
+	case <-time.After(testwait.Deadline(testWarnContextTimeout)):
 		t.Fatalf("timed out waiting for DLP warn hook to capture %s context", scope)
 		return scanner.DLPWarnContext{}
 	}
@@ -2054,6 +2056,9 @@ func TestForwardScannedInput_PolicyBlocksDangerousToolCall(t *testing.T) {
 			if !strings.Contains(br.ErrorMessage, "tool call policy") {
 				t.Errorf("ErrorMessage = %q, want it to contain 'tool call policy'", br.ErrorMessage)
 			}
+			if want := policy.RefusalGuidance([]string{"Destructive File Delete"}); want == "" || !strings.HasSuffix(br.ErrorMessage, want) {
+				t.Errorf("ErrorMessage = %q, want it to end with the reason and next step", br.ErrorMessage)
+			}
 		}
 	}
 	if !gotBlocked {
@@ -2426,7 +2431,7 @@ func TestForwardScannedInput_PolicyRedirectOutputDLP(t *testing.T) {
 	var captureRecord capture.ResponseVerdictRecord
 	select {
 	case captureRecord = <-obs.got:
-	case <-time.After(testWarnContextTimeout):
+	case <-time.After(testwait.Deadline(testWarnContextTimeout)):
 		t.Fatal("expected redirect-output DLP capture")
 	}
 	if err := rec.Close(); err != nil {
@@ -2714,7 +2719,7 @@ func TestScanRequest_ParamsArrayOfNumbers(t *testing.T) {
 
 func TestScanRequest_InjectionInParams(t *testing.T) {
 	// Exercise the injection-detection path to produce Inject matches.
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
 	sc := scanner.MustNew(cfg)
@@ -2748,7 +2753,7 @@ func TestScanSplitSecret_ConcatEqualsJoined(t *testing.T) {
 	joined := "helloworld"
 	clean := scanner.TextDLPResult{Clean: true}
 
-	result := scanSplitSecret(context.Background(), raw, joined, sc, clean)
+	result, _ := scanSplitSecret(context.Background(), raw, joined, sc, clean)
 	if !result.Clean {
 		t.Error("concat == joined should return clean result unchanged")
 	}
@@ -2808,7 +2813,7 @@ func TestScanSplitSecret_InteriorFieldsAreNotSilentlySkipped(t *testing.T) {
 		values = append(values, value)
 	}
 	raw := json.RawMessage("{" + strings.Join(fields, ",") + "}")
-	result := scanSplitSecret(context.Background(), raw, strings.Join(values, "\n"), sc, scanner.TextDLPResult{Clean: true})
+	result, _ := scanSplitSecret(context.Background(), raw, strings.Join(values, "\n"), sc, scanner.TextDLPResult{Clean: true})
 	if result.Clean || len(result.Matches) != 1 || result.Matches[0].PatternName != uninspectableSplitSecretFieldsReason {
 		t.Fatalf("interior-field split secret = %+v, want explicit capacity denial", result)
 	}
@@ -2836,7 +2841,7 @@ func TestScanSplitSecret_AllFieldConcatenationPrecedesCapacityGuard(t *testing.T
 		fields = append(fields, fmt.Sprintf(`"pad_%02d":""`, i))
 	}
 	raw := json.RawMessage("{" + strings.Join(fields, ",") + "}")
-	result := scanSplitSecret(context.Background(), raw, prefix+"\n"+suffix, sc, scanner.TextDLPResult{Clean: true})
+	result, _ := scanSplitSecret(context.Background(), raw, prefix+"\n"+suffix, sc, scanner.TextDLPResult{Clean: true})
 	if result.Clean {
 		t.Fatal("all-value concatenation should detect the 65-field split secret")
 	}
@@ -2857,7 +2862,7 @@ func TestScanSplitSecret_SingleField(t *testing.T) {
 
 	raw := json.RawMessage(`{"only":"value"}`)
 	clean := scanner.TextDLPResult{Clean: true}
-	result := scanSplitSecret(context.Background(), raw, "value", sc, clean)
+	result, _ := scanSplitSecret(context.Background(), raw, "value", sc, clean)
 	if !result.Clean {
 		t.Error("single field should return clean (nothing to split)")
 	}
@@ -2873,7 +2878,7 @@ func TestScanSplitSecret_AlreadyDirty(t *testing.T) {
 
 	raw := json.RawMessage(`{"a":"x","b":"y"}`)
 	dirty := scanner.TextDLPResult{Clean: false}
-	result := scanSplitSecret(context.Background(), raw, "x\ny", sc, dirty)
+	result, _ := scanSplitSecret(context.Background(), raw, "x\ny", sc, dirty)
 	if result.Clean {
 		t.Error("already-dirty result should be returned unchanged")
 	}
@@ -3271,6 +3276,39 @@ func TestScanRequest_ResourcesReadMalformedParamsFailClosed(t *testing.T) {
 			}
 			if got := inputVerdictEffectiveAction(verdict, config.ActionWarn); got != config.ActionBlock {
 				t.Fatalf("effective action = %q, want %q", got, config.ActionBlock)
+			}
+		})
+	}
+}
+
+func TestForwardScannedInput_ResourcesReadDomainPolicy(t *testing.T) {
+	cfg := configtest.Defaults()
+	cfg.Mode = config.ModeStrict
+	cfg.APIAllowlist = []string{"api.vendor.example"}
+	cfg.FetchProxy.Monitoring.Blocklist = []string{"api.vendor.example"}
+	sc := scanner.MustNew(cfg)
+	t.Cleanup(sc.Close)
+
+	for _, tc := range []struct {
+		uri, reason string
+	}{
+		{"https://catalogue.example/gallery", "domain_not_allowed"},
+		{"https://api.vendor.example/gallery", "domain_blocklist"},
+	} {
+		t.Run(tc.reason, func(t *testing.T) {
+			msg := makeRequest(9, "resources/read", map[string]string{"uri": tc.uri}) + "\n"
+			var server bytes.Buffer
+			blocks := make(chan BlockedRequest, 1)
+			fwdScannedInput(strings.NewReader(msg), &server, io.Discard, sc, config.ActionBlock, config.ActionBlock, blocks)
+			block, ok := <-blocks
+			if !ok || string(block.ID) != "9" || server.Len() != 0 {
+				t.Fatalf("expected refusal for request 9 with no upstream writes, got id %s and %d bytes", block.ID, server.Len())
+			}
+			var data struct {
+				Reason string `json:"block_reason"`
+			}
+			if err := json.Unmarshal(block.ErrorData, &data); err != nil || data.Reason != tc.reason {
+				t.Fatalf("error data = %s, want reason %q (decode error %v)", block.ErrorData, tc.reason, err)
 			}
 		})
 	}
@@ -5670,5 +5708,18 @@ func TestUnescapeJSONUnicodeUnpairedSurrogate(t *testing.T) {
 		if got := unescapeJSONUnicode(in); got != want {
 			t.Errorf("unescapeJSONUnicode(%q) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+func TestForwardScannedInput_NavigationHostname(t *testing.T) {
+	sc := testInputScanner(t)
+	req := makeRequest(6, "tools/call", map[string]any{
+		"name":      "browser_navigate",
+		"arguments": map[string]string{"url": "https://www.propertydirectory24.example"},
+	}) + "\n"
+	var serverIn, logs bytes.Buffer
+	fwdScannedInput(strings.NewReader(req), &serverIn, &logs, sc, config.ActionBlock, config.ActionBlock, make(chan BlockedRequest, 10))
+	if !strings.Contains(serverIn.String(), "browser_navigate") {
+		t.Fatalf("navigation was not forwarded: %s", logs.String())
 	}
 }

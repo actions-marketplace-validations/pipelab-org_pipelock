@@ -22,8 +22,8 @@ Scanner types:
 | Scanner | What it checks |
 |---------|---------------|
 | `dlp` | Secret patterns (API keys, tokens, credentials, crypto keys) |
-| `response_scan` | Injection patterns in content returned to the agent |
-| `entropy` | Path and query entropy (high-randomness URL segments); header reason `path_entropy` or `query_entropy`. Subdomain entropy reports separately as `subdomain_entropy`. |
+| `response_scan` | Findings from scanning content returned to the agent |
+| `entropy` | Path segments and URL userinfo (username or password) can trigger `path_entropy`. Query keys and values can trigger `query_entropy`. Subdomain entropy reports separately as `subdomain_entropy`. |
 | `ssrf` | Private IPs, cloud metadata endpoints, DNS rebinding |
 | `tool_policy` | MCP tool call rules (destructive ops, credential access) |
 | `tool_chain` | Sequences of MCP tool calls matching attack patterns |
@@ -36,7 +36,7 @@ pipelock logs --file pipelock-audit.log --last 50
 pipelock logs --file pipelock-audit.log --filter blocked
 ```
 
-Each finding includes an `event` field and the `scanner` that triggered. For DLP findings, the `reason` field names the matched pattern (e.g., "AWS Access ID", "GitHub Token"). For response scanning, the `patterns` field lists which patterns matched. Non-core names can be used in suppressions; core floor names require a pattern precision fix, or, for a core response finding on one host, a `response_scanning.core_observe_exceptions` entry.
+Each finding includes an `event` field and the `scanner` that triggered. For DLP findings, the `reason` field names the matched pattern (e.g., "AWS Access ID", "GitHub Token"). For response scanning, the `patterns` field lists which patterns matched. Non-core names can be used in suppressions; core floor names require a pattern precision fix, or, for a core response finding on one host, a `response_scanning.core_observe_exceptions` entry, except in A2A messages, MCP tool definitions and agent hooks.
 
 ## Seeing What Matched
 
@@ -141,6 +141,8 @@ Path entropy and subdomain entropy are the most common false positive sources. A
 
 Debian `.deb`/`.udeb`, RPM and Alpine `.apk` filenames that follow their published naming grammar are scored with the version as a separate subject, so most package downloads need no exclusion; see [release downloads](guides/release-downloads.md#package-pool-filenames).
 
+Python `.whl` and `.whl.metadata` filenames with recognized compatibility tags are scored on the distribution name, version, and optional build tag together. See [package-pool filenames](guides/release-downloads.md#package-pool-filenames).
+
 For a path-entropy false positive, start with `path_entropy_exclusions` for the exact host and a stable publisher-specific path prefix. The entry defaults to HTTPS. A cleartext HTTP download needs an explicit `scheme: http`; that setting does not encrypt the request path, which remains visible on the network. Use separate entries only when both schemes are needed.
 
 <!-- path-entropy-exclusions-example:start -->
@@ -180,7 +182,7 @@ fetch_proxy:
 
 The [monitoring configuration reference](configuration.md#fetch-proxy) includes threshold and whole-host exclusion examples. For a trusted publisher that uses high-entropy URLs by design, choose the narrowest exclusion that covers its routes. For an untrusted destination, keep the threshold and investigate the findings.
 
-Entropy-only URL, body, WebSocket, A2A/MCP content, and cross-request budget findings remain visible but do not raise the adaptive score or get upgraded by an elevated session. A configured `warn` still forwards opaque data, so it cannot prevent opaque exfiltration; choose `block` for an entropy detector that must deny it. Concrete DLP, injection, SSRF, policy, and structural hostname findings still score and upgrade. A session already at `block_all` denies every request.
+Entropy-only URL, body, WebSocket, A2A/MCP content, and cross-request budget findings remain visible but do not raise the adaptive score or get upgraded by an elevated session. A configured `warn` still forwards opaque data, so it cannot prevent opaque exfiltration; choose `block` for an entropy detector that must deny it. Concrete DLP, SSRF, policy, and structural hostname findings still score and upgrade. A wording match doesn't add adaptive score. A session already at `block_all` denies every request.
 
 ### Structural hostname-exfiltration signals
 
@@ -197,11 +199,11 @@ To allow a legitimate service that uses hex/base32 subdomains by design, add it 
 
 ## Tuning Response Scanning
 
-Response injection patterns can flag legitimate content: documentation about AI safety, security research pages, or sites that discuss prompt engineering. To see which pattern matched a blocked body and where, save the body and run `pipelock explain response --config <file> < body`.
+Wording rules, when one is on, can flag legitimate content: documentation about AI safety, security research pages, or sites that discuss prompt engineering. Built-in phrase rules are off unless the config asks for them. To see which pattern matched a blocked body and where, save the body and run `pipelock explain response --config <file> < body`.
 
 There are two knobs here and they are not interchangeable. Start with the narrow one.
 
-**One non-core pattern firing on one destination: use `suppress`.** This drops only the named non-core pattern for URLs matching the path glob, and leaves every other response control on that host intact. Core response floor patterns cannot be suppressed. Declare one host + one core pattern in `response_scanning.core_observe_exceptions` (reason, owner, expiry ≤30 days) instead: the finding is kept and logged as `core_observed`, only the block is withheld. Fixing the pattern's precision is the alternative when the pattern itself is wrong rather than the destination.
+**One non-core pattern firing on one destination: use `suppress`.** This drops only the named non-core pattern for URLs matching the path glob, and leaves every other response control on that host intact. Core response floor patterns cannot be suppressed. Declare one host + one core pattern in `response_scanning.core_observe_exceptions` (reason, owner, expiry ≤30 days) instead: the finding is kept and logged as `core_observed`, only the block is withheld. That entry doesn't reach A2A messages, MCP tool definitions or agent hooks. Fixing the pattern's precision is the alternative when the pattern itself is wrong rather than the destination.
 
 ```yaml
 suppress:
@@ -212,7 +214,7 @@ suppress:
 
 Suppressions apply per normalization pass to configurable patterns, so a suppressed match cannot mask a later encoded finding on the same body. Compiled core matches are never suppression candidates. Suppressed non-core findings still appear in logs with `suppressed: true`.
 
-**Whole-host trust: use `exempt_domains`, and know what it costs.** This is the broadest response-side control. Forward, TLS-intercepted, and reverse traffic refuses every `206` and `304` with `response_incomplete` before response-scan exemptions, Shield exemptions, media policy, or budget truncation. For forward-proxy and TLS-intercepted traffic, an exempt host's complete response streams through untouched: no injection scan, and also no media metadata strip, no Browser Shield rewrite, and no response scan-cap block. Request-side DLP, redaction, SSRF, authority checks, and budget accounting still run. Reach for it when you trust the host wholesale or need large downloads byte-intact, not to silence one pattern.
+**Whole-host trust: use `exempt_domains`, and know what it costs.** This is the broadest response-side control. Forward, TLS-intercepted, and reverse traffic refuses every `206` and `304` with `response_incomplete` before response-scan exemptions, Shield exemptions, media policy, or budget truncation. For forward-proxy and TLS-intercepted traffic, an exempt host's complete response streams through untouched when `response_scanning.enabled` is `true` and the response is neither an event stream nor declared SVG: no wording check, and also no media metadata strip, no Browser Shield rewrite, and no response scan-cap block. Event streams don't get this passthrough. They keep their own checks, under `response_scanning.sse_streaming` or, for A2A, `a2a_scanning`, and a compressed one is refused. In other event streams from an exempt host, a wording match is logged and forwarded even when `sse_streaming.action` is `block`. A secret there still follows that action. Request-side DLP, redaction, SSRF, authority checks, and budget accounting still run. Reach for it when you trust the host wholesale or need large downloads byte-intact, not to silence one pattern.
 
 ```yaml
 response_scanning:
@@ -223,9 +225,9 @@ response_scanning:
     - "*.docs.vendor.example"
 ```
 
-With `response_scanning.enabled: false`, only the immutable core response floor scans responses; the configurable layer is off. `exempt_domains` still applies to that core floor: a core finding on a listed host is downgraded to `warn` and forwarded rather than blocked, so the list is not dormant. Remove the host if the core floor should still block there. If a host cannot be intercepted at all, for example because of certificate pinning, prefer `tls_interception.passthrough_domains` instead. See [configuration.md](configuration.md) for the full response-scanning reference.
+With `response_scanning.enabled: false`, the configurable layer is off. The core wording patterns still run if the config asks for the built-in rules, and `exempt_domains` still applies to them: a core finding on a listed host is downgraded to `warn` and forwarded rather than blocked, so the list is not dormant. A2A messages have their own checks and can still be refused. Remove the host if the core floor should still block there. If a host cannot be intercepted at all, for example because of certificate pinning, prefer `tls_interception.passthrough_domains` instead. See [configuration.md](configuration.md) for the full response-scanning reference.
 
-Changing the whole response scanner to `warn` lets configurable injection findings through on every destination. Reserve that for a deliberate isolated audit trial; use the scoped correction above for an individual false positive and recheck both the legitimate response and a synthetic negative case.
+Changing the whole response scanner to `warn` lets configurable wording findings through on every destination that uses that action. Reserve that for a deliberate isolated audit trial; use the scoped correction above for an individual false positive and recheck both the legitimate response and a synthetic negative case.
 
 ## Rolling out a new DLP pattern safely
 
@@ -275,7 +277,7 @@ cross_request_detection:
 
 | Scenario | Scanner | Pattern | Fix |
 |----------|---------|---------|-----|
-| API returns docs that trigger a non-core response rule | response | Jailbreak Attempt | Add a `suppress` entry for `Jailbreak Attempt` scoped to that host's URLs. For a core response floor match, declare a `response_scanning.core_observe_exceptions` entry for that host and pattern instead. Use `response_scanning.exempt_domains` only to trust the whole host, which also drops media stripping, Browser Shield, and the response size cap there |
+| API returns docs that trigger a non-core response rule | response | Jailbreak Attempt | Add a `suppress` entry for `Jailbreak Attempt` scoped to that host's URLs. For a core response floor match, declare a `response_scanning.core_observe_exceptions` entry for that host and pattern instead. Use `response_scanning.exempt_domains` only to trust the whole host. With response scanning enabled, eligible complete forward and TLS-intercepted responses that are not event streams or declared SVG stream without media stripping, Browser Shield rewriting, or a response-size cap; other transports keep their own scan behavior |
 | URL contains UUID path segments | entropy | (path entropy) | Add an exact host and path prefix to `path_entropy_exclusions`; use explicit `scheme: http` for cleartext HTTP |
 | Base64-encoded JWT in Authorization header | dlp | JWT Token | If the JWT is intentionally sent to a controlled endpoint, add a narrowly path-scoped `suppress` entry for `JWT Token`. Header and body DLP read `suppress`; per-pattern `exempt_domains` only affects URL scans |
 | High-entropy CDN URLs | entropy | (subdomain entropy) | Add CDN to `subdomain_entropy_exclusions` |
@@ -285,15 +287,15 @@ cross_request_detection:
 | GET to an AWS S3 presigned URL (issuer's bucket) | dlp | AWS Access ID | None required — handled automatically. The scanner detects a structurally valid SigV4 query set (all six parameters required exactly once: `X-Amz-Algorithm=AWS4-HMAC-SHA256`, `X-Amz-Credential=<KeyID>/<YYYYMMDD>/<region>/<service>/aws4_request`, `X-Amz-Date`, `X-Amz-SignedHeaders`, `X-Amz-Signature`, `X-Amz-Expires` as a positive integer no greater than 604800) hosted on an `amazonaws.com` (or `amazonaws.com.cn`) endpoint, and exempts only the access-key component inside the credential value. `<region>` and `<service>` must be lowercase letters, digits and single hyphens, at most 64 characters each, and nothing may follow `aws4_request`; any other scope falls back to normal DLP (and redaction). The same access-key elsewhere in the URL — path, hostname, other query params, ordered subsequence concatenation — still blocks. Duplicate fields, mismatched scope dates, overlong key prefixes, non-AWS hosts, and bogus algorithms all fall back to normal DLP. SigV4 carve-outs are adaptive-neutral: they neither poison the threat score nor earn clean-decay. An `X-Amz-Expires` above 24h attaches an info-tier `SigV4 Long Expiry` warn finding for audit visibility but does not block; above 604800 seconds (7 days) the carve-out does not apply at all and the access-key ID blocks. |
 | WebSocket frames with encoded binary data | dlp | Environment Variable Secret | Add a `suppress` entry for `Environment Variable Secret` scoped to that upstream URL. Per-pattern `exempt_domains` only affects URL scans and does not apply to WebSocket frame content. |
 | Test fixtures containing fake secrets | dlp | (multiple) | Use `pipelock:ignore` inline comments for non-core rules. For core matches, construct synthetic values from fragments or use a narrow `git scan-diff --exclude` / Action `exclude-paths` entry; path exclusions remove all detection for the file, and generated pre-push hooks expose no exclusion option |
-| Security research site with injection examples | core_response | Credential Solicitation | Core response floor names cannot be suppressed. Declare a `response_scanning.core_observe_exceptions` entry for that host and pattern, or fix pattern precision; `exempt_domains` is the whole-host fallback |
+| Security research site with injection examples (built-in rules on) | core_response | Credential Solicitation | Core response floor names cannot be suppressed. Declare a `response_scanning.core_observe_exceptions` entry for that host and pattern, or fix pattern precision; `exempt_domains` is the whole-host fallback |
 | Hash-based object storage paths | entropy | (path entropy) | Add the storage host and path prefix to `path_entropy_exclusions` |
 
 ## Deliberate Audit Rollouts
 
-The audit preset is an explicit rollout choice for an isolated test environment with synthetic data and separately enforced egress controls. It sets both `mode: audit` and `enforce: false`; setting only `mode: audit` leaves ordinary URL enforcement active. It can forward requests containing credentials matched by operator or other non-core patterns, and isn't the default recovery for a false positive. A built-in core credential (for example an AWS, GitHub, GitLab or Slack key, or a private key) still blocks in individual requests on every transport, as do SSRF and fail-closed transport checks. A core credential reassembled across requests is refused whatever `cross_request_detection.action` is. A configured HTTP request-policy block on fully inspected content is observed when `enforce` is false. A configured git-push allowlist mismatch on a fully parsed smart-HTTP push is observed when `enforce` is false. An enabled git-push allowlist that is empty, and a push whose allowlist patterns cannot be evaluated, still refuse. The observation needs enforcement off both when the connection was admitted and when the push is evaluated, so a TLS-intercepted tunnel admitted under enforcement keeps refusing after a reload to `enforce: false`. These still refuse in audit mode: a body the `on_parse_error`, `on_opaque_operation` or `on_undecodable_encoding` setting blocks (each defaults to `block`; `warn` and `allow` forward), an `except` rule whose body can't be compared with the exception, an unreadable or oversize body, and a key-integrity or batch-integrity failure. A body can't be compared when it doesn't parse; for an exact-request exception, when it repeats a JSON key at any depth; for a field exception, when it isn't a JSON object, repeats the exception field, or carries a case variant of that field. A body that was compared and doesn't match is an ordinary rule match and is observed. On MCP client requests, tool-policy block and ask are observed and logged. The audit preset disables adaptive escalation so policy blocks don't turn later warnings into refusals. An operator can enable adaptive escalation explicitly; audit doesn't mean every request is allowed. Preserve the working policy and use a separate output file:
+The audit preset is an explicit rollout choice for an isolated test environment with synthetic data and separately enforced egress controls. It sets both `mode: audit` and `enforce: false` (setting only `mode: audit` leaves ordinary URL enforcement active) and disables adaptive escalation so policy blocks don't turn later warnings into refusals. It can forward requests containing credentials matched by operator or other non-core patterns, and configured HTTP request-policy blocks on fully inspected content, git-push allowlist mismatches on fully parsed smart-HTTP pushes (only when enforcement is off both at connection admission and at push evaluation; a TLS-intercepted tunnel admitted under enforcement keeps refusing after a reload to `enforce: false`), and MCP tool-policy block/ask actions (unless a block also matches a redirect or defer rule, which still refuses) are observed; it isn't the default recovery for a false positive. Built-in core credentials (on every transport and across requests), SSRF, unreadable or oversized bodies, an `except` rule whose body can't be compared with the exception, fail-closed transport/integrity/empty-or-unevaluable allowlist checks, and parse/opaque/encoding checks configured to block (the default; `warn` and `allow` forward) still refuse; audit doesn't mean every request is allowed. This summary is not exhaustive; see [docs/configuration.md#modes](configuration.md#modes) for the complete list of observed vs. refused checks and reload semantics. Preserve the working policy and use a separate output file:
 
 ```bash
-pipelock generate config --preset audit > pipelock-audit-trial.yaml
+pipelock generate config --preset audit -o pipelock-audit-trial.yaml
 ```
 
 Before starting the trial, set `logging.output` to `file` and `logging.file` to

@@ -307,6 +307,23 @@ func TestCheck_AlreadyCurrent(t *testing.T) {
 	}
 }
 
+func TestRun_PrereleaseMovesToItsRelease(t *testing.T) {
+	assets, _ := standardAssets(t, testLatest, testGOOS)
+	rs := previewServer(t, testLatest, []release{{TagName: testLatest}}, assets)
+	target := writeTargetBinary(t, "OLD")
+	opts := baseOptions(rs, target)
+	opts.CurrentVersion = testLatest + "-preview.1"
+	opts.ReleaseKeyringHex = strings.Repeat("ab", 32) + "," + opts.ReleaseKeyringHex // Preview key, then Stable
+
+	st, err := opts.Run(context.Background())
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if !st.Applied || string(readT(target)) == "OLD" {
+		t.Fatalf("the prerelease was not updated: %+v", st)
+	}
+}
+
 func TestRun_SuccessReplacesAndBacksUp(t *testing.T) {
 	assets, archiveName := standardAssets(t, testLatest, testGOOS)
 	rs := newReleaseServer(t, testLatest, assets)

@@ -11,7 +11,6 @@ import (
 	"os"
 	"os/exec"
 	"sync"
-	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/tools"
@@ -19,6 +18,36 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/sandbox"
 	session "github.com/luckyPipewrench/pipelock/internal/session"
 )
+
+// AcquireSandboxRecorder retains one stdio invocation recorder for the child
+// and its egress bridge or helper, including the task subject. The caller must call release
+// after both transports stop. Capacity refusal emits the normal startup denial.
+func AcquireSandboxRecorder(opts MCPProxyOpts) (MCPProxyOpts, func(), error) {
+	release := func() {}
+	if opts.Rec == nil && opts.Store != nil {
+		key := session.NextInvocationKey("mcp-stdio")
+		opts.Rec = opts.Store.GetOrCreate(key)
+		if opts.Rec == nil {
+			dropMCPDenial(opts, mcpStartupDenialAudit(mcpListenerCapacityDenialAudit()), "startup")
+			return opts, release, session.ErrCapacity
+		}
+		release = func() { opts.Store.Delete(key) }
+		if opts.taskSubject == "" {
+			opts.taskSubject = key
+		}
+	}
+	if opts.Rec != nil {
+		if bound, ok := opts.Rec.(interface{ TaskSubject() string }); ok && opts.taskSubject == "" {
+			// A caller-bound recorder keeps its subject, so its exact grants still match.
+			opts.taskSubject = bound.TaskSubject()
+		}
+		if opts.taskSubject == "" {
+			opts.taskSubject = session.NextInvocationKey("mcp-stdio")
+		}
+		session.BindTaskSubject(opts.Rec, opts.taskSubject)
+	}
+	return opts, release, nil
+}
 
 // RunProxyWithSandbox runs an MCP proxy with a sandboxed child process.
 // It retains the legacy plain-command entry point for tests and callers that
@@ -93,20 +122,24 @@ func runProxyWithSandbox(ctx context.Context, sandboxCmd *exec.Cmd, start func()
 			writeCleanupReport(logW, cleanup, true)
 		}
 	}
-	var rec session.Recorder
-	if opts.Store != nil {
-		invocationKey := session.NextInvocationKey("mcp-stdio")
-		rec = opts.Store.GetOrCreate(invocationKey)
-		if rec == nil {
-			dropMCPDenial(opts, mcpStartupDenialAudit(mcpListenerCapacityDenialAudit()), "startup")
-			return session.ErrCapacity
-		}
-		defer opts.Store.Delete(invocationKey)
+	var releaseRecorder func()
+	var acquireErr error
+	opts, releaseRecorder, acquireErr = AcquireSandboxRecorder(opts)
+	if acquireErr != nil {
+		return acquireErr
 	}
+	defer releaseRecorder()
+	rec := opts.Rec
 	defer recordMCPBaselineSample(opts, rec)
 
-	safeClientOut := &syncWriter{w: clientOut}
-	safeLogW := &syncWriter{w: logW}
+	safeClientOut := newMCPClientWriter(clientOut, opts)
+	safeLogW := &syncWriter{w: logW, receiptMetrics: opts.Metrics}
+	// Same arming order as RunProxy: settlement and the other shutdown defers
+	// still see live intake, then the gate closes, then the writers retire.
+	inputGate := &retirableReader{r: clientIn}
+	defer retireMCPWriters(safeClientOut, safeLogW)
+	defer safeLogW.flushReceiptFailures()
+	defer func() { inputGate.retire() }()
 
 	serverIn, err := sandboxCmd.StdinPipe()
 	if err != nil {
@@ -187,11 +220,23 @@ func runProxyWithSandbox(ctx context.Context, sandboxCmd *exec.Cmd, start func()
 	sessionExit := &sessionExitState{}
 	sessionCtx, stopSession := context.WithCancel(ctx)
 	defer stopSession()
+	defer opts.closeNativeInputOnStop(clientIn)()
+	defer opts.nativeCapacity().OnStopAfter(opts.shutdownGrace(), func() {
+		interruptNativeOutput(clientOut)
+		_ = serverIn.Close()
+		processExit.terminate(func() {
+			terminateProcessGroup(childPgid)
+			_ = killDirectChild()
+		}, killDirectChild)
+		_ = serverOut.Close()
+	})()
 	sessionOpts := startupParentWatch
 	sessionGrace := defaultParentExitGrace
 	if h := opts.sessionExitForTest; h != nil {
 		sessionOpts = h.watch
-		sessionGrace = h.grace
+		if h.grace > 0 {
+			sessionGrace = h.grace
+		}
 	}
 	if sessionOpts.startPPID > orphanedPPID {
 		go runSessionBoundExit(sessionCtx, sessionOpts, sessionExitActions{
@@ -257,52 +302,73 @@ func runProxyWithSandbox(ctx context.Context, sandboxCmd *exec.Cmd, start func()
 	}
 
 	// Build per-invocation opts with session-specific recorder.
-	inputOpts := opts
+	inputOpts := opts.withV3Session()
+	inputOpts.ToolCfg = fwdToolCfg
+	inputOpts.ToolCfgFn = nil
+	defer inputOpts.settleV3Session(sessionCtx, safeLogW)
 	inputOpts.Rec = rec
 	inputOpts.WarnContext = sessionCtx
+	inputOpts.closeStdioInput = sync.OnceFunc(func() { _ = serverIn.Close() })
 	inputOpts.sessionExit = sessionExit
+	reportReplyFailure, replyFailed := stdioLocalReplyFailure(clientIn, serverIn, serverOut, sessionExit, killDirectChild)
+	inputOpts.onLocalV3ReplyFailure = reportReplyFailure
 	inputOpts.stdioInputScanDisabled = inputCfg == nil || !inputCfg.Enabled
 
-	var wg sync.WaitGroup
-	wg.Add(1)
+	// See RunProxy: a blocked non-closable clientIn can outlive this call.
+	// The message gate drops lines already buffered by the framer once the
+	// call is leaving, instead of only the next Read.
+	inputDone := make(chan struct{})
 	go func() {
-		defer wg.Done()
-		defer func() { _ = serverIn.Close() }()
-		clientReader := transport.NewStdioReader(clientIn)
+		defer close(inputDone)
+		defer inputOpts.closeStdioInput()
+		clientReader := newRetirableStdioReader(inputGate)
 		serverWriter := transport.NewStdioWriter(serverIn)
 		ForwardScannedInput(clientReader, serverWriter, safeLogW,
 			inputAction, inputOnParseError, blockedCh,
 			bindingCfg, tracker, inputOpts)
 	}()
 
-	var wgBlocked sync.WaitGroup
-	wgBlocked.Add(1)
+	blockedDone := make(chan struct{})
 	go func() {
-		defer wgBlocked.Done()
+		defer close(blockedDone)
 		for blocked := range blockedCh {
-			if wErr := deliverMCPInputResult(inputOpts, blocked, safeClientOut); wErr != nil {
+			if inputGate.closed() {
+				// The call is leaving and settlement has already run.
+				continue
+			}
+			if wErr := deliverMCPInputResult(inputOpts, blocked, inputOpts.v3SendDenialWriter(safeClientOut, safeLogW, blocked)); wErr != nil {
 				_, _ = fmt.Fprintf(safeLogW, "pipelock: failed to send block response: %v\n", wErr)
 			}
 		}
 	}()
 
 	fwdOpts := inputOpts
+	fwdOpts.nativeStdio = true
 	fwdOpts.ToolCfg = fwdToolCfg // session-specific baseline
 	fwdOpts.ToolCfgFn = nil
 	// Apply the optional per-read response timeout (no-op when disabled) so a
 	// hung sandboxed upstream fails closed instead of hanging the agent.
 	serverReader := fwdOpts.withResponseTimeout(transport.NewStdioReader(serverOut))
 	_, scanErr := ForwardScanned(serverReader, safeClientOut, safeLogW, tracker, fwdOpts)
+	scanErr = stdioReplyFailure(scanErr, replyFailed)
 	if opts.outputForwardDoneForTest != nil {
 		opts.outputForwardDoneForTest()
 	}
 	timedOut := errors.Is(scanErr, transport.ErrResponseTimeout)
 
-	// On an upstream response timeout the sandboxed child is still alive; kill
-	// it before Wait() so Wait() returns instead of blocking forever, then fall
-	// through to the existing sandbox teardown below.
-	if timedOut && sandboxCmd.Process != nil {
-		_, _ = fmt.Fprintf(safeLogW, "pipelock: terminating sandboxed MCP subprocess after upstream response timeout\n")
+	replyAdmissionFailed := errors.Is(scanErr, errMCPV3ReplyAdmission)
+	downstreamWriteFailed := errors.Is(scanErr, errMCPDownstreamFrameWrite) || errors.Is(scanErr, io.ErrShortWrite)
+
+	// Forwarding can fail while the sandboxed child is waiting for input.
+	// Terminate the owned child before waiting for its exit.
+	if (timedOut || replyAdmissionFailed || downstreamWriteFailed) && sandboxCmd.Process != nil {
+		reason := "upstream response timeout"
+		if replyAdmissionFailed {
+			reason = "reply receipt admission failure"
+		} else if downstreamWriteFailed {
+			reason = "downstream frame write failure"
+		}
+		logAsync(safeLogW, "pipelock: terminating sandboxed MCP subprocess after %s\n", reason)
 		if c, ok := clientIn.(io.Closer); ok {
 			_ = c.Close()
 		}
@@ -339,26 +405,61 @@ func runProxyWithSandbox(ctx context.Context, sandboxCmd *exec.Cmd, start func()
 		killAdoptedDescendants()
 	}
 
-	// Drain with timeout - detached descendants can hold pipes open.
-	// Use ctx for cancellation so the caller can control shutdown.
-	drainCtx, drainCancel := context.WithTimeout(ctx, 5*time.Second)
-	defer drainCancel()
-	done := make(chan struct{})
-	go func() {
-		wg.Wait()
-		wgBlocked.Wait()
-		close(done)
-	}()
-	select {
-	case <-done:
-	case <-drainCtx.Done():
+	// A cancelled transport can still have signed refusals to finish.
+	drainParent, drainGrace := ctx, opts.inputDrainGrace()
+	if opts.receiptEffects.enabled {
+		drainParent, drainGrace = context.WithoutCancel(ctx), sessionGrace
+		if ctx.Err() != nil {
+			if closer, ok := clientIn.(io.Closer); ok {
+				_ = closer.Close()
+			}
+		}
 	}
-	if timedOut {
-		emitPendingTimeoutResponses(safeClientOut, safeLogW, tracker, fwdOpts)
+	drainCtx, drainCancel := context.WithTimeout(drainParent, drainGrace)
+	defer drainCancel()
+	drained := waitMCPInputDrain(drainCtx, inputDone, blockedDone)
+	if !drained && opts.receiptEffects.enabled {
+		interruptNativeOutput(clientOut)
+		logAsync(safeLogW, "pipelock: timed out waiting for sandboxed MCP input drain\n")
+	}
+	scanErr = stdioReplyFailure(scanErr, replyFailed)
+	// With receipts off nothing above released a client write still blocked
+	// after the drain gave up. The pending timeout replies below go to the same
+	// output, so it cannot be interrupted before they are written; the
+	// timeout case releases it afterwards, and every other case has no reply
+	// to protect and releases it here.
+	releaseOutput := !drained && !opts.receiptEffects.enabled
+	if releaseOutput {
+		logAsync(safeLogW, "pipelock: timed out waiting for sandboxed MCP input drain\n")
+		if !errors.Is(scanErr, transport.ErrResponseTimeout) {
+			interruptNativeOutput(clientOut)
+		}
+	}
+	if errors.Is(scanErr, transport.ErrResponseTimeout) {
+		switch {
+		case releaseOutput:
+			emitPendingTimeoutResponsesReleasing(clientOut, safeClientOut, safeLogW, tracker, fwdOpts)
+		case !opts.receiptEffects.enabled:
+			emitPendingTimeoutResponses(safeClientOut, safeLogW, tracker, fwdOpts)
+		case drained && drainCtx.Err() == nil:
+			stop := context.AfterFunc(drainCtx, func() { interruptNativeOutput(clientOut) })
+			fwdOpts.WarnContext = drainCtx
+			emitPendingTimeoutResponses(safeClientOut, safeLogW, tracker, fwdOpts)
+			stop()
+		default:
+			emitPendingIncompleteOutcomes(safeLogW, tracker, fwdOpts, "response_timeout")
+		}
 	} else {
-		emitPendingIncompleteOutcomes(safeLogW, tracker, fwdOpts, "upstream_closed")
+		reason := stdioIncompleteReason(scanErr, "upstream_closed")
+		if reason == "upstream_closed" && downstreamWriteFailed && opts.receiptEffects.enabled {
+			reason = "downstream_write_failed"
+		}
+		emitPendingIncompleteOutcomes(safeLogW, tracker, fwdOpts, reason)
 	}
 
+	if err := opts.nativeCapacityStopError(); err != nil {
+		return err
+	}
 	if scanErr != nil {
 		return fmt.Errorf("scanning: %w", scanErr)
 	}

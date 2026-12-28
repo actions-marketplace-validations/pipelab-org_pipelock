@@ -248,6 +248,9 @@ type mediaPolicyOptions struct {
 	// bot-verification provider, whose challenge may read its images byte for
 	// byte; every type, size and parse check still applies.
 	host string
+	// beforeStrip, when supplied, runs just before image metadata is parsed.
+	// An error blocks the response, and the caller reports why.
+	beforeStrip func() error
 }
 
 // isChallengeProviderHost reports whether host is a shipped bot-verification
@@ -283,10 +286,10 @@ func applyMediaPolicy(cfg *config.Config, contentType string, body []byte, optio
 	mt := canonicalContentType(contentType)
 
 	// SVG delivery floor. This is not an optional media-policy setting: a
-	// response declared as SVG is delivered only when Browser Shield validated
-	// the complete body. Disabled or exempt Shield, a partial or oversized
-	// body, or a caller that never ran Shield all leave svgShielded false, so
-	// the default for any caller that omits the option is refusal.
+	// response declared as SVG is delivered only after the complete body was
+	// validated by Shield or checkedSVG. A partial or oversized body, or a
+	// caller that omits validation, leaves svgShielded false, so the default
+	// for any caller that omits the option is refusal.
 	declaredSVG := isSVGContentType(contentType) || responseHeadersDeclareSVG(option.headers)
 	if declaredSVG && !option.svgShielded {
 		return MediaPolicyVerdict{
@@ -430,6 +433,11 @@ func applyMediaPolicy(cfg *config.Config, contentType string, body []byte, optio
 		exposure.ContentType = audit.MediaContentType(proven)
 	}
 	if cfg.MediaPolicy.ShouldStripImageMetadata() {
+		if option.beforeStrip != nil && media.StripsMetadata(mt) {
+			if err := option.beforeStrip(); err != nil {
+				return MediaPolicyVerdict{Blocked: true, BlockReason: err.Error(), MediaType: mt}
+			}
+		}
 		sr, err := media.StripMetadata(mt, body)
 		if err != nil {
 			// Malformed image bytes. Fail closed: block rather than forward

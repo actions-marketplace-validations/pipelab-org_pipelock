@@ -52,6 +52,8 @@ type Metrics struct {
 	wsRedirectHints    prometheus.Counter
 
 	// DLP / address protection / file sentry (dlp.go).
+	egress                      egressObservations
+	collection                  egressCollection
 	bodyDLPHits                 *prometheus.CounterVec
 	bodyEntropyHits             *prometheus.CounterVec
 	bodyInjectionHits           *prometheus.CounterVec
@@ -135,6 +137,11 @@ type Metrics struct {
 	conductorAuditQueuePending         prometheus.Gauge
 	conductorAuditQueueInflight        prometheus.Gauge
 	conductorAuditQueueDead            prometheus.Gauge
+	conductorAuditQueueUnresolved      prometheus.Gauge
+	conductorAuditQueueErrors          prometheus.Counter
+	conductorAuditQueueLastSample      prometheus.Gauge
+	conductorAuditLastSuccess          prometheus.Gauge
+	conductorAuditWorkerRunning        prometheus.Gauge
 	conductorAuditDeliveries           *prometheus.CounterVec
 	conductorAuditSessionFirstObserved prometheus.Counter
 	conductorServerRequests            *prometheus.CounterVec
@@ -175,6 +182,7 @@ type Metrics struct {
 	evidenceFsyncErrors         *prometheus.CounterVec
 	evidenceAELRequirements     *prometheus.GaugeVec
 	evidenceSelfAuditOK         prometheus.Gauge
+	evidenceSelfAuditFailed     bool // guarded by mu, sticky until restart
 	evidenceSelfAuditFailures   *prometheus.CounterVec
 	evidenceAnchorStateSkipped  prometheus.Counter
 	evidenceAutoAnchorAttempts  prometheus.Counter
@@ -186,6 +194,8 @@ type Metrics struct {
 	evidenceAutoAnchorStats     EvidenceAutoAnchorStats
 	evidenceRequirementValues   map[string]bool
 	evidenceHealthFunc          func() (EvidenceHealthStats, bool)
+	egressEvidenceFunc          func() (EgressEvidenceStats, bool)
+	egressEvidenceScopeFuncs    map[string]func() (EgressEvidenceStats, bool)
 	evidenceCollector           *evidenceCollector
 
 	// Rule bundle loading state (rule_bundles.go).
@@ -245,6 +255,7 @@ func New() *Metrics {
 	m := &Metrics{
 		registry:                    reg,
 		startTime:                   time.Now(),
+		collection:                  egressCollection{start: time.Now()},
 		topBlockedDomains:           make(map[string]int64),
 		topScannerHits:              make(map[string]int64),
 		topAnomalyTypes:             make(map[string]int64),

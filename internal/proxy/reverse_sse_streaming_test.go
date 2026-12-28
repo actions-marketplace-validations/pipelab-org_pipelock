@@ -13,6 +13,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
 
 // Distinct payload tokens keep these tests isolated from goconst rules
@@ -23,7 +25,8 @@ const (
 	sseDisabledFirst = "gamma-event"
 	sseDisabledNext  = "delta-event"
 
-	sseReadDeadline = 2 * time.Second
+	// Block mode can hold a clean event for two seconds of upstream silence.
+	sseReadDeadline = 6 * time.Second
 )
 
 // TestReverseProxy_SSE_HappyPathStreams verifies that a clean SSE response
@@ -38,7 +41,7 @@ func TestReverseProxy_SSE_HappyPathStreams(t *testing.T) {
 	// release it AFTER reading the first.
 	releaseSecond := make(chan struct{})
 
-	upstream := func(w http.ResponseWriter, _ *http.Request) {
+	upstream := func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.WriteHeader(http.StatusOK)
 		flusher, _ := w.(http.Flusher)
@@ -48,7 +51,11 @@ func TestReverseProxy_SSE_HappyPathStreams(t *testing.T) {
 			flusher.Flush()
 		}
 
-		<-releaseSecond
+		select {
+		case <-releaseSecond:
+		case <-r.Context().Done():
+			return
+		}
 
 		_, _ = fmt.Fprintf(w, "data: %s\n\n", sseSecondPayload)
 		if flusher != nil {
@@ -220,7 +227,7 @@ func TestReverseProxy_SSE_DisabledPassesThroughWithFlush(t *testing.T) {
 	cfg.ResponseScanning.SSEStreaming.Enabled = false
 
 	releaseSecond := make(chan struct{})
-	upstream := func(w http.ResponseWriter, _ *http.Request) {
+	upstream := func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.WriteHeader(http.StatusOK)
 		flusher, _ := w.(http.Flusher)
@@ -228,7 +235,11 @@ func TestReverseProxy_SSE_DisabledPassesThroughWithFlush(t *testing.T) {
 		if flusher != nil {
 			flusher.Flush()
 		}
-		<-releaseSecond
+		select {
+		case <-releaseSecond:
+		case <-r.Context().Done():
+			return
+		}
 		_, _ = fmt.Fprintf(w, "data: %s\n\n", sseDisabledNext)
 		if flusher != nil {
 			flusher.Flush()
@@ -289,7 +300,7 @@ func readNextSSEData(t *testing.T, scanner *bufio.Scanner) string {
 			t.Fatalf("readNextSSEData: %v", r.err)
 		}
 		return r.line
-	case <-time.After(sseReadDeadline):
+	case <-time.After(testwait.Deadline(sseReadDeadline)):
 		t.Fatalf("timed out waiting for SSE data line")
 	}
 	return ""

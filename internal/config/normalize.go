@@ -6,9 +6,11 @@ package config
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/luckyPipewrench/pipelock/internal/envelope"
+	"github.com/luckyPipewrench/pipelock/internal/jsonnumber"
 	"gopkg.in/yaml.v3"
 )
 
@@ -70,16 +72,23 @@ func normalizeConductor(c *Conductor) {
 // explicitly set to false" (user intent). We unmarshal into a raw map to detect
 // which fields are actually present with a non-nil value, then default the rest.
 // It also records ambiguous legacy MCP settings without changing their defaults.
-func applySecurityDefaults(rawYAML []byte, cfg *Config) {
-	var raw map[string]interface{}
-	if err := yaml.Unmarshal(rawYAML, &raw); err != nil {
+func applySecurityDefaults(rawYAML []byte, cfg *Config, policyBundle bool) {
+	var sections struct {
+		// Match Config.Agents' string keys even when YAML infers a scalar
+		// type for an unquoted profile name.
+		Agents map[string]map[string]interface{} `yaml:"agents"`
+		Other  map[string]interface{}            `yaml:",inline"`
+	}
+	if err := yaml.Unmarshal(rawYAML, &sections); err != nil {
 		// Primary unmarshal already succeeded; treat parse errors as "all
 		// omitted" so we fail closed with every security default enabled. A nil
 		// map makes every section lookup below nil, and setBoolDefault turns a
 		// nil section into true, so this path and the normal path share one list
 		// and cannot drift apart.
-		raw = nil
+		sections.Agents = nil
+		sections.Other = nil
 	}
+	raw := sections.Other
 
 	setBoolDefault := func(section map[string]interface{}, key string, target *bool) {
 		if section == nil {
@@ -107,6 +116,12 @@ func applySecurityDefaults(rawYAML []byte, cfg *Config) {
 	warnAmbiguousMCPDisable("mcp_input_scanning", cfg.MCPInputScanning.Enabled, cfg.MCPInputScanning.Action, false)
 	warnAmbiguousMCPDisable("mcp_tool_scanning", cfg.MCPToolScanning.Enabled, cfg.MCPToolScanning.Action, false)
 	warnAmbiguousMCPDisable("mcp_tool_policy", cfg.MCPToolPolicy.Enabled, cfg.MCPToolPolicy.Action, len(cfg.MCPToolPolicy.Rules) != 0)
+
+	// A Conductor bundle leaves these switches to the follower, and the merge
+	// checks its tool policy rules against the follower's own settings.
+	if !policyBundle {
+		applyMCPOmittedEnabled(raw, sections.Agents, cfg)
+	}
 
 	dlp, _ := raw["dlp"].(map[string]interface{})
 	setBoolDefault(dlp, "scan_env", &cfg.DLP.ScanEnv)
@@ -221,6 +236,52 @@ func applySecurityDefaults(rawYAML []byte, cfg *Config) {
 	setBoolDefault(conductor, "honor_remote_kill_switch", &cfg.Conductor.HonorRemoteKillSwitch)
 }
 
+// applyMCPOmittedEnabled keeps an MCP section on when the file configures it
+// without saying `enabled`. A plain bool reads that as false, and false plus an
+// action is how an operator turns a section off, so writing only `action: warn`
+// used to disable the scanner it was meant to tune. Only an explicit
+// `enabled: false` turns a section off.
+func applyMCPOmittedEnabled(raw map[string]interface{}, agents map[string]map[string]interface{}, cfg *Config) {
+	omitted := func(section map[string]interface{}, key string) bool {
+		return section != nil && section[key] == nil
+	}
+
+	input, _ := raw["mcp_input_scanning"].(map[string]interface{})
+	if omitted(input, "enabled") && cfg.MCPInputScanning.Action != "" {
+		cfg.MCPInputScanning.Enabled = true
+	}
+
+	tools, _ := raw["mcp_tool_scanning"].(map[string]interface{})
+	if omitted(tools, "enabled") && cfg.MCPToolScanning.Action != "" {
+		cfg.MCPToolScanning.Enabled = true
+		// Leaving the section out also turns drift detection on, so naming an
+		// action must not lose it.
+		if omitted(tools, "detect_drift") {
+			cfg.MCPToolScanning.DetectDrift = true
+		}
+	}
+
+	applyPolicy := func(section map[string]interface{}, policy *MCPToolPolicy) {
+		if !omitted(section, "enabled") {
+			return
+		}
+		if len(policy.Rules) > 0 {
+			policy.Enabled = true
+		} else if policy.Action != "" {
+			policy.BuiltInRules = true
+		}
+	}
+	policy, _ := raw["mcp_tool_policy"].(map[string]interface{})
+	applyPolicy(policy, &cfg.MCPToolPolicy)
+
+	for name, profile := range cfg.Agents {
+		policy, _ := agents[name]["mcp_tool_policy"].(map[string]interface{})
+		if profile.MCPToolPolicy != nil {
+			applyPolicy(policy, profile.MCPToolPolicy)
+		}
+	}
+}
+
 // validateExplicitEntropyThreshold rejects a configured non-positive path
 // entropy threshold before ApplyDefaults can replace it with the default. An
 // omitted or null field still defaults to 4.5; only an explicit numeric value
@@ -289,6 +350,9 @@ func reconcileNewToolAdmissionAlias(rawYAML []byte, cfg *Config) error {
 
 // ApplyDefaults fills in zero-value fields with sensible defaults.
 func (c *Config) ApplyDefaults() {
+	if c.DLP.CardBareAction == "" {
+		c.DLP.CardBareAction = ActionBlock
+	}
 	normalizeLearn(&c.Learn)
 	normalizeConductor(&c.Conductor)
 	if c.Version == 0 {
@@ -337,8 +401,8 @@ func (c *Config) ApplyDefaults() {
 	if c.FetchProxy.Monitoring.Blocklist == nil {
 		c.FetchProxy.Monitoring.Blocklist = append([]string(nil), Defaults().FetchProxy.Monitoring.Blocklist...)
 	}
-	if c.FetchProxy.Monitoring.MaxReqPerMinute <= 0 {
-		c.FetchProxy.Monitoring.MaxReqPerMinute = 60
+	if c.FetchProxy.Monitoring.MaxReqPerMinute == 0 {
+		c.FetchProxy.Monitoring.MaxReqPerMinute = DefaultRequestLimit
 	}
 	if c.Logging.Format == "" {
 		c.Logging.Format = DefaultLogFormat
@@ -362,19 +426,20 @@ func (c *Config) ApplyDefaults() {
 		c.ResponseScanning.MCPServers[i].Server = strings.TrimSpace(c.ResponseScanning.MCPServers[i].Server)
 		c.ResponseScanning.MCPServers[i].Trust = strings.ToLower(strings.TrimSpace(c.ResponseScanning.MCPServers[i].Trust))
 	}
+	for i := range c.Taint.ExternalMCPServers {
+		c.Taint.ExternalMCPServers[i] = strings.TrimSpace(c.Taint.ExternalMCPServers[i])
+	}
 	for i := range c.Taint.TrustedMCPServers {
 		c.Taint.TrustedMCPServers[i] = strings.TrimSpace(c.Taint.TrustedMCPServers[i])
+	}
+	for tool, class := range c.Taint.MCPToolClasses {
+		c.Taint.MCPToolClasses[tool] = strings.ToLower(strings.TrimSpace(class))
 	}
 	// Merge default response scanning patterns with user patterns.
 	// include_defaults (nil/true): defaults load first, user patterns override by name.
 	// include_defaults (false): only user patterns are used (full override).
-	if c.ResponseScanning.Enabled {
-		c.ResponseScanning.Patterns = mergeResponsePatterns(
-			c.ResponseScanning.IncludeDefaults,
-			c.ResponseScanning.Patterns,
-			Defaults().ResponseScanning.Patterns,
-		)
-	}
+	// Both apply only when the config asks for the built-in rules.
+	c.applyLanguageRuleChoice()
 	// Merge default DLP patterns with user patterns.
 	// include_defaults (nil/true): defaults load first, user patterns override by name.
 	// include_defaults (false): only user patterns are used (full override).
@@ -385,6 +450,7 @@ func (c *Config) ApplyDefaults() {
 	)
 	markBuiltInCredentialURLWhitespaceGrammar(c.DLP.Patterns)
 	markBuiltInCredentialAudienceHosts(c.DLP.Patterns)
+	markBuiltInCreditCard(c.DLP.IncludeDefaults, c.DLP.Patterns)
 	// Always default OnParseError (fail-closed) regardless of enabled state,
 	// since validation checks it unconditionally.
 	if c.MCPInputScanning.OnParseError == "" {
@@ -404,6 +470,11 @@ func (c *Config) ApplyDefaults() {
 	}
 	if c.MCPToolPolicy.Enabled && c.MCPToolPolicy.Action == "" {
 		c.MCPToolPolicy.Action = ActionWarn
+	}
+	for _, profile := range c.Agents {
+		if p := profile.MCPToolPolicy; p != nil && p.Enabled && p.Action == "" {
+			p.Action = ActionWarn
+		}
 	}
 	if c.Defer.TimeoutSeconds <= 0 {
 		c.Defer.TimeoutSeconds = 2
@@ -450,6 +521,15 @@ func (c *Config) ApplyDefaults() {
 		if b.MaxSubRequests <= 0 {
 			b.MaxSubRequests = 64
 		}
+	}
+	// Order carries no meaning, so keep one canonical order for the policy
+	// hash and reload comparison. An empty list and an absent one are the
+	// same policy (any port).
+	if len(c.ForwardProxy.ConnectPorts) == 0 {
+		c.ForwardProxy.ConnectPorts = nil
+	} else {
+		c.ForwardProxy.ConnectPorts = slices.Clone(c.ForwardProxy.ConnectPorts)
+		slices.Sort(c.ForwardProxy.ConnectPorts)
 	}
 	if c.ForwardProxy.MaxTunnelSeconds <= 0 {
 		c.ForwardProxy.MaxTunnelSeconds = 300
@@ -726,8 +806,7 @@ func (c *Config) ApplyDefaults() {
 			c.RequestBodyScanning.IgnoreHeaders = []string{
 				"Connection", "Keep-Alive", "Proxy-Authenticate",
 				"Te", "Trailer", "Transfer-Encoding", "Upgrade",
-				"Host", "Content-Length", "Content-Type",
-				"Accept", "Accept-Encoding", "User-Agent",
+				"Host", "Content-Length", "Accept-Encoding",
 			}
 		}
 	}
@@ -876,9 +955,6 @@ func (c *Config) ApplyDefaults() {
 	}
 	if c.FlightRecorder.Completeness.HeartbeatInterval == "" {
 		c.FlightRecorder.Completeness.HeartbeatInterval = "60s"
-	}
-	if c.FlightRecorder.EvidenceHealth.Enabled == nil {
-		c.FlightRecorder.EvidenceHealth.Enabled = ptrBool(c.FlightRecorder.Enabled)
 	}
 	if c.FlightRecorder.EvidenceHealth.SelfAuditInterval == "" {
 		c.FlightRecorder.EvidenceHealth.SelfAuditInterval = "30s"
@@ -1046,6 +1122,81 @@ func markBuiltInCredentialAudienceHosts(patterns []DLPPattern) {
 // constructing a scanner.
 func RestoreBuiltInCredentialAudienceHosts(patterns []DLPPattern) {
 	markBuiltInCredentialAudienceHosts(patterns)
+}
+
+// markBuiltInCreditCard restores built-in runtime provenance for the shipped
+// Credit Card Number rule on YAML preset copies when include_defaults is not
+// false. Explicit include_defaults: false configs, rules bundles, and any
+// modified copy (changed severity, action, regex, keywords, or exempt_domains)
+// keep BuiltInCreditCard false so operator-configured rules never receive
+// built-in numeric card-join relief.
+func markBuiltInCreditCard(includeDefaults *bool, patterns []DLPPattern) {
+	for i := range patterns {
+		patterns[i].BuiltInCreditCard = false
+	}
+	if includeDefaults != nil && !*includeDefaults {
+		return
+	}
+	for _, builtIn := range defaultDLPPatternSet {
+		if !builtIn.BuiltInCreditCard {
+			continue
+		}
+		for i := range patterns {
+			candidate := &patterns[i]
+			candidate.BuiltInCreditCard = candidate.Bundle == "" &&
+				candidate.Name == builtIn.Name &&
+				jsonnumber.IsShippedCardPattern(candidate.Regex) &&
+				candidate.Severity == builtIn.Severity &&
+				candidate.Validator == builtIn.Validator &&
+				candidate.Action == builtIn.Action &&
+				len(candidate.Keywords) == 0 &&
+				candidate.KeywordWindow == nil &&
+				sameStrings(candidate.ExemptDomains, builtIn.ExemptDomains)
+		}
+		return
+	}
+}
+
+// RestoreBuiltInCreditCard re-derives built-in Credit Card Number provenance
+// after a trusted config transformation such as an Enterprise profile merge.
+func RestoreBuiltInCreditCard(includeDefaults *bool, patterns []DLPPattern) {
+	markBuiltInCreditCard(includeDefaults, patterns)
+}
+
+// IsUnmodifiedShippedDLPPattern reports whether p is exactly a shipped rule: the
+// same name, regex, severity, validator, action, keywords and exempt domains,
+// and not from a rule bundle. A preset that raises a severity has changed it.
+func IsUnmodifiedShippedDLPPattern(p DLPPattern) bool {
+	if p.Bundle != "" {
+		return false
+	}
+	for _, builtIn := range defaultDLPPatternSet {
+		if p.Name == builtIn.Name {
+			return p.Regex == builtIn.Regex &&
+				p.Severity == builtIn.Severity &&
+				p.Validator == builtIn.Validator &&
+				p.Action == builtIn.Action &&
+				len(p.Keywords) == 0 &&
+				p.KeywordWindow == nil &&
+				sameStrings(p.ExemptDomains, builtIn.ExemptDomains)
+		}
+	}
+	return false
+}
+
+// IsShippedDLPPatternName reports whether name is one Pipelock ships, so it can
+// be shown where an operator's or a bundle's own wording can't be trusted.
+// Detectors that match proxy-held values (environment variables, secrets file,
+// canaries) stay out so an agent refusal cannot confirm a match against them.
+func IsShippedDLPPatternName(name string) bool {
+	switch name {
+	case "BIP-39 Seed Phrase", "URL Userinfo Entropy", "Hostname Exfiltration":
+		return true
+	}
+	named := func(p DLPPattern) bool { return p.Name == name }
+	return slices.ContainsFunc(defaultDLPPatternSet, named) ||
+		slices.ContainsFunc(coreOnlyDLPPatterns, named) ||
+		slices.ContainsFunc(presetOnlyDLPPatterns, named)
 }
 
 // mergeResponsePatterns merges default response scanning patterns with user-defined patterns.

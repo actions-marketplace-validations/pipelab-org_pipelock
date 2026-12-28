@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"math/big"
 	"mime"
@@ -37,6 +38,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/envelope"
 	"github.com/luckyPipewrench/pipelock/internal/identitykey"
 	"github.com/luckyPipewrench/pipelock/internal/jsonnumber"
+	"github.com/luckyPipewrench/pipelock/internal/jsonscan"
 	"github.com/luckyPipewrench/pipelock/internal/license"
 	"github.com/luckyPipewrench/pipelock/internal/media"
 	"github.com/luckyPipewrench/pipelock/internal/secperm"
@@ -203,7 +205,7 @@ func validateCoreObserveExceptions(entries []CoreObserveException) error {
 			return fmt.Errorf("%s.pattern is required; name exactly one core response pattern", field)
 		}
 		if !IsCoreResponsePatternName(entry.Pattern) {
-			return fmt.Errorf("%s.pattern %q is not a core response pattern; only the immutable floor needs this valve, and a configured pattern already has response_scanning.suppress. Valid names: %s", field, entry.Pattern, strings.Join(CoreResponsePatternNames(), ", "))
+			return fmt.Errorf("%s.pattern %q is not a core response pattern; only the immutable floor needs this valve, and configured patterns can use the top-level suppress list. Valid names: %s", field, entry.Pattern, strings.Join(CoreResponsePatternNames(), ", "))
 		}
 
 		for _, text := range []struct {
@@ -642,6 +644,29 @@ func (c *Config) CopyMCPCompatibilityWarningsFrom(src *Config) {
 	c.mcpCompatibilityWarnings = src.MCPCompatibilityWarnings()
 }
 
+// LegacyAskWarnings returns deprecation warnings for retired traffic "ask"
+// actions configured on active response-scanning or behavioral-baseline
+// surfaces.
+func (c *Config) LegacyAskWarnings() []Warning {
+	if c == nil {
+		return nil
+	}
+	var warnings []Warning
+	if c.ResponseScanning.Enabled && c.ResponseScanning.Action == ActionAsk {
+		warnings = append(warnings, Warning{
+			Field:   "response_scanning.action",
+			Message: `legacy "ask" action is deprecated (interactive traffic approval is retired) and deterministically fails closed as "block"; update to "block", "strip", or "warn"`,
+		})
+	}
+	if c.BehavioralBaseline.Enabled && c.BehavioralBaseline.DeviationAction == ActionAsk {
+		warnings = append(warnings, Warning{
+			Field:   "behavioral_baseline.deviation_action",
+			Message: `legacy "ask" action is deprecated (interactive traffic approval is retired) and fails closed as "block" on HTTP and failed MCP checks (completed MCP deviations are observed as "warn" when enforce is false); update to "block" or "warn"`,
+		})
+	}
+	return warnings
+}
+
 // ValidateWithWarnings validates the config and returns any non-fatal
 // advisory warnings alongside the first hard error. Dispatch order matches
 // Validate() exactly. Warnings are returned even when err is non-nil, so
@@ -670,10 +695,19 @@ func (c *Config) ValidateWithWarnings() ([]Warning, error) {
 	if err := c.validateFetchProxy(); err != nil {
 		return warnings, err
 	}
+	if _, err := c.EgressProxy.DialAddress(); err != nil {
+		return warnings, err
+	}
 	if err := c.validateResponseScanning(&warnings); err != nil {
 		return warnings, err
 	}
 	if err := c.validateMCPInputScanning(); err != nil {
+		return warnings, err
+	}
+	if err := c.MCPDoor.Validate(); err != nil {
+		return warnings, err
+	}
+	if err := c.validateToolPolicyCallerSelectors(); err != nil {
 		return warnings, err
 	}
 	if err := validateMCPIdentities(c.MCPIdentities); err != nil {
@@ -684,6 +718,15 @@ func (c *Config) ValidateWithWarnings() ([]Warning, error) {
 	}
 	if err := c.validateMCPDataClassLabels(); err != nil {
 		return warnings, err
+	}
+	switch c.FlightRecorder.ReceiptFormat {
+	case "", ReceiptFormatLegacy:
+	case ReceiptFormatV3:
+		if err := c.ValidateReceiptV3(); err != nil {
+			return nil, err
+		}
+	default:
+		return nil, errors.New("flight_recorder.receipt_format must be omitted, legacy, or v3")
 	}
 	if err := c.validateMCPToolPolicy(); err != nil {
 		return warnings, err
@@ -838,6 +881,7 @@ func (c *Config) ValidateWithWarnings() ([]Warning, error) {
 	if err := c.validateBehavioralBaseline(); err != nil {
 		return warnings, err
 	}
+	warnings = append(warnings, c.LegacyAskWarnings()...)
 	if err := c.validateAirlock(); err != nil {
 		return warnings, err
 	}
@@ -1570,6 +1614,9 @@ func (c *Config) validateLogging() error {
 }
 
 func (c *Config) validateDLP(warnings *[]Warning) error {
+	if c.DLP.CardBareAction != ActionBlock && c.DLP.CardBareAction != ActionWarn {
+		return fmt.Errorf("dlp.card_bare_action must be block or warn, got %q", c.DLP.CardBareAction)
+	}
 	if err := c.validateDLPPatternConfig(warnings); err != nil {
 		return err
 	}
@@ -1622,50 +1669,11 @@ func (c *Config) validateDLPPatternConfig(warnings *[]Warning) error {
 
 	// Validate DLP patterns compile as valid regexes
 	for i, p := range c.DLP.Patterns {
-		if err := p.ValidateKeywords(); err != nil {
+		if err := p.Validate(); err != nil {
 			return err
 		}
 		if len(p.Keywords) > 0 && warnings != nil {
 			*warnings = append(*warnings, Warning{Field: fmt.Sprintf("dlp.patterns[%d].keywords", i), Message: dlpKeywordAdvisory})
-		}
-		if p.Name == "" {
-			return fmt.Errorf("DLP pattern missing name")
-		}
-		if p.Regex == "" {
-			return fmt.Errorf("DLP pattern %q missing regex", p.Name)
-		}
-		if _, err := regexp.Compile(p.Regex); err != nil {
-			return fmt.Errorf("DLP pattern %q has invalid regex: %w", p.Name, err)
-		}
-		if p.Action != "" {
-			if p.Action != ActionWarn {
-				return fmt.Errorf("DLP pattern %q has unsupported action %q; only %q is allowed as a per-pattern action", p.Name, p.Action, ActionWarn)
-			}
-			// Gate on the pattern's OWN compiled audience, not on the name. A
-			// user pattern that reuses a built-in name with a custom regex is
-			// not the built-in: normalize clears its audience, so it never
-			// earns an audience allow and has no reason to be refused a warn
-			// action. Rejecting by name alone refuses a legitimate config.
-			if p.Compiled || len(p.CredentialAudienceHosts) > 0 {
-				return fmt.Errorf("DLP pattern %q is a built-in default and cannot be set to warn mode; built-in patterns always enforce", p.Name)
-			}
-		}
-		if p.Validator != "" {
-			valid := p.Validator == ValidatorLuhn || p.Validator == ValidatorMod97 || p.Validator == ValidatorABA || p.Validator == ValidatorWIF || p.Validator == ValidatorDEA || p.Validator == ValidatorNPI
-			if !valid {
-				return fmt.Errorf("DLP pattern %q has unknown validator %q (valid: %s, %s, %s, %s, %s, %s)",
-					p.Name, p.Validator, ValidatorLuhn, ValidatorMod97, ValidatorABA, ValidatorWIF, ValidatorDEA, ValidatorNPI)
-			}
-		}
-		if err := ValidateTrustedDomains(p.ExemptDomains, fmt.Sprintf("DLP pattern %q exempt_domains", p.Name)); err != nil {
-			return err
-		}
-		// The immutable floor ignores exemptions, so a pattern that reuses a
-		// core name with exempt_domains would document an allowance the scanner
-		// never grants. Refuse it at load and reload instead of shipping a knob
-		// that silently does nothing for that credential class.
-		if len(p.ExemptDomains) > 0 && IsCoreDLPPatternName(p.Name) {
-			return fmt.Errorf("DLP pattern %q is a core safety-floor pattern and cannot set exempt_domains; core credential destinations are controlled only by immutable compiled policy", p.Name)
 		}
 		// Gate on the pattern's OWN compiled audience, matching the warn-action
 		// branch above. exempt_domains never costs a pattern its audience: an
@@ -1726,6 +1734,56 @@ func (c *Config) validateDLPPatternConfig(warnings *[]Warning) error {
 
 	if err := validateCanaryTokens(c); err != nil {
 		return fmt.Errorf("canary_tokens: %w", err)
+	}
+	return nil
+}
+
+// Validate applies the shared DLP pattern constraints to global and agent
+// rules. ExemptDomains is normalized in place.
+func (p DLPPattern) Validate() error {
+	if err := p.ValidateKeywords(); err != nil {
+		return err
+	}
+	if p.Name == "" {
+		return fmt.Errorf("DLP pattern missing name")
+	}
+	if p.Regex == "" {
+		return fmt.Errorf("DLP pattern %q missing regex", p.Name)
+	}
+	if _, err := regexp.Compile(p.Regex); err != nil {
+		return fmt.Errorf("DLP pattern %q has invalid regex: %w", p.Name, err)
+	}
+	if p.Action != "" {
+		if p.Action != ActionWarn {
+			return fmt.Errorf("DLP pattern %q has unsupported action %q; only %q is allowed as a per-pattern action", p.Name, p.Action, ActionWarn)
+		}
+		// YAML cannot carry Compiled. Preserve explicit provider overrides
+		// that replace the same-name detector and lose its audience.
+		provider, knownProvider := builtInAudiencePattern(p.Name)
+		providerOverride := knownProvider && p.Bundle == "" && p.Regex == provider.Regex && p.Validator == provider.Validator
+		if p.Compiled || len(p.CredentialAudienceHosts) > 0 || (!providerOverride && p.canonicalBuiltInDetector()) {
+			return fmt.Errorf("DLP pattern %q is a built-in default and cannot be set to warn mode; built-in patterns always enforce", p.Name)
+		}
+		if IsCoreDLPPatternName(p.Name) {
+			return fmt.Errorf("DLP pattern %q is a core safety-floor pattern and cannot be set to warn mode", p.Name)
+		}
+	}
+	if p.Validator != "" {
+		valid := p.Validator == ValidatorLuhn || p.Validator == ValidatorMod97 || p.Validator == ValidatorABA || p.Validator == ValidatorWIF || p.Validator == ValidatorXprv || p.Validator == ValidatorDEA || p.Validator == ValidatorNPI
+		if !valid {
+			return fmt.Errorf("DLP pattern %q has unknown validator %q (valid: %s, %s, %s, %s, %s, %s, %s)",
+				p.Name, p.Validator, ValidatorLuhn, ValidatorMod97, ValidatorABA, ValidatorWIF, ValidatorXprv, ValidatorDEA, ValidatorNPI)
+		}
+	}
+	if err := ValidateTrustedDomains(p.ExemptDomains, fmt.Sprintf("DLP pattern %q exempt_domains", p.Name)); err != nil {
+		return err
+	}
+	// The immutable floor ignores exemptions, so a pattern that reuses a
+	// core name with exempt_domains would document an allowance the scanner
+	// never grants. Refuse it at load and reload instead of shipping a knob
+	// that silently does nothing for that credential class.
+	if len(p.ExemptDomains) > 0 && IsCoreDLPPatternName(p.Name) {
+		return fmt.Errorf("DLP pattern %q is a core safety-floor pattern and cannot set exempt_domains; core credential destinations are controlled only by immutable compiled policy", p.Name)
 	}
 	return nil
 }
@@ -1803,9 +1861,8 @@ func (c *Config) validateFetchProxy() error {
 		return err
 	}
 
-	// Validate global rate limits are non-negative
-	if c.FetchProxy.Monitoring.MaxReqPerMinute < 0 {
-		return fmt.Errorf("fetch_proxy.monitoring.max_requests_per_minute must be >= 0")
+	if err := c.ValidateRequestLimit(); err != nil {
+		return err
 	}
 	if c.FetchProxy.Monitoring.MaxDataPerMinute < 0 {
 		return fmt.Errorf("fetch_proxy.monitoring.max_data_per_minute must be >= 0")
@@ -2197,6 +2254,21 @@ func validatePathEntropyExclusions(entries []PathEntropyExclusion) error {
 		if err := validateEntropyPathPrefixShape(field, entry.PathPrefix, prefix); err != nil {
 			return err
 		}
+		if entry.GoogleEditorID && !IsGoogleEditorIDRoute(scheme, host, prefix) {
+			return fmt.Errorf("%s.google_editor_id requires a shipped HTTPS Google editor host and path_prefix", field)
+		}
+		if entry.GraphItemID && !IsGraphItemIDRoute(scheme, host, prefix, entry.GraphDriveID) {
+			return fmt.Errorf("%s.graph_item_id requires a shipped HTTPS Microsoft Graph item route with graph_drive_id on drive routes", field)
+		}
+		if entry.GraphDriveID && !IsGraphDriveIDRoute(scheme, host, prefix) {
+			return fmt.Errorf("%s.graph_drive_id requires a shipped HTTPS Microsoft Graph drive host and path_prefix", field)
+		}
+		// A drive route also addresses items. Requiring both flags keeps every
+		// entry for a Graph drive route identical in effect, so entry order
+		// cannot decide whether the item ID is scored.
+		if entry.GraphDriveID && !entry.GraphItemID {
+			return fmt.Errorf("%s.graph_drive_id requires graph_item_id", field)
+		}
 
 		expires := strings.TrimSpace(entry.Expires)
 		if expires != "" {
@@ -2205,7 +2277,7 @@ func validatePathEntropyExclusions(entries []PathEntropyExclusion) error {
 			}
 		}
 
-		key := scheme + "|" + host + "|" + prefix
+		key := fmt.Sprintf("%s|%s|%s|%t|%t|%t", scheme, host, prefix, entry.GoogleEditorID, entry.GraphDriveID, entry.GraphItemID)
 		if _, dup := seen[key]; dup {
 			return fmt.Errorf("%s duplicates an earlier entry for %s%s", field, host, prefix)
 		}
@@ -2437,7 +2509,7 @@ func (c *Config) validateResponseScanning(warnings *[]Warning) error {
 	if c.ResponseScanning.Enabled {
 		switch c.ResponseScanning.Action {
 		case ActionStrip, ActionWarn, ActionBlock, ActionAsk:
-			// valid
+			// valid (legacy ActionAsk deprecation warning is emitted by LegacyAskWarnings)
 		default:
 			return fmt.Errorf("invalid response_scanning action %q: must be strip, warn, block, or ask", c.ResponseScanning.Action)
 		}
@@ -2497,7 +2569,7 @@ func (c *Config) validateResponseScanning(warnings *[]Warning) error {
 	if !c.ResponseScanning.Enabled && len(c.ResponseScanning.ExemptDomains) > 0 {
 		*warnings = append(*warnings, Warning{
 			Field:   "response_scanning.exempt_domains",
-			Message: "configured while response_scanning is disabled — the full-trust streaming bypass is inactive, but immutable core response findings may still be treated as warn-only for matching hosts, and the full-trust bypass activates for ALL responses from these hosts once scanning is enabled",
+			Message: "configured while response_scanning is disabled — the full-trust streaming bypass is inactive, but if the config asks for the built-in wording rules, core findings may still be treated as warn-only for matching hosts, and enabling scanning permits eligible complete forward and TLS-intercepted responses from these hosts to stream unscanned. Event streams and declared SVG stay on separate paths",
 		})
 	}
 	seenMCPServers := make(map[string]struct{}, len(c.ResponseScanning.MCPServers))
@@ -2697,31 +2769,70 @@ func (c *Config) validateMCPDataClassLabels() error {
 	return nil
 }
 
+// validateBuiltInRules checks a section that names an action but no rules. The
+// built-in rules carry no redirect or resolver profile, so they can only warn
+// or block.
+func (p MCPToolPolicy) validateBuiltInRules() error {
+	switch p.Action {
+	case ActionWarn, ActionBlock:
+	default:
+		return fmt.Errorf("invalid mcp_tool_policy action %q without rules: the built-in rules support warn or block; add rules, or set enabled: false to turn the policy off", p.Action)
+	}
+	switch p.OnIncompleteCheck {
+	case "", ActionWarn, ActionBlock:
+		return nil
+	default:
+		return fmt.Errorf("invalid mcp_tool_policy on_incomplete_check %q: must be warn or block", p.OnIncompleteCheck)
+	}
+}
+
+func (c *Config) validateAgentMCPToolPolicies() error {
+	for name, profile := range c.Agents {
+		if profile.MCPToolPolicy == nil {
+			continue
+		}
+		if err := profile.MCPToolPolicy.Validate(c.Defer.Enabled); err != nil {
+			return fmt.Errorf("agents.%s: %w", name, err)
+		}
+	}
+	return nil
+}
+
 func (c *Config) validateMCPToolPolicy() error {
-	// Validate MCP tool policy config
-	if !c.MCPToolPolicy.Enabled {
+	return c.MCPToolPolicy.Validate(c.Defer.Enabled)
+}
+
+// Validate checks the tool policy against the active defer setting.
+func (p MCPToolPolicy) Validate(deferEnabled bool) error {
+	if p.BuiltInRules {
+		return p.validateBuiltInRules()
+	}
+	if !p.Enabled {
 		return nil
 	}
-	if len(c.MCPToolPolicy.Rules) == 0 {
+	if len(p.Rules) == 0 {
 		return fmt.Errorf("mcp_tool_policy is enabled but has no rules; add rules or set enabled: false")
 	}
-	switch c.MCPToolPolicy.Action {
+	if p.Action == "" {
+		p.Action = ActionWarn
+	}
+	switch p.Action {
 	case ActionWarn, ActionBlock, ActionRedirect, ActionDefer:
 		// valid
 	default:
-		return fmt.Errorf("invalid mcp_tool_policy action %q: must be warn, block, redirect, or defer", c.MCPToolPolicy.Action)
+		return fmt.Errorf("invalid mcp_tool_policy action %q: must be warn, block, redirect, or defer", p.Action)
 	}
-	if c.MCPToolPolicy.Action == ActionDefer && !c.Defer.Enabled {
-		return fmt.Errorf("invalid mcp_tool_policy action %q: defer.enabled must be true", c.MCPToolPolicy.Action)
+	if p.Action == ActionDefer && !deferEnabled {
+		return fmt.Errorf("invalid mcp_tool_policy action %q: defer.enabled must be true", p.Action)
 	}
-	switch c.MCPToolPolicy.OnIncompleteCheck {
+	switch p.OnIncompleteCheck {
 	case "", ActionWarn, ActionBlock:
 		// valid; empty means warn
 	default:
-		return fmt.Errorf("invalid mcp_tool_policy on_incomplete_check %q: must be warn or block", c.MCPToolPolicy.OnIncompleteCheck)
+		return fmt.Errorf("invalid mcp_tool_policy on_incomplete_check %q: must be warn or block", p.OnIncompleteCheck)
 	}
 	// Validate redirect profiles.
-	for name, profile := range c.MCPToolPolicy.RedirectProfiles {
+	for name, profile := range p.RedirectProfiles {
 		if len(profile.Exec) == 0 || profile.Exec[0] == "" {
 			return fmt.Errorf("mcp_tool_policy redirect_profile %q has empty exec", name)
 		}
@@ -2729,7 +2840,7 @@ func (c *Config) validateMCPToolPolicy() error {
 			return fmt.Errorf("mcp_tool_policy redirect_profile %q: match_abs_path is true but exec[0] %q is not absolute", name, profile.Exec[0])
 		}
 	}
-	for name, profile := range c.MCPToolPolicy.DeferResolverProfiles {
+	for name, profile := range p.DeferResolverProfiles {
 		if len(profile.Exec) == 0 || profile.Exec[0] == "" {
 			return fmt.Errorf("mcp_tool_policy defer_resolver_profile %q has empty exec", name)
 		}
@@ -2737,7 +2848,7 @@ func (c *Config) validateMCPToolPolicy() error {
 			return fmt.Errorf("mcp_tool_policy defer_resolver_profile %q: match_abs_path is true but exec[0] %q is not absolute", name, profile.Exec[0])
 		}
 	}
-	for i, r := range c.MCPToolPolicy.Rules {
+	for i, r := range p.Rules {
 		if r.Name == "" {
 			return fmt.Errorf("mcp_tool_policy rule %d missing name", i)
 		}
@@ -2776,20 +2887,20 @@ func (c *Config) validateMCPToolPolicy() error {
 			default:
 				return fmt.Errorf("mcp_tool_policy rule %q has invalid action %q: must be warn, block, redirect, or defer", r.Name, r.Action)
 			}
-			if r.Action == ActionDefer && !c.Defer.Enabled {
+			if r.Action == ActionDefer && !deferEnabled {
 				return fmt.Errorf("mcp_tool_policy rule %q has action=defer but defer.enabled is false", r.Name)
 			}
 		}
 		// Redirect rules must reference an existing redirect profile.
 		effectiveAction := r.Action
 		if effectiveAction == "" {
-			effectiveAction = c.MCPToolPolicy.Action
+			effectiveAction = p.Action
 		}
 		if effectiveAction == ActionRedirect {
 			if r.RedirectProfile == "" {
 				return fmt.Errorf("mcp_tool_policy rule %q has action=redirect but no redirect_profile", r.Name)
 			}
-			if _, ok := c.MCPToolPolicy.RedirectProfiles[r.RedirectProfile]; !ok {
+			if _, ok := p.RedirectProfiles[r.RedirectProfile]; !ok {
 				return fmt.Errorf("mcp_tool_policy rule %q references unknown redirect_profile %q", r.Name, r.RedirectProfile)
 			}
 		}
@@ -2802,7 +2913,7 @@ func (c *Config) validateMCPToolPolicy() error {
 				if r.ResolutionPolicy.ResolverProfile == "" {
 					return fmt.Errorf("mcp_tool_policy rule %q uses approval resolution but has no resolution_policy.resolver_profile", r.Name)
 				}
-				if _, ok := c.MCPToolPolicy.DeferResolverProfiles[r.ResolutionPolicy.ResolverProfile]; !ok {
+				if _, ok := p.DeferResolverProfiles[r.ResolutionPolicy.ResolverProfile]; !ok {
 					return fmt.Errorf("mcp_tool_policy rule %q references unknown defer resolver profile %q", r.Name, r.ResolutionPolicy.ResolverProfile)
 				}
 			}
@@ -3399,6 +3510,17 @@ func (c *Config) validateForwardProxy() error {
 	if c.ForwardProxy.SNIRequireTLSEnabled() && !c.ForwardProxy.SNIVerificationEnabled() {
 		return fmt.Errorf("forward_proxy.sni_require_tls requires forward_proxy.sni_verification")
 	}
+	// Also before the enabled gate, for the same launcher reason.
+	seenPorts := make(map[int]struct{}, len(c.ForwardProxy.ConnectPorts))
+	for _, port := range c.ForwardProxy.ConnectPorts {
+		if port < 1 || port > 65535 {
+			return fmt.Errorf("forward_proxy.connect_ports: port %d must be between 1 and 65535", port)
+		}
+		if _, dup := seenPorts[port]; dup {
+			return fmt.Errorf("forward_proxy.connect_ports: duplicate port %d", port)
+		}
+		seenPorts[port] = struct{}{}
+	}
 	if !c.ForwardProxy.Enabled {
 		return nil
 	}
@@ -3935,6 +4057,12 @@ func (c *Config) validateCrossRequestDetection(warnings *[]Warning) error {
 }
 
 func (c *Config) validateTLSInterception() error {
+	if raw := c.TLSInterception.CRLURL; raw != "" && raw != "off" {
+		u, err := url.Parse(raw)
+		if err != nil || u.Scheme != "http" || u.Hostname() == "" || u.User != nil || strings.Contains(raw, "#") || strings.IndexFunc(raw, func(r rune) bool { return r > unicode.MaxASCII }) >= 0 || strings.ContainsAny(raw, "\r\n\t ") {
+			return errors.New("tls_interception.crl_url must be an absolute ASCII http:// URL without credentials or fragment, or off")
+		}
+	}
 	// Validate TLS interception config
 	if err := validateLiteralHostMatchList(
 		"tls_interception.passthrough_domains", c.TLSInterception.PassthroughDomains, true); err != nil {
@@ -4347,6 +4475,8 @@ func credentialAudienceDomainSubset(candidates, audience []string) bool {
 // domain, so it is contained only when its base is the allowed base or a
 // dot-bounded subdomain of it.
 func credentialAudienceDomainContains(allowed, candidate string) bool {
+	allowed = NormalizeHostPattern(allowed)
+	candidate = NormalizeHostPattern(candidate)
 	if !strings.HasPrefix(allowed, "*.") {
 		return allowed == candidate
 	}
@@ -4747,6 +4877,7 @@ var nonOverridableSSRFRanges = func() []*net.IPNet {
 		"169.254.0.0/16",     // IPv4 link-local (contains 169.254.169.254 IMDS)
 		"168.63.129.16/32",   // Azure WireServer metadata
 		"100.100.100.200/32", // Alibaba Cloud ECS metadata
+		"192.0.0.192/32",     // Oracle Compute Classic metadata
 		"fd00:ec2::254/128",  // AWS IMDSv6
 		"fe80::/10",          // IPv6 link-local
 		"224.0.0.0/4",        // IPv4 multicast
@@ -4955,6 +5086,9 @@ func (c *Config) validateAgents() error {
 	// so an unlicensed named profile cannot hide a malformed override until a
 	// license arrives.
 	if err := c.validateAgentSandboxOverrides(time.Now()); err != nil {
+		return err
+	}
+	if err := c.ValidateAgentStrictRequestLimits(); err != nil {
 		return err
 	}
 	// Validate agent profiles (enterprise hook; nil in OSS).
@@ -5405,6 +5539,70 @@ func (c *Config) validateSandbox() error {
 	return nil
 }
 
+// ValidateReceiptV3 checks prerequisites for explicit and directory-selected v3.
+func (c *Config) ValidateReceiptV3() error {
+	fr := c.FlightRecorder
+	if err := validateReceiptV3ToolPolicy("mcp_tool_policy", c.MCPToolPolicy); err != nil {
+		return err
+	}
+	for _, name := range slices.Sorted(maps.Keys(c.Agents)) {
+		if policy := c.Agents[name].MCPToolPolicy; policy != nil {
+			if err := validateReceiptV3ToolPolicy("agents."+name+".mcp_tool_policy", *policy); err != nil {
+				return err
+			}
+		}
+	}
+	switch {
+	case !fr.Enabled || fr.Dir == "" || fr.SigningKeyPath == "":
+		return errors.New("flight_recorder.receipt_format v3 requires flight_recorder.enabled, dir, and signing_key_path")
+	case fr.ReceiptChainCount() > 1:
+		return errors.New("flight_recorder.receipt_format v3 requires at most one flight_recorder.receipt_chains chain")
+	default:
+		return c.validateReceiptV3Evidence()
+	}
+}
+
+func (c *Config) validateReceiptV3Evidence() error {
+	fr := c.FlightRecorder
+	switch {
+	case fr.AnchorConfigured() || c.flightRecorderAnchorHasExplicitSettings():
+		return errors.New("flight_recorder.anchor requires receipt_format: legacy")
+	case fr.EvidenceHealthEnabled() && (fr.EvidenceHealth.Enabled != nil ||
+		c.hasExplicitMappingSettings("flight_recorder", "evidence_health") ||
+		fr.EvidenceSelfAuditIntervalDuration() != DefaultEvidenceHealthSelfAuditInterval ||
+		fr.EvidenceMaxAnchorLagDuration() != DefaultEvidenceHealthMaxAnchorLag):
+		return errors.New("flight_recorder.evidence_health requires receipt_format: legacy")
+	case c.DashboardSnapshot.EnabledWithRecorderDir(fr.Dir) && (c.DashboardSnapshot.Enabled != nil ||
+		c.hasExplicitMappingSettings("dashboard_snapshot") ||
+		c.DashboardSnapshot.Path != "" ||
+		c.DashboardSnapshot.IntervalDuration() != DefaultDashboardSnapshotInterval):
+		return errors.New("dashboard_snapshot requires receipt_format: legacy")
+	default:
+		return nil
+	}
+}
+
+func validateReceiptV3ToolPolicy(path string, policy MCPToolPolicy) error {
+	if err := validateReceiptV3ToolAction(path+".action", policy.Action); err != nil {
+		return err
+	}
+	for i, rule := range policy.Rules {
+		if err := validateReceiptV3ToolAction(fmt.Sprintf("%s.rules[%d].action", path, i), rule.Action); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateReceiptV3ToolAction(path, action string) error {
+	switch action {
+	case ActionRedirect:
+		return fmt.Errorf("%s: receipt_format v3 does not yet support redirect rules; use receipt_format: legacy", path)
+	default:
+		return nil
+	}
+}
+
 func (c *Config) validateFlightRecorder(warnings *[]Warning) error {
 	c.FlightRecorder.PostureSignerPublicKey = nil
 	if len(c.FlightRecorder.ReceiptGroupPriorSignerKeys) > 32 {
@@ -5526,8 +5724,12 @@ func (c *Config) validateFlightRecorder(warnings *[]Warning) error {
 		if len(c.FlightRecorder.EscrowPublicKey) != 64 {
 			return fmt.Errorf("flight_recorder.escrow_public_key must be exactly 64 hex characters")
 		}
-		if _, err := hex.DecodeString(c.FlightRecorder.EscrowPublicKey); err != nil {
+		keyBytes, err := hex.DecodeString(c.FlightRecorder.EscrowPublicKey)
+		if err != nil {
 			return fmt.Errorf("flight_recorder.escrow_public_key must be hex: %w", err)
+		}
+		if err := signing.ValidateX25519PublicKey(keyBytes); err != nil {
+			return fmt.Errorf("flight_recorder.escrow_public_key is invalid: %w", err)
 		}
 	}
 	return nil
@@ -5585,6 +5787,10 @@ func (c *Config) validateFlightRecorderAnchor(warnings *[]Warning) error {
 }
 
 func (c *Config) flightRecorderAnchorHasExplicitSettings() bool {
+	return c.hasExplicitMappingSettings("flight_recorder", "anchor")
+}
+
+func (c *Config) hasExplicitMappingSettings(path ...string) bool {
 	if len(c.rawBytes) == 0 {
 		return false
 	}
@@ -5592,10 +5798,11 @@ func (c *Config) flightRecorderAnchorHasExplicitSettings() bool {
 	if err := yaml.Unmarshal(c.rawBytes, &root); err != nil || len(root.Content) == 0 {
 		return false
 	}
-	doc := root.Content[0]
-	flightRecorderNode := mappingValue(doc, "flight_recorder")
-	anchorNode := mappingValue(flightRecorderNode, "anchor")
-	return anchorNode != nil && anchorNode.Kind == yaml.MappingNode && len(anchorNode.Content) > 0
+	node := root.Content[0]
+	for _, field := range path {
+		node = mappingValue(node, field)
+	}
+	return node != nil && node.Kind == yaml.MappingNode && len(node.Content) > 0
 }
 
 func (c *Config) validateDashboardSnapshot() error {
@@ -6011,6 +6218,20 @@ func (c *Config) validateTaint() error {
 	if err := validateMCPServerNameList(c.Taint.TrustedMCPServers, "taint.trusted_mcp_servers"); err != nil {
 		return err
 	}
+	if err := validateMCPServerNameList(c.Taint.ExternalMCPServers, "taint.external_mcp_servers"); err != nil {
+		return err
+	}
+	if err := validateMCPHTTPEndpoints(c.Taint.MCPHTTPEndpoints); err != nil {
+		return err
+	}
+	if err := validateTaintMCPToolClasses(c.Taint.MCPToolClasses); err != nil {
+		return err
+	}
+	for _, name := range c.Taint.ExternalMCPServers {
+		if c.TaintTrustsMCPServer(name) {
+			return fmt.Errorf("MCP server %q appears in both taint.trusted_mcp_servers and taint.external_mcp_servers", name)
+		}
+	}
 	if err := validatePathGlobs(c.Taint.ProtectedPaths, "taint.protected_paths"); err != nil {
 		return err
 	}
@@ -6018,6 +6239,18 @@ func (c *Config) validateTaint() error {
 		return err
 	}
 	for i, override := range c.Taint.TrustOverrides {
+		if override.AfterHostile {
+			switch {
+			case override.Scope != "action":
+				return fmt.Errorf("taint.trust_overrides[%d].after_hostile requires scope=action", i)
+			case strings.Contains(override.ActionMatch, "*"):
+				return fmt.Errorf("taint.trust_overrides[%d].after_hostile does not allow wildcards in action_match", i)
+			case override.SourceMatch != "":
+				return fmt.Errorf("taint.trust_overrides[%d].after_hostile does not allow source_match", i)
+			case override.HasHTTPBodyConstraints():
+				return fmt.Errorf("taint.trust_overrides[%d].after_hostile cannot be combined with graphql, json_fields, or form_fields body constraints", i)
+			}
+		}
 		if override.Scope == "" {
 			return fmt.Errorf("taint.trust_overrides[%d].scope is required", i)
 		}
@@ -6036,8 +6269,127 @@ func (c *Config) validateTaint() error {
 		if override.ExpiresAt.IsZero() {
 			return fmt.Errorf("taint.trust_overrides[%d].expires_at is required", i)
 		}
+		if err := validateTaintTrustOverrideBodyConstraints(i, override); err != nil {
+			return err
+		}
 	}
 	return nil
+}
+
+func validateTaintMCPToolClasses(classes map[string]string) error {
+	for tool, rawClass := range classes {
+		if tool == "" || strings.TrimSpace(tool) != tool {
+			return fmt.Errorf("taint.mcp_tool_classes key %q must be a non-empty MCP tool name without leading or trailing whitespace", tool)
+		}
+		for _, r := range tool {
+			if r <= 0x20 || r == 0x7f {
+				return fmt.Errorf("taint.mcp_tool_classes key %q contains whitespace or control characters", tool)
+			}
+		}
+		class := strings.ToLower(strings.TrimSpace(rawClass))
+		switch class {
+		case "read", "write", "publish", "exec", "persist":
+		default:
+			return fmt.Errorf("taint.mcp_tool_classes[%q] has invalid class %q: must be read, write, publish, exec, or persist", tool, rawClass)
+		}
+	}
+	return nil
+}
+
+func validateTaintTrustOverrideBodyConstraints(index int, override TaintTrustOverride) error {
+	if !override.HasHTTPBodyConstraints() {
+		return nil
+	}
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(override.ActionMatch)), "mcp:") {
+		return fmt.Errorf("taint.trust_overrides[%d]: HTTP body constraints (graphql/json_fields/form_fields) cannot be used with MCP action_match %q", index, override.ActionMatch)
+	}
+	if override.FormFields != nil {
+		switch {
+		case override.Scope != "action":
+			return fmt.Errorf("taint.trust_overrides[%d].form_fields requires scope=action", index)
+		case strings.TrimSpace(override.ActionMatch) == "":
+			return fmt.Errorf("taint.trust_overrides[%d].form_fields requires a nonblank action_match", index)
+		case override.GraphQL != nil || override.JSONFields != nil:
+			return fmt.Errorf("taint.trust_overrides[%d].form_fields cannot be combined with graphql or json_fields", index)
+		}
+		if err := validateTaintOverrideFieldValues(index, "form_fields", override.FormFields); err != nil {
+			return err
+		}
+		return validateTaintOverrideFormNames(index, override.FormFields)
+	}
+	if override.GraphQL != nil {
+		if len(override.GraphQL.OperationTypes) == 0 {
+			return fmt.Errorf("taint.trust_overrides[%d].graphql.operation_types must not be empty", index)
+		}
+		seenOps := make(map[string]struct{}, len(override.GraphQL.OperationTypes))
+		for j, raw := range override.GraphQL.OperationTypes {
+			op := strings.ToLower(strings.TrimSpace(raw))
+			switch op {
+			case "query", "mutation", "subscription":
+			default:
+				return fmt.Errorf("taint.trust_overrides[%d].graphql.operation_types[%d] %q: must be query, mutation, or subscription", index, j, raw)
+			}
+			if _, dup := seenOps[op]; dup {
+				return fmt.Errorf("taint.trust_overrides[%d].graphql.operation_types[%d] %q duplicates an earlier operation type", index, j, raw)
+			}
+			seenOps[op] = struct{}{}
+		}
+	}
+	return validateTaintOverrideFieldValues(index, "json_fields", override.JSONFields)
+}
+
+func validateTaintOverrideFieldValues(index int, predicate string, fields map[string][]string) error {
+	if fields == nil {
+		return nil
+	}
+	if len(fields) == 0 {
+		return fmt.Errorf("taint.trust_overrides[%d].%s must not be empty", index, predicate)
+	}
+	seenFields := make(map[string]string, len(fields))
+	for field, vals := range fields {
+		trimmed := strings.TrimSpace(field)
+		if trimmed == "" || trimmed != field {
+			return fmt.Errorf("taint.trust_overrides[%d].%s key %q must be non-empty without surrounding whitespace", index, predicate, field)
+		}
+		if predicate == "form_fields" && strings.ContainsFunc(field, unicode.IsControl) {
+			return fmt.Errorf("taint.trust_overrides[%d].%s key %q must not contain control characters", index, predicate, field)
+		}
+		folded := jsonscan.FoldKey(field)
+		if prev, dup := seenFields[folded]; dup {
+			return fmt.Errorf("taint.trust_overrides[%d].%s key %q conflicts case-insensitively with %q", index, predicate, field, prev)
+		}
+		seenFields[folded] = field
+		if len(vals) == 0 {
+			return fmt.Errorf("taint.trust_overrides[%d].%s[%q] must specify at least one allowed value", index, predicate, field)
+		}
+		seenVals := make(map[string]struct{}, len(vals))
+		for j, v := range vals {
+			if v == "" {
+				return fmt.Errorf("taint.trust_overrides[%d].%s[%q][%d] must not be empty", index, predicate, field, j)
+			}
+			if _, dup := seenVals[v]; dup {
+				return fmt.Errorf("taint.trust_overrides[%d].%s[%q][%d] %q duplicates an earlier value", index, predicate, field, j, v)
+			}
+			seenVals[v] = struct{}{}
+		}
+	}
+	return nil
+}
+
+// AllowsActionAfterHostile reports whether an exact, unexpired config override
+// covers the action. Match the action reference literally, including query and
+// case-sensitive operation or path components.
+func (c TaintConfig) AllowsActionAfterHostile(actionRef string, now time.Time) bool {
+	if actionRef == "" {
+		return false
+	}
+	for _, override := range c.TrustOverrides {
+		if override.AfterHostile && !override.HasHTTPBodyConstraints() && override.Scope == "action" && override.SourceMatch == "" &&
+			override.ActionMatch == actionRef && !strings.Contains(override.ActionMatch, "*") && override.ExpiresAt.After(now) {
+			return true
+		}
+	}
+	return false
 }
 
 func validateMCPServerNameList(serverNames []string, label string) error {

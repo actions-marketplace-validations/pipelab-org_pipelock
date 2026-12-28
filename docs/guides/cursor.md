@@ -12,7 +12,11 @@ pipelock cursor install --config "$PWD/pipelock.yaml"
 
 By default this writes to `~/.cursor/hooks.json` (user-level). Pass `--project` to write to `.cursor/hooks.json` in the current directory instead; `--global` and `--project` are mutually exclusive. If `hooks.json` already exists, Pipelock's entries are merged in without disturbing other hooks, and a `.bak` backup is written first. Running install twice is idempotent.
 
+Pipelock sets `"failClosed": true` on its shell, MCP, and file-read hooks. Cursor versions that support this setting block the action when the hook can't start, crashes, is killed, or times out. To upgrade existing entries, rerun install with the original scope and config arguments. Add `--dry-run` first and compare the result with the current hook: if you installed without `--config` and a Pipelock config file has appeared since, install now uses that file instead of the built-in profile. [Cursor's hooks reference](https://cursor.com/docs/agent/hooks) describes `failClosed` and doesn't give a minimum version for it.
+
 Without `--config`, the hook command uses a security-focused default profile (tool policy enabled with several default rules, plus MCP input scanning) that differs from Pipelock's own base defaults, which ship with tool policy disabled. With `--config`, the hook respects every setting in the file, including an explicit `enabled: false` on any feature.
+
+The hook decides each shell command, MCP tool call, and file read before it runs. It does not route Cursor's network traffic through Pipelock. Installing the hook isn't proof that traffic passes through Pipelock; for that, run `pipelock run` and point the client at it, or use `pipelock contain`.
 
 ## What gets scanned
 
@@ -52,6 +56,8 @@ Removal takes the same `--global`/`--project` scoping as install and only remove
 ## Alternative: MCP proxy wrapping
 
 `configs/cursor.yaml` also works with the same manual MCP-proxy wrapping pattern used by [Claude Code](claude-code.md), for operators who would rather route MCP traffic through the proxy directly than rely on the hook.
+
+For a remote server that uses the client's own sign-in, keep the native remote entry and see [remote MCP sign-in](claude-code.md#remote-mcp-servers-that-use-the-clients-own-sign-in).
 
 ## See also
 

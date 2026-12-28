@@ -233,6 +233,13 @@ func TestA2ABodyCancellationAtSuccessiveScanCheckpoints(t *testing.T) {
 
 func TestResponseStreamCancellationAtSuccessiveScanCheckpoints(t *testing.T) {
 	sc := testA2AScanner(t)
+	// The scanner prepares its proof of clean text once it has seen enough of
+	// it, and checks for cancellation at other places from then on. Reach that
+	// point first, so every scan below passes the checkpoints control counted.
+	warm := strings.Repeat("ordinary response text. ", 1<<10)
+	if result := sc.ScanTextForDLP(t.Context(), warm); !result.Clean {
+		t.Fatalf("ordinary text: %+v", result)
+	}
 	for _, kind := range []string{"generic", "a2a", "a2a_metadata_numbers"} {
 		scan := func(ctx context.Context) error {
 			body := "data: {\"text\":\"ordinary response\"}\n\ndata: {\"text\":\"another response\"}\n\n"
@@ -546,7 +553,7 @@ func TestTextDLPIncompleteWrappers(t *testing.T) {
 	}
 	for _, at := range []int{1, 2} {
 		calls := 0
-		_, err := dropSelfMatchingSSETailWithScan(t.Context(), "ordinary text", GenericSSEScanOptions{}, func(context.Context, string) scanner.TextDLPResult {
+		_, err := dropSelfMatchingSSETailWithScan(t.Context(), "ordinary text", func(context.Context, string) scanner.TextDLPResult {
 			calls++
 			if calls == at {
 				return incomplete
@@ -595,7 +602,7 @@ func TestInputTextDLPCancellationIsScanError(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	got := scanSplitSecret(ctx, []byte(`{"a":"ordinary","b":"response"}`), "ordinary response", sc, scanner.TextDLPResult{Clean: true})
+	got, _ := scanSplitSecret(ctx, []byte(`{"a":"ordinary","b":"response"}`), "ordinary response", sc, scanner.TextDLPResult{Clean: true})
 	if got.Clean || got.Err() == nil || len(got.Matches) != 0 {
 		t.Fatalf("split-secret wrapper lost scan failure: %+v", got)
 	}

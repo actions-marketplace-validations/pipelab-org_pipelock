@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -25,6 +26,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/playground"
 	"github.com/luckyPipewrench/pipelock/internal/playground/livechat"
 	"github.com/luckyPipewrench/pipelock/internal/signing"
+	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
 
 const (
@@ -417,7 +419,7 @@ func expectDestroyed(t *testing.T, ch <-chan string) {
 	t.Helper()
 	select {
 	case <-ch:
-	case <-time.After(2 * time.Second):
+	case <-time.After(testwait.Deadline(2 * time.Second)):
 		t.Fatal("timed out waiting for fake VM destroy")
 	}
 }
@@ -990,7 +992,7 @@ func TestServer_EndToEndProxyAndRelease(t *testing.T) {
 		if code == "" || code == brokerTestCode {
 			t.Fatalf("VM code = %q, want fresh code distinct from public invite", code)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(testwait.Deadline(2 * time.Second)):
 		t.Fatal("VM did not receive session create")
 	}
 	env := provider.createdEnv(0)
@@ -1011,7 +1013,7 @@ func TestServer_EndToEndProxyAndRelease(t *testing.T) {
 		if got != "hello" {
 			t.Fatalf("VM message = %q, want hello", got)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(testwait.Deadline(2 * time.Second)):
 		t.Fatal("VM did not receive message")
 	}
 
@@ -1030,12 +1032,12 @@ func TestServer_EndToEndProxyAndRelease(t *testing.T) {
 		if !strings.HasPrefix(line, "data: ") {
 			t.Fatalf("first stream line = %q, want data event", line)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(testwait.Deadline(2 * time.Second)):
 		t.Fatal("stream event was buffered until close")
 	}
 	select {
 	case <-vm.streamStarted:
-	case <-time.After(2 * time.Second):
+	case <-time.After(testwait.Deadline(2 * time.Second)):
 		t.Fatal("VM stream did not start")
 	}
 	close(vm.streamRelease)
@@ -1282,7 +1284,7 @@ func TestServer_TokenIsolation(t *testing.T) {
 		if got != "for A only" {
 			t.Fatalf("VM A got %q", got)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(testwait.Deadline(2 * time.Second)):
 		t.Fatal("VM A did not receive its token-routed message")
 	}
 	select {
@@ -1540,14 +1542,25 @@ func TestServer_RejectsURLShapedMachinePrivateIP(t *testing.T) {
 
 func TestServer_ReaperReleasesExpiredLease(t *testing.T) {
 	vm := newFakeVM(t, "reap-token")
-	vm.expiresAt = time.Now().Add(100 * time.Millisecond).UTC()
 	destroyed := make(chan string, 1)
 	provider := &serverFakeProvider{targets: []string{vm.targetHost(t)}, destroyedCh: destroyed}
 	srv, ts := newBrokerTestServer(t, provider, ServerConfig{ReapInterval: 10 * time.Millisecond})
-	status, _ := postBrokerSession(t, ts)
+	status, session := postBrokerSession(t, ts)
 	if status != http.StatusOK {
 		t.Fatalf("session status = %d, want 200", status)
 	}
+
+	// Expire the registered lease after session startup has finished.
+	srv.mu.Lock()
+	binding := srv.tokens[session.Token]
+	if binding != nil {
+		binding.deadline = time.Time{}
+	}
+	srv.mu.Unlock()
+	if binding == nil {
+		t.Fatal("started session has no registered lease")
+	}
+
 	expectDestroyed(t, destroyed)
 	if got := srv.cfg.Leases.ActiveLeases(); got != 0 {
 		t.Fatalf("active leases after reaper = %d, want 0", got)
@@ -1687,7 +1700,7 @@ func TestServer_CreateVMSession_HTTPErrorNotRetried(t *testing.T) {
 	}
 	select {
 	case <-destroyed:
-	case <-time.After(2 * time.Second):
+	case <-time.After(testwait.Deadline(2 * time.Second)):
 		t.Fatal("VM was not destroyed after a failed session create (must fail closed)")
 	}
 }
@@ -1716,7 +1729,7 @@ func TestServer_CreateVMSession_ReadyTimeoutFailsClosed(t *testing.T) {
 	}
 	select {
 	case <-destroyed:
-	case <-time.After(2 * time.Second):
+	case <-time.After(testwait.Deadline(2 * time.Second)):
 		t.Fatal("VM was not destroyed after readiness timeout (must fail closed)")
 	}
 }
@@ -2178,7 +2191,7 @@ func TestServer_BundleSlowDownloadDoesNotHoldKitBuildSlot(t *testing.T) {
 	}()
 	select {
 	case <-entered:
-	case <-time.After(3 * time.Second):
+	case <-time.After(testwait.Deadline(3 * time.Second)):
 		t.Fatal("first kit did not reach its blocked response write")
 	}
 
@@ -2194,7 +2207,7 @@ func TestServer_BundleSlowDownloadDoesNotHoldKitBuildSlot(t *testing.T) {
 		if got != http.StatusOK {
 			t.Fatalf("second kit status = %d, want 200", got)
 		}
-	case <-time.After(3 * time.Second):
+	case <-time.After(testwait.Deadline(3 * time.Second)):
 		t.Fatal("second kit build waited for first client's blocked response write")
 	}
 }
@@ -2244,12 +2257,12 @@ func TestServer_BundleKitBuildQueueIsBounded(t *testing.T) {
 	go func() { firstDone <- request() }()
 	select {
 	case <-started:
-	case <-time.After(3 * time.Second):
+	case <-time.After(testwait.Deadline(3 * time.Second)):
 		t.Fatal("first kit build did not start")
 	}
 	secondDone := make(chan int, 1)
 	go func() { secondDone <- request() }()
-	deadline := time.After(3 * time.Second)
+	deadline := time.After(testwait.Deadline(3 * time.Second))
 	ticker := time.NewTicker(time.Millisecond)
 	defer ticker.Stop()
 	for len(srv.kitBuildQueue) != 2 {
@@ -2311,7 +2324,7 @@ func TestServer_BundleCanceledBuildReleasesSlot(t *testing.T) {
 	}()
 	select {
 	case <-started:
-	case <-time.After(3 * time.Second):
+	case <-time.After(testwait.Deadline(3 * time.Second)):
 		t.Fatal("first kit build did not start")
 	}
 	cancel()
@@ -2320,7 +2333,7 @@ func TestServer_BundleCanceledBuildReleasesSlot(t *testing.T) {
 		if rec.Code != 0 || rec.Body.Len() != 0 {
 			t.Fatalf("canceled kit build wrote response: status=%d body=%q", rec.Code, rec.Body.String())
 		}
-	case <-time.After(3 * time.Second):
+	case <-time.After(testwait.Deadline(3 * time.Second)):
 		t.Fatal("canceled kit build did not finish")
 	}
 	if len(srv.kitBuildSlots) != 0 || len(srv.kitBuildQueue) != 0 {
@@ -2362,7 +2375,7 @@ func TestServer_BundleCanceledWaitReleasesQueuePermit(t *testing.T) {
 		srv.Handler().ServeHTTP(rec, req)
 		done <- rec
 	}()
-	deadline := time.After(3 * time.Second)
+	deadline := time.After(testwait.Deadline(3 * time.Second))
 	tick := time.NewTicker(time.Millisecond)
 	defer tick.Stop()
 	for len(srv.kitBuildQueue) != 1 {
@@ -2378,7 +2391,7 @@ func TestServer_BundleCanceledWaitReleasesQueuePermit(t *testing.T) {
 		if rec.Code != 0 || rec.Body.Len() != 0 {
 			t.Fatalf("canceled kit waiter wrote response: status=%d body=%q", rec.Code, rec.Body.String())
 		}
-	case <-time.After(3 * time.Second):
+	case <-time.After(testwait.Deadline(3 * time.Second)):
 		t.Fatal("canceled kit waiter did not finish")
 	}
 	if len(srv.kitBuildQueue) != 0 {
@@ -2563,14 +2576,14 @@ func TestServer_BundleConcurrentRawRetryReleasesVM(t *testing.T) {
 	}()
 	select {
 	case <-vm.bundleHeld:
-	case <-time.After(3 * time.Second):
+	case <-time.After(testwait.Deadline(3 * time.Second)):
 		t.Fatal("kit fetch did not reach VM")
 	}
 	rawDone := make(chan requestResult, 1)
 	go func() {
 		rawDone <- request(bundleURL)
 	}()
-	deadline := time.After(3 * time.Second)
+	deadline := time.After(testwait.Deadline(3 * time.Second))
 	tick := time.NewTicker(time.Millisecond)
 	defer tick.Stop()
 	for {
@@ -2596,7 +2609,7 @@ func TestServer_BundleConcurrentRawRetryReleasesVM(t *testing.T) {
 			if got.status != http.StatusOK {
 				t.Fatalf("%s status = %d, want 200", name, got.status)
 			}
-		case <-time.After(3 * time.Second):
+		case <-time.After(testwait.Deadline(3 * time.Second)):
 			t.Fatalf("%s request did not finish", name)
 		}
 	}
@@ -2681,7 +2694,7 @@ func TestServer_BundleConcurrentVariantsHoldVMUntilAllDone(t *testing.T) {
 	// Wait until the kit fetch has actually reached the VM (in-flight).
 	select {
 	case <-vm.bundleHeld:
-	case <-time.After(2 * time.Second):
+	case <-time.After(testwait.Deadline(2 * time.Second)):
 		t.Fatal("kit fetch never reached the VM")
 	}
 
@@ -2780,7 +2793,7 @@ func TestServer_BundleConcurrentIdenticalCoalesced(t *testing.T) {
 	go func() { r1 <- run() }() // leader: blocks at the VM, holding the fetch lock
 	select {
 	case <-vm.bundleHeld:
-	case <-time.After(2 * time.Second):
+	case <-time.After(testwait.Deadline(2 * time.Second)):
 		t.Fatal("first kit fetch never reached the VM")
 	}
 	go func() { r2 <- run() }() // follower: blocks on the per-variant fetch lock
@@ -2796,6 +2809,207 @@ func TestServer_BundleConcurrentIdenticalCoalesced(t *testing.T) {
 	// The kit and raw bundle were fetched once each. The follower read cache.
 	if got := vm.bundleHits.Load(); got != 2 {
 		t.Fatalf("VM bundle hits = %d, want 2 (coalesced)", got)
+	}
+}
+
+// checkBundleResponse requires the exact body of a successful download, so an
+// error appended after the bundle fails. Error bodies only need to contain want.
+func checkBundleResponse(t *testing.T, rec *httptest.ResponseRecorder, status int, want string) {
+	t.Helper()
+	got := rec.Body.String()
+	matched := got == want
+	if status != http.StatusOK {
+		matched = strings.Contains(got, want)
+	}
+	if rec.Code != status || !matched {
+		t.Fatalf("status = %d body = %q, want %d and %q", rec.Code, got, status, want)
+	}
+}
+
+// A download can miss the cache, then find the session gone because a concurrent
+// download cached the artifact and released the session in between. It must get
+// the cached artifact, not "session not found".
+func TestServer_BundleServedWhenConcurrentDownloadReleasesSession(t *testing.T) {
+	const raw = "raw-bundle"
+	for _, tc := range []struct {
+		name, query, want string
+		cache             bool
+		status            int
+	}{
+		{"same artifact", "", raw, true, http.StatusOK},
+		{"kit built from the cached bundle", "&os=linux", "kit-linux-" + raw, true, http.StatusOK},
+		{"nothing cached", "", "session not found", false, http.StatusNotFound},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			vm := newFakeVM(t, "race-token")
+			srv, ts := newBrokerTestServer(t, &serverFakeProvider{targets: []string{vm.targetHost(t)}}, ServerConfig{})
+			status, session := postBrokerSession(t, ts)
+			if status != http.StatusOK {
+				t.Fatalf("session status = %d, want 200", status)
+			}
+			target := livechat.RouteBundle + "?token=" + url.QueryEscape(session.Token) + tc.query
+			rec := httptest.NewRecorder()
+			done := make(chan struct{})
+
+			// Hold the session lock so the request stops at its session lookup,
+			// after the cache miss. Then do what the other download does.
+			srv.mu.Lock()
+			unlock := sync.OnceFunc(srv.mu.Unlock)
+			defer unlock()
+			go func() {
+				defer close(done)
+				srv.handleBundle(rec, httptest.NewRequestWithContext(context.Background(), http.MethodGet, target, nil))
+			}()
+			stack := make([]byte, 1<<20)
+			blocked := func() bool {
+				return strings.Contains(string(stack[:runtime.Stack(stack, true)]), "(*Server).lookupToken(")
+			}
+			testwait.For(t, 5*time.Second, blocked, "the request to reach its session lookup")
+			if tc.cache {
+				srv.bundleCache.put(artifactCacheKey{token: session.Token}, &artifactCacheEntry{body: []byte(raw), insertedAt: time.Now()})
+			}
+			binding := srv.tokens[session.Token]
+			delete(srv.tokens, session.Token)
+			unlock()
+			<-done
+			srv.cfg.Leases.Release(context.Background(), binding.sessionKey)
+
+			checkBundleResponse(t, rec, tc.status, tc.want)
+		})
+	}
+}
+
+// A kit download can find its session, then lose the VM to a raw download that
+// cached the bundle and released it. The kit must come from the cached bundle.
+func TestServer_BundleKitServedWhenVMReleasedAfterLookup(t *testing.T) {
+	for _, tc := range []struct {
+		name, want     string
+		cache, release bool
+		status         int
+	}{
+		{"released with raw bundle cached", "kit-linux-raw-bundle", true, true, http.StatusOK},
+		{"released with nothing cached", "session proxy unavailable", false, true, http.StatusBadGateway},
+		{"live lease with raw bundle cached", "session proxy unavailable", true, false, http.StatusBadGateway},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			vm := newFakeVM(t, "late-release-token")
+			srv, ts := newBrokerTestServer(t, &serverFakeProvider{targets: []string{vm.targetHost(t)}}, ServerConfig{})
+			status, session := postBrokerSession(t, ts)
+			if status != http.StatusOK {
+				t.Fatalf("session status = %d, want 200", status)
+			}
+			target := livechat.RouteBundle + "?token=" + url.QueryEscape(session.Token) + "&os=linux"
+			rec := httptest.NewRecorder()
+			done := make(chan struct{})
+
+			// Hold the fetch lock so the request stops after its session lookup.
+			key := artifactCacheKey{token: session.Token}
+			fm := srv.bundleFetchLock(key)
+			unlock := sync.OnceFunc(func() { srv.bundleFetchUnlock(key, fm) })
+			defer unlock()
+			go func() {
+				defer close(done)
+				srv.handleBundle(rec, httptest.NewRequestWithContext(context.Background(), http.MethodGet, target, nil))
+			}()
+			entered := func() bool {
+				srv.mu.Lock()
+				defer srv.mu.Unlock()
+				return srv.bundleInflight[session.Token] == 1
+			}
+			testwait.For(t, 5*time.Second, entered, "the request to pass its session lookup")
+			if tc.cache {
+				srv.bundleCache.put(key, &artifactCacheEntry{body: []byte("raw-bundle"), insertedAt: time.Now()})
+			}
+			if tc.release {
+				// Leave the endpoint reachable to detect any stale fetch.
+				srv.releaseToken(t.Context(), session.Token)
+			} else {
+				// A sibling sealed the raw artifact while this request was in flight.
+				srv.bundleSeal(session.Token)
+				vm.server.Close()
+			}
+			unlock()
+			select {
+			case <-done:
+			case <-time.After(testwait.Deadline(5 * time.Second)):
+				t.Fatal("bundle handler did not finish")
+			}
+			if tc.release && vm.bundleHits.Load() != 0 {
+				t.Error("contacted the VM after session release")
+			}
+			if !tc.release && srv.cfg.Leases.ActiveLeases() != 1 {
+				t.Error("failed fetch did not retain the live lease for retry")
+			}
+
+			checkBundleResponse(t, rec, tc.status, tc.want)
+		})
+	}
+}
+
+func TestServer_BundleKitReleasedDuringFetch(t *testing.T) {
+	const token = "release-during-fetch"
+	for _, tc := range []struct {
+		name, want         string
+		interrupted, cache bool
+		status             int
+	}{
+		{"fetch interrupted with raw bundle cached", "kit-linux-raw-bundle", true, true, http.StatusOK},
+		{"fetch interrupted with nothing cached", "session proxy unavailable", true, false, http.StatusBadGateway},
+		{"fetch finished with nothing cached", "kit-linux-" + token, false, false, http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			vm := newFakeVM(t, token)
+			// A fresh connection prevents the transport from retrying the interrupted
+			// GET on a second connection after reusing the session creation socket.
+			vm.server.Config.SetKeepAlivesEnabled(false)
+			vm.bundleHoldOS = "linux"
+			vm.bundleHold = make(chan struct{})
+			vm.bundleHeld = make(chan struct{}, 1)
+			finishFetch := sync.OnceFunc(func() { close(vm.bundleHold) })
+			srv, ts := newBrokerTestServer(t, &serverFakeProvider{targets: []string{vm.targetHost(t)}}, ServerConfig{})
+			status, session := postBrokerSession(t, ts)
+			if status != http.StatusOK {
+				t.Fatalf("session status = %d, want 200", status)
+			}
+			defer finishFetch()
+			target := livechat.RouteBundle + "?token=" + url.QueryEscape(session.Token) + "&os=linux"
+			rec := httptest.NewRecorder()
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				srv.handleBundle(rec, httptest.NewRequestWithContext(context.Background(), http.MethodGet, target, nil))
+			}()
+			select {
+			case <-vm.bundleHeld:
+			case <-time.After(testwait.Deadline(5 * time.Second)):
+				t.Fatal("kit fetch did not start")
+			}
+			if tc.cache {
+				srv.bundleCache.put(artifactCacheKey{token: session.Token}, &artifactCacheEntry{body: []byte("raw-bundle"), insertedAt: time.Now()})
+			}
+			srv.releaseToken(t.Context(), session.Token)
+			if tc.interrupted {
+				vm.server.CloseClientConnections()
+			} else {
+				finishFetch()
+			}
+			select {
+			case <-done:
+			case <-time.After(testwait.Deadline(5 * time.Second)):
+				t.Fatal("kit download did not finish")
+			}
+			checkBundleResponse(t, rec, tc.status, tc.want)
+			// The VM stays reachable, so a raw request after release would count.
+			if got := vm.bundleHits.Load(); got != 1 {
+				t.Fatalf("VM bundle requests = %d, want only the kit fetch", got)
+			}
+			srv.mu.Lock()
+			locks, inflight := len(srv.fetchMu), len(srv.bundleInflight)
+			srv.mu.Unlock()
+			if locks != 0 || inflight != 0 {
+				t.Fatalf("after the download: fetch locks = %d, in-flight entries = %d, want none", locks, inflight)
+			}
+		})
 	}
 }
 

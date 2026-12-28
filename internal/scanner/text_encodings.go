@@ -4,11 +4,89 @@
 package scanner
 
 import (
+	"encoding/base64"
+	"encoding/binary"
 	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
 )
+
+type decoderClass uint8
+
+const (
+	decoderHex decoderClass = 1 << iota
+	decoderBase64
+	decoderBase32
+	decoderAll = decoderHex | decoderBase64 | decoderBase32
+)
+
+var decoderAlphabetClasses = func() (classes [256]decoderClass) {
+	// The raw and liberal decoders use the same RFC 4648 alphabets as
+	// encoded reassembly. Padding and separators do not contribute data.
+	codecClasses := [5]decoderClass{decoderHex, decoderBase64, decoderBase64, decoderBase32, decoderBase32}
+	for id, codec := range reassemblyCodecs {
+		for b, value := range codec.values {
+			if value >= 0 {
+				classes[b] |= codecClasses[id]
+			}
+		}
+	}
+	return classes
+}()
+
+// Adding 0x80 - '!' to each low seven bits sets its high bit for
+// values >= '!'. Remove the original non-ASCII lanes. A zero mask leaves
+// only controls, spaces and non-ASCII bytes, outside all five alphabets.
+// The masked operands cannot carry across byte boundaries.
+func noAlphabetBytes(word uint64) bool {
+	const low = 0x7f7f7f7f7f7f7f7f
+	const bias = 0x5f5f5f5f5f5f5f5f
+	const high = 0x8080808080808080
+	return ((word&low)+bias)&^word&high == 0
+}
+
+// decoderClasses identifies families that could yield a nonempty decode.
+// All binary variants need two data symbols to emit even one byte. Their
+// carrier transforms remove bytes, change ASCII case or translate equivalent
+// alphabet symbols. None creates a data symbol from outside its family.
+func decoderClasses(text string) decoderClass {
+	var seen, enough decoderClass
+	for i := 0; i < len(text); i++ {
+		if len(text)-i >= 8 && (text[i] >= 128 || text[i] <= ' ') && noAlphabetBytes(binary.LittleEndian.Uint64([]byte(text[i:i+8]))) {
+			i += 7
+			continue
+		}
+		classes := decoderAlphabetClasses[text[i]]
+		enough |= seen & classes
+		if enough == decoderAll {
+			break
+		}
+		seen |= classes
+	}
+	return enough
+}
+
+func isBase64DataByte(b byte) bool {
+	return decoderAlphabetClasses[b]&decoderBase64 != 0
+}
+
+// base64DecodeScratchLen covers every decode attempted by decodeEncodingsModeInto.
+// The unmodified and mixed-alphabet inputs cannot decode beyond a byte outside
+// the union of the RFC 4648 section 4/5 alphabets (CR/LF are ignored by Go's
+// decoder). Include a full quantum at that boundary for partial-output writes.
+// Normalized variants cannot exceed normalizeEncodedToken's existing carrier
+// bound. This only sizes output storage; the decoder still receives all input.
+func base64DecodeScratchLen(text string) int {
+	for i := 0; i < len(text); i++ {
+		c := text[i]
+		if isBase64DataByte(c) || c == '=' || c == '\r' || c == '\n' {
+			continue
+		}
+		return base64.RawStdEncoding.DecodedLen(min(len(text), max(maxReassembledTokenLen, i+4)))
+	}
+	return base64.RawStdEncoding.DecodedLen(len(text))
+}
 
 type encodingSourceRange struct {
 	start, end int
@@ -26,6 +104,115 @@ func canonicalMixedBase64(s string) string {
 
 var mixedBase64Symbols = strings.NewReplacer("-", "+", "_", "/")
 
+// appendMixedBase64Views keeps the raw view before the separator-stripped
+// view, as for the other alphabets. Failed complete decodes need no copy of
+// their whole input. Prefix recovery still uses the original full carrier.
+func appendMixedBase64Views(out []decodedResult, text string, scratch []byte, minimum int, probe *knownPrefixProbe) []decodedResult {
+	return (*preparedTokens)(nil).appendMixedBase64(out, text, scratch, minimum, probe)
+}
+
+func (p *preparedTokens) appendMixedBase64(out []decodedResult, text string, scratch []byte, minimum int, probe *knownPrefixProbe) []decodedResult {
+	if !strings.ContainsAny(text, "+/") || !strings.ContainsAny(text, "-_") {
+		return out
+	}
+	if minimum > 0 || mixedBase64AlphabetPossible(text) {
+		// Both symbol families were found in the whole text above, so every
+		// '-' and '_' is canonicalized. Prefix recovery needs only the bytes
+		// the decoder can consume; the alphabet map is bytewise, so mapping
+		// that prefix gives the prefix of the mapped text.
+		raw := text
+		if minimum > 0 {
+			raw = text[:mixedBase64DecodeEnd(text)]
+		}
+		mixed := mixedBase64Symbols.Replace(raw)
+		for _, decoded := range decodeBase64PaddingVariantsProbed(mixed, base64.StdEncoding, base64.RawStdEncoding, scratch, minimum, probe) {
+			out = appendBase64View(out, decoded)
+		}
+	} else if probe != nil && !probe.possible && len(text)*6/8 >= probe.minimum {
+		probe.noteRecovery(mixedBase64Symbols.Replace(text[:mixedBase64DecodeEnd(text)]), encodedTokenBase64Std, 6)
+	}
+	if normalized := p.token(text, mixedToken); normalized != "" {
+		for _, decoded := range decodeBase64PaddingVariantsProbed(normalized, base64.StdEncoding, base64.RawStdEncoding, scratch, minimum, probe) {
+			out = appendBase64View(out, decoded)
+		}
+	}
+	return out
+}
+
+// RFC 4648 sections 4 and 5 give these symbols the same sextet values.
+func mixedBase64Byte(c byte) byte {
+	switch c {
+	case '-':
+		return '+'
+	case '_':
+		return '/'
+	default:
+		return c
+	}
+}
+
+// Go's complete decoder accepts only its alphabet, padding and CR/LF. A byte
+// outside their union cannot be repaired by alphabet canonicalization.
+func mixedBase64AlphabetPossible(text string) bool {
+	for i := range len(text) {
+		c := text[i]
+		if c != '\r' && c != '\n' && !encodedTokenBytes[encodedTokenBase64Std][mixedBase64Byte(c)] {
+			return false
+		}
+	}
+	return true
+}
+
+// mixedBase64DecodeEnd returns how much of text Go's standard base64 decoders
+// can consume once '-' and '_' are mapped to '+' and '/'. They ignore CR and LF,
+// accept the alphabet, and stop with an error at the first other byte, having
+// written exactly the groups before it. That byte is included so the error and
+// its offset are unchanged. Padding ('=') makes them inspect what follows, so
+// the whole text is used.
+func mixedBase64DecodeEnd(text string) int {
+	for i := range len(text) {
+		c := text[i]
+		if c == '\r' || c == '\n' {
+			continue
+		}
+		if c == '=' {
+			return len(text)
+		}
+		if !encodedTokenBytes[encodedTokenBase64Std][mixedBase64Byte(c)] {
+			return i + 1
+		}
+	}
+	return len(text)
+}
+
+// normalizeMixedBase64Token is normalizeEncodedToken of the canonicalized
+// carrier, under the same bound, without first copying rejected whole inputs.
+func normalizeMixedBase64Token(text string) string {
+	kept, firstSeparator := 0, -1
+	for i := range len(text) {
+		if encodedTokenBytes[encodedTokenBase64Std][mixedBase64Byte(text[i])] {
+			kept++
+			if kept > maxReassembledTokenLen {
+				return ""
+			}
+		} else if firstSeparator < 0 {
+			firstSeparator = i
+		}
+	}
+	if firstSeparator < 0 || kept < 4 {
+		return ""
+	}
+	var out strings.Builder
+	out.Grow(kept)
+	for i := range len(text) {
+		c := mixedBase64Byte(text[i])
+		if encodedTokenBytes[encodedTokenBase64Std][c] {
+			out.WriteByte(c)
+		}
+	}
+	return out.String()
+}
+
 func hasTextEncoding(s string) bool {
 	return hasQuotedPrintable(s) || hasCharacterCodeRun(s)
 }
@@ -36,6 +223,10 @@ func hasTextEncoding(s string) bool {
 // section 6); prefixed integers use ECMA-262 section 12.9.3. Reuse those
 // parsers so malformed fields break the same runs here and in the decoder.
 func hasCharacterCodeRun(s string) bool {
+	return hasCharacterCodeRunPrepared(s, nil, false)
+}
+
+func hasCharacterCodeRunPrepared(s string, runs []uniformByteGlueRun, ready bool) bool {
 	if !hasMinimumASCIIDigits(s, minDecimalCodeRun) {
 		return false
 	}
@@ -44,7 +235,7 @@ func hasCharacterCodeRun(s string) bool {
 	// whose decoded bytes are printable text opens this pass. A dotted list
 	// of small integers decodes to control bytes; isPrintableText already
 	// refuses that, and scanning it would decode the whole carrier.
-	if hasUniformByteGlueRun(s) {
+	if len(runs) != 0 || !ready && hasUniformByteGlueRun(s) {
 		return true
 	}
 	// A run needs at least this many fields, regardless of their values.
@@ -55,32 +246,57 @@ func hasCharacterCodeRun(s string) bool {
 	}
 	var counts [3]int
 	for i := 0; i < len(s); {
-		r, size := rune(s[i]), 1
-		if r >= utf8.RuneSelf {
-			r, size = utf8.DecodeRuneInString(s[i:])
-		}
-		if characterCodeSeparatorFast(r) {
-			i += size
-			continue
+		// Before a run, unrelated fields only reset already-zero counts.
+		// Once a run has started, consume every following field in order.
+		if counts == [3]int{} {
+			i = nextCharacterCodeField(s, i)
+			if i == len(s) {
+				break
+			}
+		} else {
+			for i < len(s) {
+				b := s[i]
+				if b < utf8.RuneSelf {
+					if !asciiCharacterCodeSeparators[b] {
+						break
+					}
+					i++
+					continue
+				}
+				r, size := utf8.DecodeRuneInString(s[i:])
+				if !characterCodeSeparatorFast(r) {
+					break
+				}
+				i += size
+			}
+			if i == len(s) {
+				break
+			}
 		}
 		start := i
-		i += size
+		first := s[i]
+		if !characterCodeFirst[first] {
+			counts = [3]int{}
+			i++
+			continue
+		}
+		i++
 		for i < len(s) {
-			r, size = rune(s[i]), 1
-			if r >= utf8.RuneSelf {
-				r, size = utf8.DecodeRuneInString(s[i:])
+			b := s[i]
+			if b < utf8.RuneSelf {
+				if asciiCharacterCodeSeparators[b] {
+					break
+				}
+				i++
+				continue
 			}
+			r, n := utf8.DecodeRuneInString(s[i:])
 			if characterCodeSeparatorFast(r) {
 				break
 			}
-			i += size
+			i += n
 		}
 		field := s[start:i]
-		first := field[0]
-		if (first < '0' || first > '9') && first != '+' && first != '-' && first != '.' {
-			counts = [3]int{}
-			continue
-		}
 		for kind := range counts {
 			var ok bool
 			switch kind {
@@ -104,12 +320,64 @@ func hasCharacterCodeRun(s string) bool {
 	return false
 }
 
+var characterCodeFirst = func() (out [256]bool) {
+	for _, b := range []byte("0123456789+-.") {
+		out[b] = true
+	}
+	return
+}()
+
+// Only seek between runs. Each eligible field starts with an ASCII
+// digit, sign or dot, which cannot occur inside a UTF-8 encoding.
+// The preceding rune must satisfy the original separator predicate.
+// DecodeLastRuneInString also handles malformed input as RuneError.
+func nextCharacterCodeField(s string, i int) int {
+	for ; i < len(s); i++ {
+		if !characterCodeFirst[s[i]] {
+			continue
+		}
+		if i == 0 {
+			return i
+		}
+		prev := s[i-1]
+		if prev < utf8.RuneSelf {
+			if asciiCharacterCodeSeparators[prev] {
+				return i
+			}
+			continue
+		}
+		r, _ := utf8.DecodeLastRuneInString(s[:i])
+		if characterCodeSeparatorFast(r) {
+			return i
+		}
+	}
+	return len(s)
+}
+
 func hasMinimumCharacterCodeFields(s string) bool {
 	fields := 0
-	for range strings.FieldsFuncSeq(s, characterCodeSeparatorFast) {
-		fields++
-		if fields >= minDecimalCodeRun {
-			return true
+	inField := false
+	for i := 0; i < len(s); {
+		b := s[i]
+		var sep bool
+		if b < utf8.RuneSelf {
+			sep = asciiCharacterCodeSeparators[b]
+			i++
+		} else {
+			r, size := utf8.DecodeRuneInString(s[i:])
+			sep = characterCodeSeparatorFast(r)
+			i += size
+		}
+		if sep {
+			inField = false
+			continue
+		}
+		if !inField {
+			inField = true
+			fields++
+			if fields >= minDecimalCodeRun {
+				return true
+			}
 		}
 	}
 	return false
@@ -134,19 +402,26 @@ func textEncodingViews(s string) []textEncodingView { return textEncodingViewsMo
 // A stitched binary-fragment view retains the original whole-carrier admission.
 // Damaged-carrier recovery belongs to retained source runs and real codec output.
 func textEncodingViewsMode(s string, recoverQP bool) []textEncodingView {
+	return textEncodingViewsOf(s, recoverQP, nil)
+}
+
+// textEncodingViewsOf reads what lines, the passages of s, already know. It is
+// nil when nothing is known.
+func textEncodingViewsOf(s string, recoverQP bool, lines *decodedLines) []textEncodingView {
 	var out []textEncodingView
 
 	// One view per run. Joining runs with a newline would make keyword offsets
 	// fail closed for every run in the carrier, including a run that decoded
 	// on its own.
-	for _, run := range uniformByteGlueRuns(s) {
+	runs := lines.glueRuns(s)
+	for _, run := range runs {
 		out = append(out, textEncodingView{
 			decodedResult: decodedResult{text: run.text, encoding: encodingDecimal},
 			sourceRange:   encodingSourceRange{start: run.start, end: run.end},
 		})
 	}
-	if hasCharacterCodeRun(s) {
-		if decoded, _ := decodeCharacterCodes(s, characterCodeSeparatorFast, parseDecimalCharacterCode, false); decoded != "" && decoded != s {
+	if lines.hasCharacterCodes(s, runs) {
+		if decoded := lines.characterCodes(s, encodingDecimal); decoded != "" && decoded != s {
 			out = append(out, textEncodingView{decodedResult{text: decoded, encoding: encodingDecimal}, encodingSourceRange{0, len(s)}})
 		}
 		for _, encoding := range []string{encodingOctal, encodingBinary} {
@@ -157,7 +432,7 @@ func textEncodingViewsMode(s string, recoverQP bool) []textEncodingView {
 			if !strings.Contains(s, prefix) && !strings.Contains(s, upperPrefix) {
 				continue
 			}
-			if decoded, _ := decodePrefixedCharacterCodes(s, encoding, false); decoded != "" && decoded != s {
+			if decoded := lines.characterCodes(s, encoding); decoded != "" && decoded != s {
 				out = append(out, textEncodingView{decodedResult{text: decoded, encoding: encoding}, encodingSourceRange{0, len(s)}})
 			}
 		}
@@ -165,12 +440,17 @@ func textEncodingViewsMode(s string, recoverQP bool) []textEncodingView {
 	// RFC 2045 section 6.7 permits binary octets inside a valid carrier.
 	// Otherwise, retain the existing printable-text admission and recover
 	// embedded text runs independently of malformed or non-text padding.
+	// decodeQuotedPrintable returns s verbatim without a valid escape or soft
+	// line break. Avoid a UTF-8 prepass when the input has no RFC 2045 markers.
+	if !lines.hasQuotedPrintable(s) {
+		return out
+	}
 	if (recoverQP && hasQuotedPrintableSourceRun(s)) || (!recoverQP && utf8.ValidString(s)) {
-		if decoded, _ := decodeQuotedPrintable(s, false); decoded != s && decoded != "" {
-			if utf8.ValidString(s) && (isPrintableText([]byte(decoded)) || hasQuotedPrintableCarrier(s)) {
+		if decoded, _ := lines.decode(passageQuoted, s); decoded != s && decoded != "" {
+			if lines.quotedWhole(s, decoded) {
 				out = append(out, textEncodingView{decodedResult{text: decoded, encoding: encodingQuotedPrintable}, encodingSourceRange{0, len(s)}})
 			} else if recoverQP {
-				visitQuotedPrintableTextRuns(s, decoded, func(text string, sourceRange encodingSourceRange) bool {
+				visitQuotedPrintableTextRunsOf(s, decoded, lines, func(text string, sourceRange encodingSourceRange) bool {
 					out = append(out, textEncodingView{decodedResult{text: text, encoding: encodingQuotedPrintable}, sourceRange})
 					return true
 				})
@@ -228,6 +508,12 @@ func hasQuotedPrintableSourceRun(s string) bool {
 // invalid UTF-8 end a run. Non-text edges are trimmed; interior controls retain
 // the existing isPrintableText contract and normalization semantics.
 func visitQuotedPrintableTextRuns(source, decoded string, yield func(string, encodingSourceRange) bool) {
+	visitQuotedPrintableTextRunsOf(source, decoded, nil, yield)
+}
+
+// visitQuotedPrintableTextRunsOf passes over the plain passages of source. They
+// neither end a run nor hold an escape, and no escape or character spans a cut.
+func visitQuotedPrintableTextRunsOf(source, decoded string, lines *decodedLines, yield func(string, encodingSourceRange) bool) {
 	emit := func(start, end, sourceStart, sourceEnd int) bool {
 		text := decoded[start:end]
 		left := strings.TrimLeftFunc(text, func(r rune) bool { return !isPrintableResponseRune(r, utf8.RuneLen(r)) })
@@ -249,11 +535,37 @@ func visitQuotedPrintableTextRuns(source, decoded string, yield func(string, enc
 		if trimmed == source[bounds.start:bounds.end] {
 			return true
 		}
-		return yield(trimmed, bounds)
+		// Detach the recovered run from decoded's parent-sized buffer so
+		// retaining a short run as a flat view or dedup key cannot pin it.
+		return yield(strings.Clone(trimmed), bounds)
 	}
 	start, offset, nextRune, sourceStart := 0, 0, 0, 0
 	transformed := false
+	passage, cut := 0, len(source) // the next passage and where it starts
+	sound := false                 // the text up to there is UTF-8 without U+FFFD
+	if lines != nil {
+		cut = 0
+	} else {
+		sound = !strings.ContainsRune(source, utf8.RuneError) // finds invalid bytes too
+	}
 	for i := 0; i < len(source); {
+		if i == cut {
+			plain, next := lines.plainFrom(passage)
+			if i, offset = i+plain, offset+plain; i == len(source) {
+				break
+			}
+			cut, passage, sound = i+len((*lines)[next].text), next+1, (*lines)[next].sound
+		}
+		if sound && offset >= nextRune && source[i] != '=' {
+			// Whole characters that stand for themselves change nothing here.
+			n := strings.IndexByte(source[i:cut], '=')
+			if n < 0 {
+				n = cut - i
+			}
+			i, offset = i+n, offset+n
+			nextRune = offset
+			continue
+		}
 		end := i + 1
 		if source[i] == '=' {
 			switch {
@@ -329,9 +641,19 @@ type uniformByteGlueRun struct {
 	start, end int
 }
 
-func isUniformByteGlueRune(r rune) bool {
-	return r == '_' || r == '.' || r == '-' || unicode.IsLetter(r)
-}
+var asciiUniformByteGlue = func() [utf8.RuneSelf]bool {
+	var t [utf8.RuneSelf]bool
+	t['_'] = true
+	t['.'] = true
+	t['-'] = true
+	for b := 'A'; b <= 'Z'; b++ {
+		t[b] = true
+	}
+	for b := 'a'; b <= 'z'; b++ {
+		t[b] = true
+	}
+	return t
+}()
 
 func hasUniformByteGlueRun(s string) bool {
 	return len(uniformByteGlueRuns(s)) > 0
@@ -382,6 +704,17 @@ func uniformByteGlueRuns(s string) []uniformByteGlueRun {
 	for i := 0; i < len(s); {
 		if s[i] < '0' || s[i] > '9' || (i > 0 && s[i-1] >= '0' && s[i-1] <= '9') {
 			i++
+			continue
+		}
+		j := i + 1
+		for j < len(s) && s[j] >= '0' && s[j] <= '9' {
+			j++
+		}
+		if j >= len(s) {
+			break
+		}
+		if s[j] < utf8.RuneSelf && (!asciiUniformByteGlue[s[j]] || j+1 >= len(s) || s[j+1] < '0' || s[j+1] > '9') {
+			i = j + 1
 			continue
 		}
 		text, _, next, ok := parseUniformByteGlueRun(s, i, false)
@@ -435,7 +768,8 @@ func decodeUniformByteGlue(s string, withRanges bool) (string, []encodingSourceR
 func parseUniformByteGlueRun(s string, start int, withRanges bool) (text string, ranges []encodingSourceRange, next int, ok bool) {
 	i := start
 	var glue rune
-	var buf strings.Builder
+	var stackBuf [64]byte
+	buf := stackBuf[:0]
 	count := 0
 	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
 		j := i
@@ -445,11 +779,11 @@ func parseUniformByteGlueRun(s string, start int, withRanges bool) (text string,
 		code, good := integerByteCode(s[i:j])
 		if !good {
 			if count >= minDecimalCodeRun && glue != 0 {
-				return buf.String(), ranges, i, true
+				return string(buf), ranges, i, true
 			}
 			return "", nil, j, false
 		}
-		buf.WriteByte(code)
+		buf = append(buf, code)
 		if withRanges {
 			ranges = append(ranges, encodingSourceRange{start: i, end: j})
 		}
@@ -458,9 +792,18 @@ func parseUniformByteGlueRun(s string, start int, withRanges bool) (text string,
 		if i >= len(s) {
 			break
 		}
-		r, size := utf8.DecodeRuneInString(s[i:])
-		if (r == utf8.RuneError && size == 1) || !isUniformByteGlueRune(r) {
-			break
+		var r rune
+		var size int
+		if s[i] < utf8.RuneSelf {
+			if !asciiUniformByteGlue[s[i]] {
+				break
+			}
+			r, size = rune(s[i]), 1
+		} else {
+			r, size = utf8.DecodeRuneInString(s[i:])
+			if (r == utf8.RuneError && size == 1) || !unicode.IsLetter(r) {
+				break
+			}
 		}
 		if i+size >= len(s) || s[i+size] < '0' || s[i+size] > '9' {
 			break
@@ -473,7 +816,7 @@ func parseUniformByteGlueRun(s string, start int, withRanges bool) (text string,
 		i += size
 	}
 	if count >= minDecimalCodeRun && glue != 0 {
-		return buf.String(), ranges, i, true
+		return string(buf), ranges, i, true
 	}
 	if i <= start {
 		return "", nil, start + 1, false
@@ -482,11 +825,21 @@ func parseUniformByteGlueRun(s string, start int, withRanges bool) (text string,
 }
 
 func integerByteCode(field string) (byte, bool) {
-	n, err := strconv.ParseUint(field, 10, 8)
-	if err != nil {
+	if field == "" {
 		return 0, false
 	}
-	return byte(n), true // #nosec G115 -- ParseUint bitSize 8 rejects values above 255.
+	// The same base-10, unsigned, eight-bit grammar as ParseUint, without
+	// constructing a NumError (and copying the field) for ordinary numerals
+	// outside the byte range. Check before multiplying to avoid overflow.
+	var n byte
+	for i := range len(field) {
+		c := field[i]
+		if c < '0' || c > '9' || n > 25 || n == 25 && c > '5' {
+			return 0, false
+		}
+		n = n*10 + (c - '0')
+	}
+	return n, true
 }
 
 // A number literal cannot contain arbitrary letters. Keeping them attached
@@ -512,7 +865,7 @@ func decodePrefixedCharacterCodes(s, encoding string, withRanges bool) (string, 
 	if encoding == encodingBinary {
 		prefix, base = 'b', 2
 	}
-	return decodeCharacterCodes(s, characterCodeSeparatorFast, func(field string) (rune, bool) {
+	return decodeCharacterCodes(s, nil, func(field string) (rune, bool) {
 		return parsePrefixedCharacterCode(field, prefix, base)
 	}, withRanges)
 }
@@ -632,7 +985,11 @@ func decodeQuotedPrintable(s string, withRanges bool) (string, []encodingSourceR
 		}
 		i = end
 	}
-	return out.String(), ranges
+	result := out.String()
+	if out.Len()*2 < out.Cap() {
+		result = strings.Clone(result)
+	}
+	return result, ranges
 }
 
 func mapTextEncodingViewSources(set responseMatchSet, source string, view textEncodingView) responseMatchSet {

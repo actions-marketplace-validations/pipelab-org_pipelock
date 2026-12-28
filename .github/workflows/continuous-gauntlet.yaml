@@ -85,9 +85,9 @@ jobs:
           test "$(git -C "$AEB_ROOT" remote get-url origin)" = "$canonical_url"
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
-          go-version: "1.26.11"
+          go-version: "1.26.12"
 
       - name: Verify Go version
         # This job builds the candidate binary the published score is measured
@@ -98,7 +98,7 @@ jobs:
         run: |
           got="$(go env GOVERSION)"
           echo "GOVERSION=$got"
-          test "$got" = "go1.26.11"
+          test "$got" = "go1.26.12"
 
       - name: Verify immutable inputs
         shell: bash
@@ -119,6 +119,14 @@ jobs:
       - name: Run portable canonical benchmark
         id: portable_runner
         shell: bash
+        env:
+          # The runner looks up the pinned release through the GitHub API.
+          # Without a token that lookup shares the hosted runner's anonymous
+          # rate limit and fails with 403. The runner reads the token once,
+          # unsets it before anything else runs, and deletes its header file
+          # after the lookup, so the benchmarked binary never sees it. The
+          # job grants contents: read only, so the token cannot write.
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           job_deadline=$((JOB_STARTED_EPOCH + JOB_TIMEOUT_MINUTES * 60))

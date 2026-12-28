@@ -43,6 +43,13 @@ linters:
       - path: internal/(proxy/reverse|playground/broker/server)\.go
         linters: [staticcheck]
         text: 'SA1019: \(net/http/httputil\.ReverseProxy\)\.Director '
+      # gobwas/ws v1.5.0 deprecated ReadFrame because it reads a whole
+      # peer-declared payload. These tests read frames their own fixtures
+      # wrote. Production code reads headers and bounds payloads itself, so a
+      # ReadFrame call outside a test still fails lint.
+      - path: internal/(proxy|mcp|wsutil)/.*_test\.go
+        linters: [staticcheck]
+        text: 'SA1019: github\.com/gobwas/ws\.ReadFrame is deprecated'
       - path: internal/proxy/proxy\.go
         linters: [gosec]
         text: "G704"
@@ -130,6 +137,11 @@ linters:
       # The unit validation test runs the fixed systemd-analyze program over
       # unit files the test itself rendered into its temporary directory.
       - path: internal/cli/contain/network_namespace_test\.go
+        linters: [gosec]
+        text: "G204"
+      # The credential guard test runs the fixed bash program over the guard
+      # script it rendered into its own temporary directory.
+      - path: internal/cli/contain/credential_guard_linux_test\.go
         linters: [gosec]
         text: "G204"
       # File-sentry coverage tests make a directory unreadable to prove the

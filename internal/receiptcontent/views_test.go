@@ -42,7 +42,7 @@ func testDetector(t *testing.T) Detector {
 		t.Fatalf("scanner.New: %v", err)
 	}
 	t.Cleanup(sc.Close)
-	return sc.ScanTextForDLPQuiet
+	return sc.ScanTextForReceiptDLP
 }
 
 var testProducer = Register(Schema{
@@ -263,7 +263,7 @@ func TestScanBudgetExhaustionRejects(t *testing.T) {
 		// the part count alone.
 		var values []string
 		for i := 0; i <= scanner.SubsequenceMaxParts; i++ {
-			values = append(values, strconv.Itoa(i))
+			values = append(values, "item"+strconv.Itoa(i))
 		}
 		p, err := testProducer.Project(mustJSON(t, map[string]any{"list": values}))
 		if err != nil {
@@ -582,8 +582,78 @@ func TestIncompleteDetectorReturnsScanError(t *testing.T) {
 		}
 	}
 	det := func(context.Context, string) scanner.TextDLPResult { return scanner.TextDLPResult{Incomplete: true} }
-	f, err := bridgeFragments(t.Context(), det, "test", []fragmentPiece{{text: "first", pos: 0}}, []fragmentPiece{{text: "second", pos: 1}}, 2)
+	f, err := bridgeFragmentsWithSkip(t.Context(), det, []fragmentPiece{{text: "first", pos: 0}}, []fragmentPiece{{text: "second", pos: 1}}, 2, bridgeCoverage{}, bridgeCoverage{})
 	if f != nil || !errors.Is(err, scanner.ErrTextDLPIncomplete) {
 		t.Fatalf("bridged fragments: finding=%+v error=%v", f, err)
 	}
+}
+
+func TestBridgeBudgetRefusesBeforeFragmentCalls(t *testing.T) {
+	p := Projection{kind: "budget"}
+	for i := range 62 {
+		p.atoms = append(p.atoms, Atom{Text: "catalog page " + strconv.Itoa(i)})
+	}
+	for i := range 8 {
+		p.atoms = append(p.atoms, Atom{Text: "section " + strconv.Itoa(i), Fixed: true})
+	}
+	det := func(context.Context, string) scanner.TextDLPResult {
+		t.Fatal("fragment detector called before the full bridge search was admitted")
+		return scanner.TextDLPResult{Clean: true}
+	}
+	_, err := scanFragments(t.Context(), det, &p)
+	var rejected *RejectionError
+	if !errors.As(err, &rejected) || rejected.View != ViewBudget {
+		t.Fatalf("scan error = %v, want a bridge budget refusal", err)
+	}
+}
+
+type cancelOnNthErrCtx struct {
+	context.Context
+	failOn int
+	calls  int
+}
+
+func (c *cancelOnNthErrCtx) Err() error {
+	c.calls++
+	if c.calls >= c.failOn {
+		return context.Canceled
+	}
+	return c.Context.Err()
+}
+
+func TestBridgeCoverageSkipCancellation(t *testing.T) {
+	cands := []fragmentPiece{{text: "first", pos: 0}}
+	bridges := []fragmentPiece{{text: "second", pos: 1}}
+	covered := bridgeCoverage{cands: []bool{true}, bridges: []bool{true}}
+	det := func(context.Context, string) scanner.TextDLPResult {
+		t.Fatal("detector called despite full bridge coverage")
+		return scanner.TextDLPResult{Clean: true}
+	}
+
+	t.Run("canceled at entry", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		f, err := bridgeFragmentsWithSkip(ctx, det, cands, bridges, 2, covered, bridgeCoverage{})
+		if f != nil || !errors.Is(err, scanner.ErrTextDLPIncomplete) {
+			t.Fatalf("entry cancel: finding=%+v error=%v, want nil, ErrTextDLPIncomplete", f, err)
+		}
+	})
+
+	t.Run("canceled at exit", func(t *testing.T) {
+		ctx := &cancelOnNthErrCtx{Context: t.Context(), failOn: 2}
+		f, err := bridgeFragmentsWithSkip(ctx, det, cands, bridges, 2, covered, bridgeCoverage{})
+		if f != nil || !errors.Is(err, scanner.ErrTextDLPIncomplete) {
+			t.Fatalf("exit cancel: finding=%+v error=%v, want nil, ErrTextDLPIncomplete", f, err)
+		}
+		if ctx.calls != 2 {
+			t.Fatalf("exit cancel checked ctx.Err() %d times, want 2", ctx.calls)
+		}
+	})
+
+	t.Run("uncanceled control", func(t *testing.T) {
+		f, err := bridgeFragmentsWithSkip(t.Context(), det, cands, bridges, 2, covered, bridgeCoverage{})
+		if f != nil || err != nil {
+			t.Fatalf("uncanceled control: finding=%+v error=%v, want nil, nil", f, err)
+		}
+	})
 }

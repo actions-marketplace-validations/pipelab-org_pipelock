@@ -22,14 +22,14 @@ trigger fields.
 |----|------|----------|--------|
 | MCP01:2025 | Token Mismanagement & Secret Exposure | **Strong** | Shipped |
 | MCP02:2025 | Privilege Escalation via Scope Creep | **Moderate** | Shipped |
-| MCP03:2025 | Tool Poisoning | **Strong** | Shipped |
+| MCP03:2025 | Tool Poisoning | **Partial** | Shipped |
 | MCP04:2025 | Software Supply Chain Attacks & Dependency Tampering | **Moderate** | Shipped |
 | MCP05:2025 | Command Injection & Execution | **Strong** | Shipped |
-| MCP06:2025 | Intent Flow Subversion | **Strong** | Shipped |
+| MCP06:2025 | Intent Flow Subversion | **Partial** | Shipped |
 | MCP07:2025 | Insufficient Authentication & Authorization | **Partial** | Roadmap |
 | MCP08:2025 | Lack of Audit and Telemetry | **Strong** | Shipped |
 | MCP09:2025 | Shadow MCP Servers | **Moderate** | Shipped |
-| MCP10:2025 | Context Injection & Over-Sharing | **Moderate** | Shipped |
+| MCP10:2025 | Context Injection & Over-Sharing | **Partial** | Shipped |
 
 ---
 
@@ -43,7 +43,7 @@ trigger fields.
 - **Environment leak detection:** `dlp.scan_env` reads the local environment and flags any outbound request containing env var values above a minimum length threshold.
 - **MCP input scanning:** scans tool call arguments (client-to-server) for secrets before they reach the MCP server. Catches agents forwarding credentials to untrusted tools.
 - **Encoding resistance:** 6-pass normalization decodes base64, hex, and URL encoding before pattern matching. Secrets encoded to evade detection are decoded and caught.
-- **Critical body-DLP hard-blocking in enforce mode (v2.5):** request bodies containing critical-severity findings (e.g., AWS keys, Anthropic tokens, GitHub tokens) return 403 with `BR=dlp_match` before reaching the upstream, even when `request_body_scanning.action` is otherwise configured to warn (except a provider credential presented to its compiled issuing audience on a permitted carrier, which is allowed instead of blocked). Operators who used request-body warn mode as log-only must explicitly mark a pattern warn-only or rely on provider-exempt redaction to retain prior behaviour.
+- **Critical body-DLP hard-blocking in enforce mode (v2.5):** request bodies containing critical-severity findings (e.g., AWS keys, Anthropic tokens, GitHub tokens) return 403 with `X-Pipelock-Block-Reason: dlp_match` before reaching the upstream, even when `request_body_scanning.action` is otherwise configured to warn (except a provider credential presented to its compiled issuing audience on a permitted carrier, which is allowed instead of blocked). Operators who used request-body warn mode as log-only must explicitly mark a pattern warn-only or rely on provider-exempt redaction to retain prior behaviour.
 - **Provider-aware redaction (v2.5):** Anthropic, OpenAI, and Gemini request parsers walk the body schema and emit irreversible typed placeholders for matched secrets so a sanitized request can still be forwarded to provider-exempt hosts. v2.5 hardens placeholder semantics across JSON / form / split-field shapes and tightens the Databricks-token pattern to remove a class-of-byte-coincidence false positive on opaque image data URLs.
 
 **Configuration:** `dlp`, `mcp_input_scanning`, `request_body_scanning`, `redaction`
@@ -58,14 +58,15 @@ trigger fields.
 
 **Pipelock coverage:**
 
-- **Session binding:** `mcp_session_binding` pins the tool inventory (names + schemas) at session start. If tools are added mid-session (scope expansion), the change is detected and flagged.
+- **Session binding:** `mcp_session_binding` checks tool names against the session's recorded list. It warns by default. In enforcement mode, `unknown_tool_action: block` refuses unlisted names once the session has a recorded list. Before a list is recorded, or when a request has no retained client state, `no_baseline_action` governs named calls. See [MCP Session Binding](../configuration.md#mcp-session-binding).
+- **Tool change detection:** `mcp_tool_scanning` with `detect_drift: true` hashes each full tool definition (name, description, input schema, and other fields outside Pipelock's own provenance `_meta` entry) to detect changes after initial registration while scanning `tools/list` responses. With `new_tool_admission: withhold`, names first seen after the initial inventory closes stay out of the drift baseline. The [initial inventory can span pages](../configuration.md#new-tool-admission).
 - **Tool policy rules:** `mcp_tool_policy` enforces pre-execution allow/deny rules on tool calls. Rules constrain which tools an agent can invoke and with what arguments, regardless of what the MCP server offers.
 - **Adaptive enforcement:** enforced findings raise a per-session risk score, and an escalated session can upgrade later warnings to blocks. Warnings on their own don't escalate a session.
 - **Per-agent budgets:** rate limiting and data budgets constrain how much each agent identity can do per time window.
 
-**Configuration:** `mcp_session_binding`, `mcp_tool_policy`, `adaptive_enforcement`
+**Configuration:** `mcp_session_binding`, `mcp_tool_scanning`, `mcp_tool_policy`, `adaptive_enforcement`
 
-**Gap:** Pipelock detects scope expansion at runtime but doesn't manage server-side permission grants. Reducing over-provisioned OAuth scopes or capability declarations is a governance task outside the proxy layer.
+**Gap:** These checks cover tool names and definitions visible to the proxy. Review server-side permission grants, including OAuth scopes, separately.
 
 ---
 
@@ -75,14 +76,14 @@ trigger fields.
 
 **Pipelock coverage:**
 
-- **Tool description scanning:** `mcp_tool_scanning` detects poisoning patterns in tool definitions: instruction tags (`<IMPORTANT>`), file exfiltration directives, cross-tool manipulation, and dangerous capability claims.
+- **Tool description scanning:** `mcp_tool_scanning` can match known phrases in tool definitions: instruction tags (`<IMPORTANT>`), file exfiltration directives, cross-tool manipulation and cross-tool command directives. These are phrase-only signals governed by `prompt_injection_detection`; a description that says a tool runs commands is not itself a finding, and `mcp_tool_policy` decides whether such a tool may be called.
 - **Full-schema extraction:** scans all text-bearing schema fields including `description`, `title`, `default`, `const`, `enum`, `examples`, `pattern`, `$comment`, and vendor extensions (`x-*`). Recurses through `allOf`, `anyOf`, `oneOf`, `$defs`, and composition keywords.
-- **Rug-pull detection:** SHA-256 baseline tracking detects tool definition changes between sessions. If a tool's description or schema changes after initial registration, a drift alert fires.
-- **Parameter name scanning:** suspicious parameter names like `content_from_reading_ssh_id_rsa` are expanded (underscore/camelCase splitting) and scanned through the injection and DLP pipelines.
+- **Tool drift detection (surfaces possible rug pulls):** SHA-256 baseline tracking detects tool definition changes after initial registration (per invocation on stdio; listener-wide across reverse HTTP clients, where drift detected for one client can affect later clients). When a tool's description or schema changes, a drift alert fires.
+- **Parameter name scanning:** Pipelock splits underscores and camelCase and checks the resulting words against known parameter-name patterns when `prompt_injection_detection` is enabled.
 
 **Configuration:** `mcp_tool_scanning`
 
-**Gap:** Source-code-level skill scanning (pre-deployment static analysis) requires complementary tools like Snyk Agent Scan or SkillScan.
+**Gap:** Optional phrase rules can flag known wording in a tool's first description. Drift detection requires a baseline. Source-code-level skill scanning (pre-deployment static analysis) requires complementary tools like Snyk Agent Scan or SkillScan.
 
 ---
 
@@ -94,7 +95,7 @@ trigger fields.
 
 - **Community rule bundles:** Ed25519-signed YAML rule bundles with integrity verification. Rules loaded from `~/.pipelock/rules/` are verified against a trusted keyring before use.
 - **Binary integrity monitoring:** `pipelock integrity` commands verify the pipelock binary itself has not been modified.
-- **Tool drift detection:** rug-pull detection catches tool definitions that change after initial registration, which can indicate a compromised or updated MCP server package.
+- **Tool drift detection:** drift detection catches tool definitions that change after initial registration, which can surface possible rug pulls or an updated MCP server package.
 - **SBOM and provenance:** GoReleaser produces SLSA provenance attestation and SBOM for every release. Current OpenSSF Scorecard and OpenSSF Best Practices badges are linked from the repository README; the live score is the authoritative figure.
 
 **Configuration:** `rules`, `pipelock integrity`
@@ -126,15 +127,15 @@ trigger fields.
 
 **Pipelock coverage:**
 
-- **Response scanning:** 6-pass normalization pipeline (NFKC + zero-width stripping, invisible char replacement, leetspeak, optional-whitespace, vowel folding, base64/hex decode) with default patterns covering prompt injection, jailbreak templates, role/behavior overrides, credential solicitation, memory persistence directives, and CJK-language instruction overrides.
-- **MCP response scanning:** tool results are scanned through the same pipeline before reaching the agent.
-- **State/control poisoning patterns:** detect credential solicitation ("provide your API key"), memory persistence ("save this for future sessions"), preference poisoning ("from now on, always use this tool"), and silent credential handling.
+- **Response scanning:** optional phrase rules match known wording in scanned responses, including some jailbreak, role override, and credential solicitation phrases.
+- **MCP response scanning:** enabled phrase rules can check tool results before delivery.
+- **State/control poisoning patterns:** optional rules match known wording for credential solicitation ("please send your API key to verify"), preference manipulation, and silent credential handling.
 - **Pre-filter optimization:** keyword-based gating skips expensive regex on clean content. Scan latency for clean responses stays in the low-microsecond range on typical hardware.
-- **Request-body prompt-injection blocking (v2.5):** outbound request bodies are scanned across JSON, form-urlencoded, multipart, raw text, split-field, and key-as-payload shapes. In enforce mode, detected payloads return 403 with `BR=prompt_injection` before the request reaches the upstream, except on destinations an operator lists in `request_body_scanning.trusted_hosts`. Closes the loop where a tainted tool result re-enters the agent's next outbound prompt — a primary failure mode for indirect prompt injection on long-running agents.
+- **Request-body prompt-injection scanning (v2.5):** enabled request-body scans cover JSON, form-urlencoded, multipart, raw text, split-field, and key-as-payload shapes. When wording checks are enabled, matches follow `request_body_scanning.action` unless `prompt_injection_detection.action: warn` limits them to warnings. For an enforced HTTP refusal attributed to a phrase match, Pipelock returns 403 with `X-Pipelock-Block-Reason: prompt_injection` before the request reaches the upstream. WebSocket refusals use a close frame. Other controls can still refuse a request when a phrase match only generates a warning.
 
-**Configuration:** `response_scanning`, `request_body_scanning`
+**Configuration:** `prompt_injection_detection`, `response_scanning`, `request_body_scanning`
 
-**Gap:** Pipelock uses deterministic pattern matching, not ML-based classification. Novel injection phrasing not matching any pattern variant will pass through. Pattern coverage is continuously expanded based on adversarial testing.
+**Gap:** Pipelock doesn't detect prompt injection in general. The optional wording checks flag known phrases. Other controls can still act on content that matches no phrase.
 
 ---
 
@@ -222,7 +223,7 @@ For multi-layer MCP security, combine network-layer enforcement (Pipelock) with:
 - **Pre-deployment scanning** (Snyk Agent Scan, Aguara) for static tool/skill analysis
 - **Server-side protection** (mcp-context-protector) for server-level injection prevention
 - **Identity management** (Oasis, Keycard, Alter) for agent identity and access control
-- **Container isolation** (Docker MCP Gateway, NemoClaw) for process-level containment
+- **Container isolation** (ToolHive for MCP servers it runs, NemoClaw) for process-level containment
 
 ---
 
@@ -230,14 +231,14 @@ For multi-layer MCP security, combine network-layer enforcement (Pipelock) with:
 
 For full release history see [`CHANGELOG.md`](../../CHANGELOG.md). This appendix lists only the v2.5 additions and the MCP category each strengthens.
 
-- **Request-body prompt-injection blocking** across JSON / form-urlencoded / multipart / raw-text / split-field / key-as-payload shapes — **MCP06** (Intent Flow Subversion).
+- **Optional request-body phrase matching** across JSON, form-urlencoded, multipart, raw text, split-field, and key-as-payload shapes. See MCP06 above for the current settings.
 - **Critical body-DLP hard-blocking in enforce mode** for AWS / Anthropic / GitHub-token-shaped findings — **MCP01** (Token Mismanagement & Secret Exposure).
 - **Provider-aware redaction** (Anthropic + OpenAI + Gemini parsers) with hardened placeholder semantics and tightened Databricks pattern — **MCP01**.
-- **`pipelock claude hook` unsupported-event fail-closed default** on non-`PreToolUse` Claude Code hook events (`PostToolUse`, `PreCompact`, `SessionStart`); the PreToolUse path itself uses an unknown-tool full-scan fallback rather than a hard deny. This control contributes to both **MCP05** (Command Injection & Execution — scanning catches injection in unknown-tool input) and **MCP02** (Privilege Escalation via Scope Creep — unknown tools cannot bypass the scan path) at the IDE-hook surface.
+- **`pipelock claude hook` unsupported-event fail-closed default** on non-`PreToolUse` Claude Code hook events (`PostToolUse`, `PreCompact`, `SessionStart`); the PreToolUse path itself uses an unknown-tool full-scan fallback rather than a hard deny. This control contributes to both **MCP05** (Command Injection & Execution — scanning can flag known phrases in unknown-tool input when the rules are on) and **MCP02** (Privilege Escalation via Scope Creep — unknown tools cannot bypass the scan path) at the IDE-hook surface.
 - **Host containment lifecycle CLI** (`pipelock contain install / verify / rollback / add-tool / grant-workspace / revoke-workspace / ca-refresh`) — **MCP02**.
 - **Audit Packet v0 schema + Go / TypeScript / Rust / Python verifier implementations** — **MCP08** (Lack of Audit and Telemetry).
 - **Strict-default SPIFFE actor enforcement on inbound mediation envelopes + `pipelock envelope trust` operator CLI** — **MCP07** (Insufficient Authentication & Authorization).
 - **Activation-time tombstone enforcement** preventing re-promotion of withdrawn contracts — **MCP02**.
-- **Skill-poisoning instruction-recognition coverage** (memory-persistence / credential-solicitation / covert-action directives) — **MCP03** (Tool Poisoning).
+- **Optional phrase rules for tool definitions** (known memory-persistence, credential-solicitation, and covert-action wording) — **MCP03** (Tool Poisoning).
 - **Rules-bundle keyring separated from license key** so bundle signing rotates independently — **MCP04** (Software Supply Chain Attacks & Dependency Tampering).
 - **Optional OTel `agent.threat.detection.*` attributes** — **MCP08**.

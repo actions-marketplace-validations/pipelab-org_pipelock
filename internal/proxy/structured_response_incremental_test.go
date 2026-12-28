@@ -15,8 +15,8 @@ import (
 	"testing/iotest"
 
 	"github.com/luckyPipewrench/pipelock/internal/audit"
-	"github.com/luckyPipewrench/pipelock/internal/blockreason"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
@@ -51,7 +51,7 @@ func TestStructuredResponseSlowCandidatesLeaveSizeExemptCapacity(t *testing.T) {
 	for range 4 {
 		started := make(chan struct{})
 		wg.Go(func() {
-			body, view, release := budget.readStructuredResponse(ctx, []byte("1"), structuredPausedReader{ctx: ctx, started: started, resume: resume}, cfg, 0)
+			body, view, release := budget.readStructuredResponse(ctx, []byte("1"), structuredPausedReader{ctx: ctx, started: started, resume: resume}, cfg, 0, structuredAdmission{})
 			release()
 			if body != nil || view != nil {
 				t.Error("non-JSON candidate delivered payload")
@@ -84,7 +84,7 @@ func TestStructuredResponseIncrementalCancellationReturnsBudget(t *testing.T) {
 	defer func() { cancel(); <-done }()
 	go func() {
 		defer close(done)
-		body, view, release := budget.readStructuredResponse(ctx, []byte(`{"data":"garden"}`), structuredPausedReader{ctx: ctx, started: started}, cfg, 0)
+		body, view, release := budget.readStructuredResponse(ctx, []byte(`{"data":"garden"}`), structuredPausedReader{ctx: ctx, started: started}, cfg, 0, structuredAdmission{})
 		release()
 		if body != nil || view != nil {
 			t.Error("cancelled response retained payload or views")
@@ -115,7 +115,7 @@ func TestStructuredResponseIncrementalChargeFailure(t *testing.T) {
 			configureStructuredTest(cfg)
 			cfg.ResponseScanning.SizeExemptScanMaxInflightBytes = tc.limit
 			var budget sizeExemptScanBudget
-			body, view, release := budget.readStructuredResponse(t.Context(), []byte(tc.prefix), tc.body, cfg, 0)
+			body, view, release := budget.readStructuredResponse(t.Context(), []byte(tc.prefix), tc.body, cfg, 0, structuredAdmission{})
 			release()
 			if body != nil || view != nil || budget.inflightBytes.Load() != 0 {
 				t.Fatal("failed body charge retained payload or leaked its reservation")
@@ -130,7 +130,7 @@ func TestStructuredResponseInvalidPrefixStopsRead(t *testing.T) {
 	for _, prefix := range []string{"tx", "fx", "nx", "-x", "1x", `"bad` + string(byte(0)), `{"a":]}`} {
 		t.Run(prefix, func(t *testing.T) {
 			var budget sizeExemptScanBudget
-			body, view, release := budget.readStructuredResponse(t.Context(), []byte(prefix), structuredForbiddenReader{t}, cfg, 0)
+			body, view, release := budget.readStructuredResponse(t.Context(), []byte(prefix), structuredForbiddenReader{t}, cfg, 0, structuredAdmission{})
 			release()
 			if body != nil || view != nil || budget.inflightBytes.Load() != 0 {
 				t.Fatal("invalid prefix retained payload or reservation")
@@ -157,7 +157,7 @@ func TestStructuredResponseIncrementalAccountingLifecycle(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var budget sizeExemptScanBudget
-			body, view, release := budget.readStructuredResponse(t.Context(), nil, tc.reader, cfg, 0)
+			body, view, release := budget.readStructuredResponse(t.Context(), nil, tc.reader, cfg, 0, structuredAdmission{})
 			if tc.allowed {
 				if view == nil || len(body) == 0 || budget.inflightBytes.Load() != view.account.reserved || budget.inflightBytes.Load() < int64(cap(body)) {
 					t.Fatal("successful admission lacks exact retained accounting")
@@ -185,7 +185,7 @@ func TestStructuredResponseInterceptRequiredEvidence(t *testing.T) {
 		{"optional-receipt-failure-delivers", false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			cfg := config.Defaults()
+			cfg := configtest.Defaults()
 			configureStructuredTest(cfg)
 			cfg.FlightRecorder.RequireReceipts = tc.required
 			cfg.Internal = nil
@@ -218,7 +218,10 @@ func TestStructuredResponseInterceptRequiredEvidence(t *testing.T) {
 				t.Fatal("positive control failed: request did not reach upstream")
 			}
 			if tc.required && tc.fail {
-				if w.Code != http.StatusForbidden || bytes.Contains(w.Body.Bytes(), []byte("garden")) || w.Header().Get("X-Upstream-Only") != "" || w.Header().Get(blockreason.HeaderReason) != string(blockreason.ReceiptEmissionFailed) {
+				resp := w.Result()
+				defer func() { _ = resp.Body.Close() }()
+				checkResponseReceiptRefusal(t, resp)
+				if bytes.Contains(w.Body.Bytes(), []byte("garden")) || resp.Header.Get("X-Upstream-Only") != "" {
 					t.Fatalf("receipt failure leaked payload: status=%d body=%s", w.Code, w.Body.String())
 				}
 				return

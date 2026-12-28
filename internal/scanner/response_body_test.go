@@ -18,12 +18,14 @@ import (
 	"image"
 	"image/jpeg"
 	"image/png"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 	"unicode/utf16"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/normalize"
 )
 
@@ -902,7 +904,7 @@ func TestJPEGResponseMetadataRejectsMalformedInput(t *testing.T) {
 func TestDecodePNGMetadataRejectsMalformedFields(t *testing.T) {
 	tests := []struct {
 		name    string
-		decode  func([]byte, int) ([]byte, error)
+		decode  func([]byte, *int) ([]byte, error)
 		payload []byte
 	}{
 		{name: "zTXt missing keyword", decode: decodePNGCompressedText, payload: []byte("\x00\x00data")},
@@ -915,7 +917,7 @@ func TestDecodePNGMetadataRejectsMalformedFields(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if _, err := tt.decode(tt.payload, 1024); err == nil {
+			if _, err := tt.decode(tt.payload, new(1024)); err == nil {
 				t.Fatal("malformed PNG metadata was accepted")
 			}
 		})
@@ -923,11 +925,11 @@ func TestDecodePNGMetadataRejectsMalformedFields(t *testing.T) {
 }
 
 func TestBoundedZlibTextRejectsTruncatedAndOversizedData(t *testing.T) {
-	compressed := zlibText(t, bytes.Repeat([]byte{'A'}, 32))
-	if _, err := boundedZlibText(compressed[:len(compressed)-2], 64); err == nil {
+	compressed := zlibText(t, bytes.Repeat([]byte{'A'}, 4096))
+	if _, err := boundedZlibText(compressed[:len(compressed)-2], new(8192)); err == nil {
 		t.Fatal("truncated zlib text was accepted")
 	}
-	if _, err := boundedZlibText(compressed, 8); err == nil {
+	if _, err := boundedZlibText(compressed, new(8)); err == nil {
 		t.Fatal("oversized zlib text was accepted")
 	}
 }
@@ -1115,19 +1117,27 @@ func fillSeededBinary(buf []byte, seed uint64) {
 	}
 }
 
-// The 24 seeds are split across two tests so CI can place each half on a
-// different race shard; together they cover the same seed range.
+// Split the 24 seeds into four top-level tests so CI can place each group
+// independently and keep each group under the early per-test race ceiling.
 func TestScanResponseBody_SeededRandomBinaryIsClean(t *testing.T) {
-	assertSeededRandomBinaryClean(t, 0, 12)
+	assertSeededRandomBinaryClean(t, 0, 6)
+}
+
+func TestScanResponseBody_SeededRandomBinaryIsCleanMiddleSeeds(t *testing.T) {
+	assertSeededRandomBinaryClean(t, 6, 12)
 }
 
 func TestScanResponseBody_SeededRandomBinaryIsCleanUpperSeeds(t *testing.T) {
-	assertSeededRandomBinaryClean(t, 12, 24)
+	assertSeededRandomBinaryClean(t, 12, 18)
+}
+
+func TestScanResponseBody_SeededRandomBinaryIsCleanTopSeeds(t *testing.T) {
+	assertSeededRandomBinaryClean(t, 18, 24)
 }
 
 func assertSeededRandomBinaryClean(t *testing.T, first, last uint64) {
 	t.Helper()
-	s := MustNew(config.Defaults())
+	s := MustNew(configtest.Defaults())
 	body := make([]byte, 8<<20)
 	for seed := first; seed < last; seed++ {
 		t.Run(fmt.Sprintf("seed-%d", seed), func(t *testing.T) {
@@ -1157,7 +1167,7 @@ func TestScanResponseBody_RandomTarGzipIsClean(t *testing.T) {
 	if err := gz.Close(); err != nil {
 		t.Fatal(err)
 	}
-	s := MustNew(config.Defaults())
+	s := MustNew(configtest.Defaults())
 	if result := s.ScanResponseBodyWithSuppress(t.Context(), archive.Bytes(), "", nil); !result.Clean {
 		t.Fatalf("random tar.gz blocked: patterns=%d scan_error=%q", len(result.Matches), result.ScanError)
 	}
@@ -1203,5 +1213,68 @@ func TestScanResponseMatchesDecodeOnlyCancellationAfterMatchingFailsClosed(t *te
 	result := s.scanResponseMatchesWithOptions(ctx, content, "", nil, responseScanOptions{decodeOnly: true}, nil)
 	if result.Clean || !result.Failed() || result.ScanError != context.Canceled.Error() {
 		t.Fatalf("decode-only scan after cancellation = clean=%v failed=%v scan_error=%q, want fail-closed cancellation", result.Clean, result.Failed(), result.ScanError)
+	}
+}
+
+// Site icons often carry text that unpacks past the file's own size. It is read,
+// not refused, within one allowance that all of the file's chunks share.
+func TestPNGCompressedTextAllowance(t *testing.T) {
+	chunk := func(kind, text string) []byte {
+		head := "Comment\x00\x00"
+		if kind == "iTXt" {
+			head = "Comment\x00\x01\x00\x00\x00"
+		}
+		return pngChunk(t, kind, append([]byte(head), zlibText(t, []byte(text))...))
+	}
+	bare := pngWithMetadata(t, "", nil)
+	const header = 8 + 25 // signature and IHDR
+	build := func(chunks ...[]byte) []byte {
+		return slices.Concat(bare[:header], slices.Concat(chunks...), bare[header:])
+	}
+	pad := strings.Repeat("a", 30<<10)
+	var dense string // text that barely compresses
+	for sum := sha256.Sum256(nil); len(dense) < 60<<10; sum = sha256.Sum256(sum[:]) {
+		dense += base64.RawStdEncoding.EncodeToString(sum[:])
+	}
+	for _, kind := range []string{"zTXt", "iTXt"} {
+		body := build(chunk(kind, pad+"end marker"))
+		if len(body) > 2<<10 {
+			t.Fatalf("%s fixture is %d bytes and must be small", kind, len(body))
+		}
+		requireExtractedImageMetadata(t, body, "end marker")
+
+		requireExtractedImageMetadata(t, build(chunk(kind, pad), chunk(kind, pad+"end marker")), "end marker")
+		plain := pngChunk(t, "iTXt", []byte("Comment\x00\x00\x00\x00\x00"+strings.Repeat("caption ", 10<<10)))
+		requireExtractedImageMetadata(t, build(plain, chunk(kind, pad+"end marker")), "end marker")
+		// Dense text adds little when unpacked, so chunk order can't matter.
+		requireExtractedImageMetadata(t, build(chunk(kind, pad), chunk(kind, dense+"end marker")), "end marker")
+		requireExtractedImageMetadata(t, build(chunk(kind, dense), chunk(kind, pad+"end marker")), "end marker")
+		// Long uncompressed fields around the text don't buy it more room.
+		long := strings.Repeat("k", 100<<10)
+		field := pngChunk(t, "iTXt", slices.Concat([]byte("Comment\x00\x01\x00en\x00"+long+"\x00"), zlibText(t, []byte(strings.Repeat("a", 150<<10)))))
+		for name, body := range map[string][]byte{"first": build(field, chunk(kind, pad)), "last": build(chunk(kind, pad), field)} {
+			if _, _, err := responseImageMetadata(body); err == nil {
+				t.Errorf("%s: a long field %s let its text past the allowance", kind, name)
+			}
+		}
+		// Nor do the keywords of many small chunks, once one has used it up.
+		spent := [][]byte{chunk(kind, strings.Repeat("a", pngTextAllowance))}
+		for range 100 {
+			small := []byte(strings.Repeat("K", 79) + "\x00\x00")
+			if kind == "iTXt" {
+				small = []byte(strings.Repeat("K", 79) + "\x00\x01\x00\x00\x00")
+			}
+			spent = append(spent, pngChunk(t, kind, append(small, zlibText(t, bytes.Repeat([]byte("x"), 96))...)))
+		}
+		if _, _, err := responseImageMetadata(build(spent[0])); err != nil {
+			t.Errorf("%s: text inside the allowance: %v", kind, err)
+		}
+		if _, _, err := responseImageMetadata(build(spent...)); err == nil {
+			t.Errorf("%s: small chunks went past a spent allowance", kind)
+		}
+		many := build(chunk(kind, pad), chunk(kind, pad), chunk(kind, pad))
+		if _, _, err := responseImageMetadata(many); err == nil || !strings.Contains(err.Error(), "exceeds the inspection limit") {
+			t.Errorf("%s chunks that unpack past the shared allowance: error = %v", kind, err)
+		}
 	}
 }

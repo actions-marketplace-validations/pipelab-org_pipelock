@@ -62,6 +62,15 @@ type BaseVerifyOptions struct {
 	// ExcludeReceiptGroupSessions leaves gated shard runs to the signed group
 	// verifier instead of classifying each shard as an independent restart.
 	ExcludeReceiptGroupSessions bool
+	// ExcludedNames are immediate files claimed by another evidence profile.
+	ExcludedNames map[string]bool
+}
+
+func (opts BaseVerifyOptions) recorderIndex(dir string, groupSessions map[string]bool) (evidenceIndex, error) {
+	if opts.ExcludeReceiptGroupSessions {
+		return indexRecorderFilesExcludingGroupsSpill(dir, opts.ExcludedNames, groupSessions)
+	}
+	return indexRecorderFilesScoped(dir, opts.ExcludedNames)
 }
 
 // BaseChain is one chain of a base: a run session or the legacy base session.
@@ -157,6 +166,9 @@ func (r BaseReport) Unlinked() []string {
 // Enumeration is uncapped, like the recorder's resume scan: a continuity
 // verdict over a partial session list would present missing chains as absent.
 func ResolveBaseSessions(dir, base string) ([]string, error) {
+	if err := recorder.RefuseReceiptDirectory(dir); err != nil {
+		return nil, err
+	}
 	ix, err := indexRecorderFiles(dir)
 	if err != nil {
 		return nil, fmt.Errorf("listing sessions: %w", err)
@@ -168,7 +180,16 @@ func ResolveBaseSessions(dir, base string) ([]string, error) {
 // grouped shard is verified as part of its signed group and cannot be treated
 // as an independent passing run.
 func ResolveBaseSessionsExcludingReceiptGroups(dir, base string) ([]string, error) {
-	ix, err := indexRecorderFilesExcludingReceiptGroups(dir)
+	if err := recorder.RefuseReceiptDirectory(dir); err != nil {
+		return nil, err
+	}
+	return ResolveLegacyBaseSessions(dir, base, nil)
+}
+
+// ResolveLegacyBaseSessions lists ordinary sessions with the same exclusions
+// used by mixed-profile verification.
+func ResolveLegacyBaseSessions(dir, base string, excluded map[string]bool) ([]string, error) {
+	ix, err := indexRecorderFilesExcludingGroupsSpill(dir, excluded, nil)
 	if err != nil {
 		return nil, fmt.Errorf("listing sessions: %w", err)
 	}
@@ -188,6 +209,9 @@ func baseSessions(ix evidenceIndex, base string) []string {
 // ContinuityBases lists every base in dir that has restart continuity to
 // report: a base with at least one run chain, or one named by a link file.
 func ContinuityBases(dir string) ([]string, error) {
+	if err := recorder.RefuseReceiptDirectory(dir); err != nil {
+		return nil, err
+	}
 	ix, err := indexRecorderFiles(dir)
 	if err != nil {
 		return nil, fmt.Errorf("listing sessions: %w", err)
@@ -438,45 +462,108 @@ func readClaimFile(path string) ([]byte, os.FileInfo, error) {
 	return raw, info, err
 }
 
+// ContinuityBasesDirs returns the union of ContinuityBases across dirs in
+// sorted order.
+func ContinuityBasesDirs(dirs []string) ([]string, error) {
+	set := make(map[string]struct{})
+	for _, dir := range dirs {
+		bases, err := ContinuityBases(dir)
+		if err != nil {
+			return nil, err
+		}
+		for _, b := range bases {
+			set[b] = struct{}{}
+		}
+	}
+	out := make([]string, 0, len(set))
+	for b := range set {
+		out = append(out, b)
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
 // VerifyBase verifies every chain of base in dir and every link file that
 // names a chain of base. An error means the base could not be enumerated at
 // all; a caller must treat that as incomplete, never as healthy.
 //
 // A healthy report does NOT prove continuity: a deleted link file leaves its
 // successor listed in Unlinked, which is not a finding (see Unlinked).
-func VerifyBase(dir, base string, opts BaseVerifyOptions) (report BaseReport, retErr error) {
-	report = BaseReport{Base: base}
-	var ix evidenceIndex
-	var err error
-	if opts.ExcludeReceiptGroupSessions {
-		ix, err = indexRecorderFilesExcludingReceiptGroups(dir)
-	} else {
-		ix, err = indexRecorderFiles(dir)
+func VerifyBase(dir, base string, opts BaseVerifyOptions, modes ...recorder.EvidenceReadMode) (report BaseReport, retErr error) {
+	return VerifyBaseDirs([]string{dir}, base, opts, modes...)
+}
+
+func mergeBaseRecorderIndices(dirs []string, opts BaseVerifyOptions, groupSessions map[string]bool) (evidenceIndex, map[string]evidenceIndex, error) {
+	merged := make(evidenceIndex)
+	byDir := make(map[string]evidenceIndex, len(dirs))
+	for _, dir := range dirs {
+		ix, err := opts.recorderIndex(dir, groupSessions)
+		if err != nil {
+			return nil, nil, err
+		}
+		byDir[dir] = ix
+		for sess, files := range ix {
+			if _, exists := merged[sess]; exists {
+				return nil, nil, fmt.Errorf("duplicate session %q across evidence directories", sess)
+			}
+			merged[sess] = files
+		}
 	}
+	return merged, byDir, nil
+}
+
+// VerifyBaseDirs verifies every chain of base and every chain link across a
+// set of managed epoch directories as one continuity lineage.
+func VerifyBaseDirs(dirs []string, base string, opts BaseVerifyOptions, modes ...recorder.EvidenceReadMode) (report BaseReport, retErr error) {
+	report = BaseReport{Base: base}
+	if len(dirs) == 0 {
+		return report, nil
+	}
+	for _, dir := range dirs {
+		if err := recorder.RefuseReceiptDirectory(dir, modes...); err != nil {
+			return report, err
+		}
+	}
+	groupSessions := map[string]bool{}
+	ix, ixByDir, err := mergeBaseRecorderIndices(dirs, opts, groupSessions)
 	if err != nil {
 		return report, fmt.Errorf("listing sessions: %w", err)
 	}
 	sessions := baseSessions(ix, base)
+	var links []chainLinkRecord
+	linksByDir := make(map[string][]chainLinkRecord, len(dirs))
 	if !opts.LinksOnly {
 		before, err := fingerprintBaseShards(ix, sessions)
 		if err != nil {
 			return report, err
 		}
-		root, err := os.Lstat(dir)
-		if err != nil {
-			return report, err
+		roots := make([]os.FileInfo, len(dirs))
+		for i, dir := range dirs {
+			info, statErr := os.Lstat(dir)
+			if statErr != nil {
+				return report, statErr
+			}
+			roots[i] = info
 		}
 		defer func() {
-			var final evidenceIndex
-			var scanErr error
-			if opts.ExcludeReceiptGroupSessions {
-				final, scanErr = indexRecorderFilesExcludingReceiptGroups(dir)
-			} else {
-				final, scanErr = indexRecorderFiles(dir)
+			var refuseErr error
+			for _, dir := range dirs {
+				if err := recorder.RefuseReceiptDirectory(dir, modes...); err != nil && refuseErr == nil {
+					refuseErr = err
+				}
 			}
+			finalGroups := map[string]bool{}
+			final, _, scanErr := mergeBaseRecorderIndices(dirs, opts, finalGroups)
 			after, checkErr := fingerprintBaseShards(final, baseSessions(final, base))
-			endRoot, rootErr := os.Lstat(dir)
-			if scanErr != nil || checkErr != nil || after != before || rootErr != nil || !os.SameFile(root, endRoot) {
+			rootsSame := true
+			for i, dir := range dirs {
+				endRoot, rootErr := os.Lstat(dir)
+				if rootErr != nil || !os.SameFile(roots[i], endRoot) {
+					rootsSame = false
+					break
+				}
+			}
+			if scanErr != nil || checkErr != nil || after != before || groupMembershipChanged(base, links, groupSessions, finalGroups) || !rootsSame {
 				detail := "evidence changed during verification; no verdict reached"
 				// Conclusions drawn from the changed inventory are void, but a
 				// per-read change finding already names what changed, and a
@@ -503,11 +590,32 @@ func VerifyBase(dir, base string, opts BaseVerifyOptions) (report BaseReport, re
 				// A typed finding is the existing unavailable-result surface.
 				retErr = nil
 			}
+			// Receipt v3 evidence found at the end refuses the directory even
+			// when the inventory also changed; that typed refusal wins.
+			if refuseErr != nil && (retErr == nil || errors.Is(refuseErr, recorder.ErrLegacyEvidenceFormat)) {
+				retErr = refuseErr
+			}
 		}()
 	}
-	links, err := readChainLinkFiles(dir)
-	if err != nil {
-		return report, err
+	seenLinks := make(map[string]bool)
+	for _, dir := range dirs {
+		dirLinks, readErr := readChainLinkFiles(dir)
+		if readErr != nil {
+			return report, readErr
+		}
+		for _, lf := range dirLinks {
+			if seenLinks[lf.name] {
+				report.Findings = append(report.Findings, BaseFinding{
+					Kind:    FindingInvalidLink,
+					Session: lf.namePred,
+					Detail:  fmt.Sprintf("duplicate link file %s across epoch directories", lf.name),
+				})
+				continue
+			}
+			seenLinks[lf.name] = true
+			links = append(links, lf)
+			linksByDir[dir] = append(linksByDir[dir], lf)
+		}
 	}
 	add := func(kind, session, detail string) {
 		report.Findings = append(report.Findings, BaseFinding{Kind: kind, Session: session, Detail: detail})
@@ -519,6 +627,10 @@ func VerifyBase(dir, base string, opts BaseVerifyOptions) (report BaseReport, re
 	scoped := make([]chainLinkRecord, 0, len(links))
 	need := make(map[string]bool)
 	for _, lf := range links {
+		if lf.seal != nil && lf.namePred == lf.seal.PredecessorSession &&
+			groupSessions[lf.seal.PredecessorSession] && groupSessions[lf.seal.SuccessorSession] {
+			continue
+		}
 		if lf.link != nil {
 			need[lf.link.PredecessorSession] = true
 			need[lf.link.SuccessorSession] = true
@@ -610,8 +722,15 @@ func VerifyBase(dir, base string, opts BaseVerifyOptions) (report BaseReport, re
 	// rather than vouching for each other.
 	endorsed := make(map[string]bool)
 	if !opts.LinksOnly {
-		betweenVerificationReads(dir)
-		reread := &evidenceReread{dir: dir}
+		betweenVerificationReads(dirs[0])
+		rereadByDir := make(map[string]*evidenceReread, len(dirs))
+		sessionDir := make(map[string]string, len(ix))
+		for _, d := range dirs {
+			rereadByDir[d] = &evidenceReread{dir: d, excluded: opts.ExcludedNames}
+			for sess := range ixByDir[d] {
+				sessionDir[sess] = d
+			}
+		}
 		endorsable := make(map[string]bool)
 		crossUsed := make(map[int]bool)
 		for _, s := range sessions {
@@ -641,7 +760,15 @@ func VerifyBase(dir, base string, opts BaseVerifyOptions) (report BaseReport, re
 					own = append(own, e)
 				}
 			}
-			verifyBaseChain(reread, ix, data[s], opts.TrustedKeys, own, endorsed[s], add, addChanged)
+			sDir := sessionDir[s]
+			if sDir == "" {
+				sDir = dirs[0]
+			}
+			sIx := ixByDir[sDir]
+			if sIx == nil {
+				sIx = ix
+			}
+			verifyBaseChain(rereadByDir[sDir], sIx, data[s], opts.TrustedKeys, own, endorsed[s], add, addChanged)
 		}
 		resolved := make(map[string]bool)
 		pending := sessions
@@ -675,7 +802,19 @@ func VerifyBase(dir, base string, opts BaseVerifyOptions) (report BaseReport, re
 	for _, s := range sessions {
 		checkBaseLink(data, s, opts, endorsed[s], add)
 	}
-	checkRecoveryClaims(dir, base, scoped, data, opts, successors, add)
+	for _, d := range dirs {
+		var dirScoped []chainLinkRecord
+		for _, lf := range linksByDir[d] {
+			if lf.seal != nil && lf.namePred == lf.seal.PredecessorSession &&
+				groupSessions[lf.seal.PredecessorSession] && groupSessions[lf.seal.SuccessorSession] {
+				continue
+			}
+			if _, in := lf.baseSession(base); in {
+				dirScoped = append(dirScoped, lf)
+			}
+		}
+		checkRecoveryClaims(d, base, dirScoped, data, opts, successors, add)
+	}
 	preds := make([]string, 0, len(successors))
 	for p := range successors {
 		preds = append(preds, p)
@@ -697,8 +836,11 @@ func VerifyBase(dir, base string, opts BaseVerifyOptions) (report BaseReport, re
 	// live recorders whose active shard grows; it makes no full-verification
 	// claim, so it does not refuse a directory that changed while it read.
 	if !opts.LinksOnly {
-		if err := checkShardSetUnchanged(dir, base, ix, sessions, links, data, addChanged, opts.ExcludeReceiptGroupSessions); err != nil {
-			return report, err
+		for _, d := range dirs {
+			dirIX := ixByDir[d]
+			if err := checkShardSetUnchanged(d, base, dirIX, baseSessions(dirIX, base), linksByDir[d], data, addChanged, opts); err != nil {
+				return report, err
+			}
 		}
 	}
 
@@ -706,6 +848,38 @@ func VerifyBase(dir, base string, opts BaseVerifyOptions) (report BaseReport, re
 		report.Chains = append(report.Chains, data[s].chain)
 	}
 	return report, nil
+}
+
+// groupMembershipChanged reports a changed gate only for the base's own
+// sessions and the endpoints of claims that can affect its report.
+func groupMembershipChanged(base string, links []chainLinkRecord, before, after map[string]bool) bool {
+	named := map[string]bool{}
+	for _, lf := range links {
+		if _, affectsBase := lf.baseSession(base); !affectsBase {
+			continue
+		}
+		named[lf.namePred] = true
+		if lf.link != nil {
+			named[lf.link.PredecessorSession], named[lf.link.SuccessorSession] = true, true
+		}
+		if lf.seal != nil {
+			named[lf.seal.PredecessorSession], named[lf.seal.SuccessorSession] = true, true
+		}
+	}
+	relevant := func(session string) bool {
+		return named[session] || isBaseChain(session, base)
+	}
+	for session := range before {
+		if relevant(session) && !after[session] {
+			return true
+		}
+	}
+	for session := range after {
+		if relevant(session) && !before[session] {
+			return true
+		}
+	}
+	return false
 }
 
 // fingerprintBaseShards binds even failed reads to their starting inventory.
@@ -980,14 +1154,8 @@ var errEvidenceChangedDuring = errors.New("evidence changed during verification"
 // This is best-effort detection for a recorder that should not be written
 // while it is verified. A same-size in-place rewrite of a shard by a process
 // with write access to dir can still go unseen.
-func checkShardSetUnchanged(dir, base string, ix evidenceIndex, sessions []string, links []chainLinkRecord, data map[string]*baseChainData, add func(kind, session, detail string), excludeGroups bool) error {
-	var final evidenceIndex
-	var err error
-	if excludeGroups {
-		final, err = indexRecorderFilesExcludingReceiptGroups(dir)
-	} else {
-		final, err = indexRecorderFiles(dir)
-	}
+func checkShardSetUnchanged(dir, base string, ix evidenceIndex, sessions []string, links []chainLinkRecord, data map[string]*baseChainData, add func(kind, session, detail string), opts BaseVerifyOptions) error {
+	final, err := opts.recorderIndex(dir, nil)
 	if err != nil {
 		return fmt.Errorf("re-listing sessions after verification: %w", err)
 	}
@@ -1098,16 +1266,17 @@ func shardIdentityChange(verified []os.FileInfo, paths []string) string {
 // verification reads, so a shard added or removed after the first reads is
 // seen.
 type evidenceReread struct {
-	dir  string
-	done bool
-	ix   evidenceIndex
-	err  error
+	excluded map[string]bool
+	dir      string
+	done     bool
+	ix       evidenceIndex
+	err      error
 }
 
 func (r *evidenceReread) index() (evidenceIndex, error) {
 	if !r.done {
 		r.done = true
-		r.ix, r.err = indexRecorderFiles(r.dir)
+		r.ix, r.err = indexRecorderFilesScoped(r.dir, r.excluded)
 	}
 	return r.ix, r.err
 }
@@ -1316,7 +1485,11 @@ func checkLinkedTail(pred *baseChainData, link ChainLink) error {
 
 // readSessionEntries reads every recorder entry of session, in shard order.
 func readSessionEntries(dir, session string) ([]recorder.Entry, error) {
-	ix, err := indexRecorderFiles(dir)
+	return readSessionEntriesScoped(dir, session, nil)
+}
+
+func readSessionEntriesScoped(dir, session string, excluded map[string]bool) ([]recorder.Entry, error) {
+	ix, err := indexRecorderFilesScoped(dir, excluded)
 	if err != nil {
 		return nil, err
 	}

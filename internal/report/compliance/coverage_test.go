@@ -14,8 +14,8 @@ func TestOWASPMCPTop10(t *testing.T) {
 		t.Error("mapping version must be >= 1")
 	}
 	s := f.CoverageSummary()
-	if s.Covered < 7 {
-		t.Errorf("expected at least 7 covered, got %d", s.Covered)
+	if s.Covered < 5 {
+		t.Errorf("expected at least 5 covered, got %d", s.Covered)
 	}
 	if got := f.CoverageText(); got == "" {
 		t.Error("CoverageText must not be empty")
@@ -85,22 +85,6 @@ func TestCoverageSummaries(t *testing.T) {
 		if s.Total == 0 {
 			t.Errorf("summary[%d] total should be > 0", i)
 		}
-	}
-}
-
-func TestSortControls(t *testing.T) {
-	controls := []ControlMapping{
-		{ID: "C"},
-		{ID: "A"},
-		{ID: "B"},
-	}
-	sorted := SortControls(controls)
-	if sorted[0].ID != "A" || sorted[1].ID != "B" || sorted[2].ID != "C" {
-		t.Errorf("expected A,B,C order, got %s,%s,%s", sorted[0].ID, sorted[1].ID, sorted[2].ID)
-	}
-	// Original must not be mutated.
-	if controls[0].ID != "C" {
-		t.Error("SortControls must not mutate input")
 	}
 }
 

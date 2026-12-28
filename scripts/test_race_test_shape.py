@@ -52,6 +52,21 @@ def job_block(workflow: str, name: str) -> str:
     return workflow[start:end]
 
 
+def race_workflow() -> str:
+    """Include the invoked shard body in each job for command and deadline mutations."""
+    ci = (ROOT / ".github/workflows/ci.yaml").read_text(encoding="utf-8")
+    body = (ROOT / "scripts/ci_race_shard.sh").read_text(encoding="utf-8")
+    for variant in ("oss", "enterprise"):
+        job = job_block(ci, f"test-{variant}-go126")
+        call = f'setsid --wait bash scripts/ci_race_shard.sh --variant {variant} --shard "$shard"'
+        if 'for shard in "$SHARD" "$PARTNER"; do' not in job or not any(
+            line.strip().startswith(call) for line in job.splitlines()
+        ):
+            raise ValueError(f"missing paired race invocation for {variant}")
+        ci = ci.replace(job, job + body + "\n", 1)
+    return ci
+
+
 def race_execution_counts(block: str) -> tuple[int, int]:
     runner_count = 0
     direct_count = 0
@@ -110,8 +125,12 @@ def ci_race_shape_errors(ci: str) -> list[str]:
             direct_count
             and '-p="$package_parallelism" -parallel=2' in job
             and "-timeout=25m -count=1" in job
-            and 'ci_test_packages.py --shard "$TEST_SHARD" --selector' in job
-            and '${test_selector:+"$test_selector"}' in job
+            and (
+                'ci_test_packages.py ${planner_tags[@]+"${planner_tags[@]}"} --shard "$shard" --selector'
+                if name.endswith("go126")
+                else 'ci_test_packages.py --shard "$TEST_SHARD" --selector'
+            ) in job
+            and '${selector_args[@]+"${selector_args[@]}"}' in job
         ):
             inline.append(name)
         else:
@@ -169,11 +188,11 @@ def ci_retry_budget_errors(ci: str) -> list[str]:
 
 class TestRaceTestShape(unittest.TestCase):
     def test_ci_job_budget_covers_the_timeout_retry(self) -> None:
-        ci = (ROOT / ".github/workflows/ci.yaml").read_text(encoding="utf-8")
+        ci = race_workflow()
         self.assertEqual(ci_retry_budget_errors(ci), [])
 
     def test_shortening_one_retry_budget_is_detected(self) -> None:
-        ci = (ROOT / ".github/workflows/ci.yaml").read_text(encoding="utf-8")
+        ci = race_workflow()
         name = "test-enterprise-go126"
         original = job_block(ci, name)
         shortened, count = re.subn(
@@ -189,7 +208,7 @@ class TestRaceTestShape(unittest.TestCase):
         )
 
     def test_package_timeout_cannot_substitute_for_an_attempt_deadline(self) -> None:
-        ci = (ROOT / ".github/workflows/ci.yaml").read_text(encoding="utf-8")
+        ci = race_workflow()
         name = "test-enterprise-go126"
         original = job_block(ci, name)
         unbounded, count = re.subn(r" --attempt-timeout-seconds [0-9]+", "", original)
@@ -201,7 +220,7 @@ class TestRaceTestShape(unittest.TestCase):
         )
 
     def test_package_timeout_too_close_to_attempt_deadline_is_detected(self) -> None:
-        ci = (ROOT / ".github/workflows/ci.yaml").read_text(encoding="utf-8")
+        ci = race_workflow()
         name = "test-oss-go126"
         original = job_block(ci, name)
         # A package timeout one minute inside the attempt deadline, the shape
@@ -214,7 +233,7 @@ class TestRaceTestShape(unittest.TestCase):
         )
 
     def test_attempt_deadline_changes_recompute_the_job_budget(self) -> None:
-        ci = (ROOT / ".github/workflows/ci.yaml").read_text(encoding="utf-8")
+        ci = race_workflow()
         name = "test-oss-go127"
         original = job_block(ci, name)
         longer, count = re.subn(r"--attempt-timeout-seconds [0-9]+", "--attempt-timeout-seconds 2400", original)
@@ -225,15 +244,25 @@ class TestRaceTestShape(unittest.TestCase):
         )
 
     def test_oss_proxy_shape_limits_package_fanout(self) -> None:
-        last = TEST_SPLITS["proxy"] - 1
-        cases = [(f"proxy-{index}", "-run=") for index in range(last)] + [(f"proxy-{last}", "-skip=")]
-        for shard, flag in cases:
+        from scripts.ci_test_packages import selector_args, shard_selector
+
+        saw_dual = False
+        for index in range(TEST_SPLITS["proxy"]):
+            shard = f"proxy-{index}"
+            flags = [arg.partition("=")[0] + "=" for arg in selector_args(shard_selector(shard))]
+            if len(flags) == 2:
+                saw_dual = True
             with self.subTest(shard=shard):
                 command = printed_command("--shard", shard)
 
                 self.assertIn("go test -race -p=1 -parallel=2 -count=1 -timeout=20m", command)
                 self.assertIn("github.com/luckyPipewrench/pipelock/internal/proxy", command)
-                self.assertIn(flag, command)
+                for flag in flags:
+                    self.assertIn(flag, command)
+                # Multi-flag selectors must be separate argv tokens, not one
+                # newline-joined flag string.
+                self.assertNotIn("\\n", command)
+        self.assertTrue(saw_dual, "expected at least one banded proxy shard with both -run= and -skip=")
 
     def test_unsplit_shard_has_no_test_selector(self) -> None:
         command = printed_command("--shard", "rest-0")
@@ -266,7 +295,7 @@ class TestRaceTestShape(unittest.TestCase):
 
     def test_local_and_release_targets_delegate_to_the_runner(self) -> None:
         makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
-        release = (ROOT / ".github/workflows/release.yaml").read_text(encoding="utf-8")
+        release = (ROOT / ".github/workflows/release-tests.yaml").read_text(encoding="utf-8")
 
         test_target = make_target_block(makefile, "test")
         self.assertEqual(test_target.count("$(MAKE) --no-print-directory test-sharded"), 1)
@@ -288,18 +317,42 @@ class TestRaceTestShape(unittest.TestCase):
         )
 
     def test_ci_keeps_the_same_race_shape_until_it_delegates_to_the_runner(self) -> None:
-        ci = (ROOT / ".github/workflows/ci.yaml").read_text(encoding="utf-8")
+        ci = race_workflow()
         self.assertEqual(ci_race_shape_errors(ci), [])
+
+    def test_workflow_selector_argv(self) -> None:
+        expansion = '${selector_args[@]+"${selector_args[@]}"}'
+        for path, expected in ((".github/workflows/ci.yaml", [2, 1, 1]),
+                               (".github/workflows/ci-flake-hunter.yaml", [1]),
+                               ("scripts/ci_race_shard.sh", [1])):
+            source = (ROOT / path).read_text(encoding="utf-8")
+            blocks = source.split('test_selector="$(python3 scripts/ci_test_packages.py ')[1:]
+            self.assertEqual(len(blocks), len(expected), path)
+            for block, calls in zip(blocks, expected):
+                planner, body = block.split("\n", 1)
+                self.assertRegex(planner, r'--selector\)" \|\| (?:exit|finish) \$\?')
+                splitter = re.search(r"(?ms)^\s*selector_args=\(\).*?^\s*fi$", body)
+                self.assertIsNotNone(splitter, path)
+                commands = body.replace("\\\n", " ").splitlines()
+                self.assertEqual(sum("go test " in line and expansion in line
+                                     and not line.lstrip().startswith("#") for line in commands), calls, path)
+                for flags in ([], ["-skip=^TestZ$"], ["-run=^Test[A-E]", r"-skip=^(?:TestA|TestB\w*)$"]):
+                    with self.subTest(path=path, planner=planner, flags=flags):
+                        script = ('test_selector="$1"\n' + splitter.group() +
+                                  '\nfor arg in ' + expansion + '; do echo "$arg"; done')
+                        result = subprocess.run(["bash", "-uc", script, "test", "\n".join(flags)],
+                                                check=True, capture_output=True, text=True)
+                        self.assertEqual(result.stdout.splitlines(), flags)
 
     def test_dropping_the_shard_selector_fails_the_contract(self) -> None:
         # Sub-shard package lists are identical. Without the selector each
         # sub-shard runs the whole tree, so the split silently doubles work
         # and the release partition check still passes: it builds its own
         # selectors and never reads this command line.
-        ci = (ROOT / ".github/workflows/ci.yaml").read_text(encoding="utf-8")
+        ci = race_workflow()
         first_producer = "test-oss-go126" if "  test-oss-go126:\n" in ci else "test-oss"
         original_job = job_block(ci, first_producer)
-        dropped = original_job.replace('${test_selector:+"$test_selector"}', "")
+        dropped = original_job.replace('${selector_args[@]+"${selector_args[@]}"}', "")
         self.assertNotEqual(dropped, original_job)
         drifted = ci.replace(original_job, dropped, 1)
         self.assertIn(
@@ -308,10 +361,10 @@ class TestRaceTestShape(unittest.TestCase):
         )
 
     def test_one_drifted_ci_race_job_fails_the_contract(self) -> None:
-        ci = (ROOT / ".github/workflows/ci.yaml").read_text(encoding="utf-8")
+        ci = race_workflow()
         first_producer = "test-oss-go126" if "  test-oss-go126:\n" in ci else "test-oss"
         original_job = job_block(ci, first_producer)
-        original_shape = 'go test -race -p="$package_parallelism" -parallel=2'
+        original_shape = 'go test ${tags[@]+"${tags[@]}"} -race -p="$package_parallelism" -parallel=2'
         self.assertEqual(original_job.count(original_shape), 1)
         drifted_job = original_job.replace(
             original_shape,
@@ -325,7 +378,7 @@ class TestRaceTestShape(unittest.TestCase):
         )
 
     def test_comment_mention_of_the_runner_does_not_disable_the_shape_contract(self) -> None:
-        ci = (ROOT / ".github/workflows/ci.yaml").read_text(encoding="utf-8")
+        ci = race_workflow()
         commented = "  # later: scripts/run-race-test.sh\n" + ci.replace(
             '-p="$package_parallelism" -parallel=2',
             "-p=8 -parallel=8",
@@ -334,25 +387,25 @@ class TestRaceTestShape(unittest.TestCase):
         self.assertTrue(any("drifted from shared shape" in error for error in errors), errors)
 
     def test_non_command_runner_mention_does_not_disable_the_shape_contract(self) -> None:
-        ci = (ROOT / ".github/workflows/ci.yaml").read_text(encoding="utf-8")
+        ci = race_workflow()
         mentioned = ci.replace(
-            "          set -o pipefail",
-            '          echo "scripts/run-race-test.sh is the preferred path"\n          set -o pipefail',
+            '          for shard in "$SHARD" "$PARTNER"; do',
+            '          echo "scripts/run-race-test.sh is the preferred path"\n          for shard in "$SHARD" "$PARTNER"; do',
             1,
         ).replace('-p="$package_parallelism" -parallel=2', "-p=8 -parallel=8")
         errors = ci_race_shape_errors(mentioned)
         self.assertTrue(any("drifted from shared shape" in error for error in errors), errors)
 
     def test_partial_runner_delegation_fails_the_contract(self) -> None:
-        ci = (ROOT / ".github/workflows/ci.yaml").read_text(encoding="utf-8")
+        ci = race_workflow()
         first_producer = "test-oss-go126" if "  test-oss-go126:\n" in ci else "test-oss"
         for prefix in ("", 'GOFLAGS="" ', "env GOFLAGS=-mod=readonly "):
             with self.subTest(prefix=prefix):
                 mixed = ci.replace(
-                    "          set -o pipefail",
-                    "          scripts/run-race-test.sh --shard proxy\n          set -o pipefail",
+                    '          for shard in "$SHARD" "$PARTNER"; do',
+                    '          scripts/run-race-test.sh --shard proxy\n          for shard in "$SHARD" "$PARTNER"; do',
                     1,
-                ).replace("go test -race", f"{prefix}go test -race", 1)
+                ).replace('go test ${tags[@]+"${tags[@]}"} -race', prefix + 'go test ${tags[@]+"${tags[@]}"} -race', 1)
                 self.assertIn(
                     f"CI race jobs mixed runner delegation with direct race execution: ['{first_producer}']",
                     ci_race_shape_errors(mixed),

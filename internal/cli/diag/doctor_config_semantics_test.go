@@ -196,7 +196,7 @@ func TestDoctorConfigSemantics(t *testing.T) {
 				cfg.ResponseScanning.ExemptDomains = []string{testExemptHost}
 			},
 			wantWarn:         1,
-			wantDetailSubstr: "responses are fully unscanned for injection",
+			wantDetailSubstr: "can stream unscanned",
 			wantNextSubstr:   "response_scanning.size_exempt_domains",
 		},
 		{
@@ -532,14 +532,14 @@ func TestDoctorConfigSemantics(t *testing.T) {
 			wantWarn: 0,
 		},
 		{
-			name: "request header ignore entry NOT flagged in all header mode",
+			name: "request header ignore entry advisory in all header mode",
 			mutate: func(cfg *config.Config) {
 				cfg.RequestBodyScanning.Enabled = true
 				cfg.RequestBodyScanning.ScanHeaders = true
 				cfg.RequestBodyScanning.HeaderMode = config.HeaderModeAll
 				cfg.RequestBodyScanning.IgnoreHeaders = []string{"X-Provider-Trace"}
 			},
-			wantWarn: 0,
+			wantWarn: 1,
 		},
 		{
 			name: "query entropy param exclusion with complete metadata is NOT flagged",
@@ -821,7 +821,7 @@ func TestConfigSemanticHelperBranches(t *testing.T) {
 		t.Fatalf("operatorAddedStrings = %v, want [tls.vendor.example]", added)
 	}
 
-	headers := operatorAddedHeaderNames([]string{"", "accept", "X-Provider-Trace"}, defaultRequestBodyIgnoreHeaders())
+	headers := operatorAddedHeaderNames([]string{"", "accept-encoding", "X-Provider-Trace"}, defaultRequestBodyIgnoreHeaders())
 	if len(headers) != 1 || headers[0] != "X-Provider-Trace" {
 		t.Fatalf("operatorAddedHeaderNames = %v, want [X-Provider-Trace]", headers)
 	}
@@ -844,6 +844,36 @@ func TestConfigSemanticHelperBranches(t *testing.T) {
 	})
 	if !strings.Contains(detail, "header ignore-list scanning is disabled") {
 		t.Fatalf("fallback inert detail = %q", detail)
+	}
+	for _, tc := range []struct {
+		name string
+		cfg  config.RequestBodyScanning
+		want string
+		ban  string
+	}{
+		{
+			name: "body scanning disabled",
+			cfg:  config.RequestBodyScanning{Enabled: false, ScanHeaders: true, HeaderMode: config.HeaderModeAll},
+			want: "core DLP floor, is off",
+			ban:  "still applies",
+		},
+		{
+			name: "scan headers disabled",
+			cfg:  config.RequestBodyScanning{Enabled: true, ScanHeaders: false, HeaderMode: config.HeaderModeAll},
+			want: "core DLP floor, is off",
+			ban:  "still applies",
+		},
+		{
+			name: "sensitive mode keeps floor active",
+			cfg:  config.RequestBodyScanning{Enabled: true, ScanHeaders: true, HeaderMode: config.HeaderModeSensitive},
+			want: "still applies to forwarded headers",
+			ban:  "is off",
+		},
+	} {
+		next := requestHeaderIgnoreListInertNext(tc.cfg)
+		if !strings.Contains(next, tc.want) || strings.Contains(next, tc.ban) {
+			t.Fatalf("%s: requestHeaderIgnoreListInertNext = %q", tc.name, next)
+		}
 	}
 
 	findings := []ConfigSemanticFinding{
@@ -952,8 +982,8 @@ response_scanning:
 	if sizeIdx >= broadIdx || patternIdx >= broadIdx {
 		t.Fatalf("doctor must recommend narrow knobs before broad exempt_domains warning:\n%s", out)
 	}
-	if !strings.Contains(out, "responses are fully unscanned for injection") ||
-		!strings.Contains(out, "oversized over-cap responses") {
+	if !strings.Contains(out, "can stream unscanned") ||
+		!strings.Contains(out, "Event streams and declared SVG stay on separate paths") {
 		t.Fatalf("doctor output missing full-unscanned over-cap warning:\n%s", out)
 	}
 }
@@ -1002,7 +1032,7 @@ request_body_scanning:
   scan_headers: true
   header_mode: all
   ignore_headers:
-    - Accept
+    - Accept-Encoding
 `
 	if err := os.WriteFile(cfgPath, []byte(body), 0o600); err != nil {
 		t.Fatal(err)
@@ -1015,7 +1045,7 @@ request_body_scanning:
 	findings := AnalyzeConfigSemantics(cfg)
 	for _, finding := range findings {
 		if finding.Scope == "request_body_scanning.ignore_headers" &&
-			finding.Subject == "accept" &&
+			finding.Subject == "accept-encoding" &&
 			finding.Kind == ConfigSemanticKindInert {
 			t.Fatalf("default header was flagged inert: %+v", finding)
 		}
@@ -1093,7 +1123,7 @@ func TestDoctorConfigSemanticsAnalyzerRefactorGolden(t *testing.T) {
     "configured": true,
     "reachable": false,
     "enforcing": false,
-    "detail": "response_scanning.exempt_domains is set while response_scanning.enabled=false; the full-trust streaming bypass is inactive, but immutable core response findings may still be treated as trusted/warn-only for matching hosts",
+    "detail": "response_scanning.exempt_domains is set while response_scanning.enabled=false; the full-trust streaming bypass is inactive, but if the config asks for the built-in wording rules, core findings may still be treated as trusted/warn-only for matching hosts",
     "next": "prefer narrower knobs first: use response_scanning.size_exempt_domains for large-response false positives, or dlp.patterns[].exempt_domains for one noisy DLP pattern; enable response_scanning only when the whole host should get the broad full-trust streaming bypass, or remove the broad list"
   }
 ]`), "PIPELOCK_DOCTOR", "`pipelock doctor`")
@@ -1120,5 +1150,28 @@ func TestDoctorResponseExemptWithScannerOffIsAdvisory(t *testing.T) {
 	}
 	if !found {
 		t.Fatal("no response exempt_domains finding")
+	}
+}
+
+func TestDoctorConfigSemanticsForwardedIgnoreHeaders(t *testing.T) {
+	for _, mode := range []string{config.HeaderModeSensitive, config.HeaderModeAll} {
+		for _, header := range []string{"User-Agent", "Accept", "Content-Type", "X-Provider-Trace"} {
+			cfg := config.Defaults()
+			cfg.ApplyDefaults()
+			cfg.RequestBodyScanning.HeaderMode = mode
+			cfg.RequestBodyScanning.IgnoreHeaders = []string{header}
+			found := false
+			for _, finding := range AnalyzeConfigSemantics(cfg) {
+				if finding.Scope == ConfigScopeRequestBodyIgnoreHeaders && finding.Subject == strings.ToLower(header) {
+					found = true
+					if !strings.Contains(finding.Detail+finding.Next, "immutable core DLP floor") {
+						t.Fatalf("warning omits core floor: %+v", finding)
+					}
+				}
+			}
+			if !found {
+				t.Fatalf("missing forwarded header warning for %s in %s", header, mode)
+			}
+		}
 	}
 }

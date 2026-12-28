@@ -20,6 +20,8 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/luckyPipewrench/pipelock/internal/testport"
+
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/deferred"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/tools"
@@ -564,6 +566,7 @@ func TestHTTPListener_ContractDiscoveryRefusalClosesIntent(t *testing.T) {
 			if status, body := f.call(t, tc.mirror, "first"); status != tc.want {
 				t.Fatalf("status=%d body=%s", status, body)
 			}
+			h.waitForListenerOutcome(t)
 			if err := h.rec.Close(); err != nil {
 				t.Fatal(err)
 			}
@@ -1233,7 +1236,7 @@ func TestContractDiscoveryPageInspectionFailures(t *testing.T) {
 	for _, mode := range []string{"invalid URL", "network", "byte budget", "identity changed", "notification then response", "broken compression", "bad cursor"} {
 		t.Run(mode, func(t *testing.T) {
 			opts := paramContractOpts(t)
-			up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			up := testport.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				if mode == "broken compression" {
 					w.Header().Set("Content-Encoding", "gzip")
 					_, _ = io.WriteString(w, "broken")

@@ -28,9 +28,12 @@ const (
 // Verify status/category constants mirrored from verify_install.go to avoid
 // circular imports with the parent cli package.
 const (
-	verifyStatusPass = "pass"
-	verifyStatusFail = "fail"
-	verifyStatusNA   = "not_applicable"
+	verifyStatusPass     = "pass"
+	verifyStatusFail     = "fail"
+	verifyStatusInactive = "inactive"
+	verifyStatusNA       = "not_applicable"
+
+	verifyCheckInjection = "scanning_injection"
 
 	verifyCatScanning    = "scanning"
 	verifyCatContainment = "containment"
@@ -196,6 +199,10 @@ func scoreDetectionCoverage(sim *audit.SimulateResult) AssessmentSection {
 			Total:         0,
 		}
 	}
+	detail := fmt.Sprintf("%d/%d scenarios detected", sim.Passed, sim.Total-sim.KnownLimits)
+	if sim.OptionalOff != "" {
+		detail += ". " + sim.OptionalOff
+	}
 	return AssessmentSection{
 		SchemaVersion: assessSchemaVersion,
 		ID:            sectionDetectionCoverage,
@@ -203,7 +210,7 @@ func scoreDetectionCoverage(sim *audit.SimulateResult) AssessmentSection {
 		Score:         sim.Percentage,
 		MaxScore:      100,
 		Grade:         gradeFromPercentage(sim.Percentage),
-		Detail:        fmt.Sprintf("%d/%d scenarios detected", sim.Passed, sim.Total-sim.KnownLimits),
+		Detail:        detail,
 		Applicable:    sim.Total - sim.KnownLimits,
 		Total:         sim.Total,
 	}
@@ -271,15 +278,25 @@ func scoreDeploymentVerification(verify *diag.VerifyReport) AssessmentSection {
 		}
 	}
 
-	applicable, passed := 0, 0
+	applicable, passed, optionalOff := 0, 0, 0
 	for _, c := range verify.Checks {
 		if c.Status == verifyStatusNA {
+			continue
+		}
+		if optionalCheckOff(c) {
+			optionalOff++
 			continue
 		}
 		applicable++
 		if c.Status == verifyStatusPass {
 			passed++
 		}
+	}
+
+	// Nothing else was verified, so an optional check that is off can't earn
+	// full credit by itself.
+	if applicable == 0 {
+		applicable = optionalOff
 	}
 
 	// All recorded checks were N/A (e.g., host-mode run with no containment
@@ -301,6 +318,10 @@ func scoreDeploymentVerification(verify *diag.VerifyReport) AssessmentSection {
 	}
 
 	pct := (passed * 100) / applicable
+	detail := fmt.Sprintf("%d/%d applicable checks passed", passed, applicable)
+	if optionalOff > 0 {
+		detail += fmt.Sprintf(", %d optional check off", optionalOff)
+	}
 	return AssessmentSection{
 		SchemaVersion: assessSchemaVersion,
 		ID:            sectionDeploymentVerification,
@@ -308,10 +329,17 @@ func scoreDeploymentVerification(verify *diag.VerifyReport) AssessmentSection {
 		Score:         pct,
 		MaxScore:      100,
 		Grade:         gradeFromPercentage(pct),
-		Detail:        fmt.Sprintf("%d/%d applicable checks passed", passed, applicable),
+		Detail:        detail,
 		Applicable:    applicable,
 		Total:         len(verify.Checks),
 	}
+}
+
+// optionalCheckOff reports whether the injection check didn't run because the
+// config leaves the optional built-in wording rules off. It is reported but
+// doesn't count against the score. No other check is optional.
+func optionalCheckOff(c diag.VerifyReportCheck) bool {
+	return c.Name == verifyCheckInjection && c.Status == verifyStatusInactive && c.Evidence[diag.VerifyEvidenceOptional] == "true"
 }
 
 // scoreMCPProtection produces the MCP protection section from discover output.
@@ -527,6 +555,8 @@ func auditRemediation(category string) string {
 		return "Add DLP patterns or enable env leak scanning with `dlp: {scan_env: true}`."
 	case "Response Scanning":
 		return "Enable response scanning with `response_scanning: {enabled: true, action: block}`."
+	case audit.CategoryPhraseCheck:
+		return "Optional. Under `prompt_injection_detection`, `enabled: true` runs the built-in phrase check. `action: warn` there only logs matches; otherwise each check follows its own action, such as `response_scanning.action`."
 	case "MCP Tool Scanning":
 		return "Enable MCP tool scanning with `mcp_tool_scanning: {enabled: true, action: block}`."
 	case "MCP Tool Policy":
@@ -622,10 +652,13 @@ func generateFindings(sources AssessSources) []Finding {
 		}
 	}
 
-	// From verify-install: each check with Status=="fail".
+	// From verify-install: each check with Status=="fail", and each control the
+	// config leaves inactive. An inactive control is not a failed check, but the
+	// assessment still scores it as unverified and keeps reporting it, so a
+	// deployment does not look better because verify-install now says so plainly.
 	if sources.VerifyInstall != nil {
 		for _, c := range sources.VerifyInstall.Checks {
-			if c.Status != verifyStatusFail {
+			if c.Status != verifyStatusFail && c.Status != verifyStatusInactive {
 				continue
 			}
 			sev := assessSevHigh
@@ -634,17 +667,27 @@ func generateFindings(sources AssessSources) []Finding {
 			}
 			evidence, _ := json.Marshal(map[string]string{
 				"check":  c.Name,
-				"status": verifyStatusFail,
+				"status": c.Status,
 				"detail": c.Detail,
 			})
+			title := fmt.Sprintf("Verification check %q failed: %s", c.Name, c.Detail)
+			remediation := fmt.Sprintf("Investigate why the %s check failed. Run `pipelock diagnose` for detailed diagnostics.", c.Name)
+			if c.Status == verifyStatusInactive {
+				title = fmt.Sprintf("Verification check %q is inactive in this config: %s", c.Name, c.Detail)
+				remediation = fmt.Sprintf("Enable the control behind the %s check if the deployment needs it; otherwise record that it is intentionally off.", c.Name)
+			}
+			if optionalCheckOff(c) {
+				sev = assessSevInfo
+				remediation = auditRemediation(audit.CategoryPhraseCheck)
+			}
 			findings = append(findings, Finding{
 				SchemaVersion: assessSchemaVersion,
 				ID:            "find-verify-" + c.Name,
 				Severity:      sev,
 				Category:      c.Category,
 				Source:        sourceVerifyInstall,
-				Title:         fmt.Sprintf("Verification check %q failed: %s", c.Name, c.Detail),
-				Remediation:   fmt.Sprintf("Investigate why the %s check failed. Run `pipelock diagnose` for detailed diagnostics.", c.Name),
+				Title:         title,
+				Remediation:   remediation,
 				Evidence:      evidence,
 			})
 		}

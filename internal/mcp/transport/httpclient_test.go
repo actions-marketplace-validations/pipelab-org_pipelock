@@ -19,6 +19,10 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/luckyPipewrench/pipelock/internal/testport"
+
+	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
 
 const (
@@ -259,6 +263,25 @@ func TestHTTPClient_SSEResponse(t *testing.T) {
 	_, err = reader.ReadMessage()
 	if !errors.Is(err, io.EOF) {
 		t.Errorf("expected io.EOF after SSE events, got %v", err)
+	}
+}
+
+func TestIsStreamingResponseKeepsReaderWrappers(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		reader MessageReader
+		stream bool
+	}{
+		{"plain", NewStdioReader(strings.NewReader("")), false},
+		{"sse", &closingSSEReader{}, true},
+		{"session", &sessionResponseReader{reader: &closingSSEReader{}}, true},
+		{"initialize", &initializeResponseReader{reader: &sessionResponseReader{reader: &closingSSEReader{}}}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := IsStreamingResponse(tc.reader); got != tc.stream {
+				t.Fatalf("streaming = %t, want %t", got, tc.stream)
+			}
+		})
 	}
 }
 
@@ -673,6 +696,12 @@ func TestHTTPClient_OpenGETStream_405(t *testing.T) {
 	if !strings.Contains(err.Error(), "405") {
 		t.Errorf("error should mention 405, got: %v", err)
 	}
+
+	observations := 0
+	reader, err := c.OpenObservedGETStream(t.Context(), func() { observations++ })
+	if reader != nil || !errors.Is(err, ErrStreamNotSupported) || observations != 1 {
+		t.Fatalf("observed 405: reader=%v error=%v observations=%d", reader, err, observations)
+	}
 }
 
 func TestHTTPClient_OpenGETStream_ErrorOmitsBody(t *testing.T) {
@@ -908,7 +937,7 @@ func TestHTTPClient_DeleteSession_ServerError(t *testing.T) {
 }
 
 func TestHTTPClient_DeleteSession_ConnectionError(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := testport.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost {
 			w.Header().Set("Mcp-Session-Id", "sess-conn-err")
 			w.Header().Set("Content-Type", "application/json")
@@ -956,7 +985,7 @@ func TestHTTPClient_DeleteSession_MalformedResponseLogsSentinel(t *testing.T) {
 }
 
 func TestHTTPClient_DeleteSession_ConnectionError_NilLog(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := testport.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost {
 			w.Header().Set("Mcp-Session-Id", "sess-nil-log")
 			w.Header().Set("Content-Type", "application/json")
@@ -1765,7 +1794,34 @@ func TestHTTPClient_GETStreamCarriesPipelockToken(t *testing.T) {
 		if got != token {
 			t.Fatalf("GET stream token = %q, want %q", got, token)
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(testwait.Deadline(5 * time.Second)):
 		t.Fatal("GET stream never reached the server")
+	}
+}
+
+func TestHTTPClient_ObservesMessageRoundTrip(t *testing.T) {
+	server := testport.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	t.Cleanup(server.Close)
+	client := NewHTTPClient(server.URL, nil)
+	for _, closed := range []bool{false, true} {
+		if closed {
+			server.Close()
+		}
+		var calls int
+		var observed error
+		r, err := client.SendMessageWithOptions(t.Context(), []byte(`{"jsonrpc":"2.0","method":"notifications/initialized"}`), HTTPMessageOptions{
+			ObserveRoundTrip: func(err error) {
+				calls++
+				observed = err
+			},
+		})
+		if r != nil {
+			drain(t, r)
+		}
+		if calls != 1 || (observed != nil) != closed || (err != nil) != closed {
+			t.Fatalf("closed=%t: callback calls=%d error=%v, send error=%v", closed, calls, observed, err)
+		}
 	}
 }

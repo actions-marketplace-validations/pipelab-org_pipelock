@@ -13,13 +13,20 @@ from __future__ import annotations
 
 import copy
 import json
+import os
+import select
+import shutil
+import signal
 import re
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
 import yaml
+
+from scripts import ci_test_packages
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -27,7 +34,7 @@ WORKFLOW = ROOT / ".github" / "workflows" / "ci.yaml"
 SHARDS = {
     "proxy-0", "proxy-1", "proxy-2", "proxy-3", "proxy-4", "proxy-5", "proxy-6", "proxy-7", "proxy-8",
     "scanner-0", "scanner-1", "scanner-2", "scanner-3", "scanner-4",
-    "mcp-0", "mcp-1", "mcp-2", "mcp-3", "mcp-4", "mcp-5", "mcp-6", "mcp-7",
+    "mcp-0", "mcp-1", "mcp-2", "mcp-3", "mcp-4", "mcp-5", "mcpsub-0", "mcpsub-1",
     "runtime-0", "runtime-1",
     "rest-0", "rest-1", "rest-2", "rest-3", "rest-4", "rest-5", "rest-6", "rest-7",
 }
@@ -64,13 +71,13 @@ SKIP_CARVEOUT_CONDITION = (
 RACE_PRODUCERS = {"test-oss-go126", "test-enterprise-go126"}
 RACE_AGGREGATE = "race-go126"
 RACE_LANE_CONDITION = "${{ github.event_name == 'push' }}"
-RACE_AGGREGATE_CONDITION = "${{ always() && github.event_name == 'push' }}"
-# Concurrent-job cap per race matrix. The main race lane gets six per build
-# variant; the Go 1.27 matrix, which runs beside a pull request's own no-race
-# lane, gets ten under the 60-job GitHub Team limit.
+RACE_AGGREGATE_CONDITION = "${{ !cancelled() && github.event_name == 'push' }}"
+# Concurrent-job cap per race matrix. The main race lane gets sixteen per build
+# variant, 32 of the 60-job GitHub Team limit; the Go 1.27 matrix, which runs
+# beside a pull request's own no-race lane, gets ten.
 RACE_MAX_PARALLEL = {
-    "test-oss-go126": 6,
-    "test-enterprise-go126": 6,
+    "test-oss-go126": 16,
+    "test-enterprise-go126": 16,
     "test-oss-go127": 10,
     "test-enterprise-go127": 10,
 }
@@ -86,7 +93,7 @@ UNIT_CACHE_SAVE_CONDITION = (
 # A documentation-only pull request skips these Go producers; test (1.26)
 # accepts the skip only with a successful classifier that said docs_only.
 DOCS_CARVEOUT_AGGREGATE = "test-go126"
-DOCS_CARVEOUT_PRODUCERS = {UNIT_PRODUCER, "test-subprocess-coverage", "guard-conformance"}
+DOCS_CARVEOUT_PRODUCERS = {UNIT_PRODUCER, "test-subprocess-coverage", "guard-conformance", "test-changed-race-go126"}
 DOCS_SKIP_CONDITION = (
     "${{ !cancelled() && needs.security-scan.result == 'success' "
     "&& needs.changed-files.outputs.docs_only != 'true' "
@@ -202,7 +209,7 @@ def execute_gate(
     with tempfile.TemporaryDirectory(prefix="pipelock-ci-gate-") as temp_dir:
         completed = subprocess.run(
             [
-                "/usr/bin/bash", "-eo", "pipefail", "-c",
+                str(Path(shutil.which("bash") or "/bin/bash").resolve()), "-eo", "pipefail", "-c",
                 substitute_needs_results(
                     run.replace(POLICY_OUTPUT, go_toolchain).replace(DOCS_OUTPUT, docs_only).replace(TREE_OUTPUT, queue_tree),
                     results,
@@ -363,6 +370,41 @@ def skip_carveout_errors(jobs: dict) -> list[str]:
     return errors
 
 
+
+def matrix_shards(job: dict) -> list[str]:
+    """Every shard a matrix runs, in order, whether listed or paired per runner."""
+    matrix = job.get("strategy", {}).get("matrix", {})
+    if "shard" in matrix:
+        return list(matrix["shard"])
+    shards = []
+    for entry in matrix.get("include", []) or []:
+        shards.append(entry.get("shard"))
+        if "partner" in entry:
+            shards.append(entry["partner"])
+    return shards
+
+
+def race_pair_errors(jobs: dict) -> list[str]:
+    """Paired race matrices run every planner shard exactly once, two per runner."""
+    errors = []
+    for producer in sorted(RACE_PRODUCERS):
+        matrix = jobs.get(producer, {}).get("strategy", {}).get("matrix", {})
+        if set(matrix) != {"include"}:
+            errors.append(f"{producer} must use only an include matrix")
+        include = matrix.get("include")
+        if not isinstance(include, list) or not include:
+            errors.append(f"{producer} must pair its shards two per runner")
+            continue
+        for entry in include:
+            if not isinstance(entry, dict) or set(entry) != {"shard", "partner"}:
+                errors.append(f"{producer} has a malformed shard pair {entry!r}")
+            elif entry["shard"].startswith("proxy-") and entry["partner"].startswith("proxy-"):
+                errors.append(f"{producer} pairs two proxy shards on one runner")
+        shards = matrix_shards(jobs[producer])
+        if sorted(shards) != sorted(SHARDS) or len(shards) != len(set(shards)):
+            errors.append(f"{producer} does not run every planner shard exactly once")
+    return errors
+
 def race_lane_errors(jobs: dict) -> list[str]:
     """Pin the Go 1.26 race lane to main-side events and a bounded footprint.
 
@@ -493,6 +535,23 @@ def unit_cache_errors(unit: dict) -> list[str]:
     return errors
 
 
+# Stops a hung subprocess. Passing runs finish far sooner; a tighter value would
+# only fail tests on a busy machine.
+HANG_GUARD = 60
+
+
+def wait_until_gone(pid: int, deadline: float = HANG_GUARD) -> bool:
+    """True once pid no longer exists; a killed process can linger briefly as a zombie."""
+    end = time.monotonic() + deadline
+    while time.monotonic() < end:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        time.sleep(0.05)
+    return False
+
+
 def step_runs_unconditionally(step: dict) -> bool:
     """Return True when a step cannot skip after its job has already started.
 
@@ -527,9 +586,9 @@ def topology_errors(jobs: dict) -> list[str]:
         if any(producer not in jobs for producer in (oss, enterprise, replay, aggregate)):
             continue
 
-        if set(jobs[oss]["strategy"]["matrix"]["shard"]) != SHARDS:
+        if set(matrix_shards(jobs[oss])) != SHARDS:
             errors.append(f"{oss} does not preserve the shard set")
-        if set(jobs[enterprise]["strategy"]["matrix"]["shard"]) != SHARDS:
+        if set(matrix_shards(jobs[enterprise])) != SHARDS:
             errors.append(f"{enterprise} does not preserve the shard set")
 
         aggregate_needs = set(jobs[aggregate].get("needs", []))
@@ -585,6 +644,7 @@ def topology_errors(jobs: dict) -> list[str]:
 
     errors.extend(skip_carveout_errors(jobs))
     errors.extend(race_lane_errors(jobs))
+    errors.extend(race_pair_errors(jobs))
     errors.extend(unit_lane_errors(jobs))
 
     missing_required = REQUIRED_PRODUCERS - jobs.keys()
@@ -629,6 +689,98 @@ def topology_errors(jobs: dict) -> list[str]:
 
 
 class CIWorkflowTopologyTest(unittest.TestCase):
+    def test_evidence_report_is_independent(self):
+        jobs = workflow_jobs()
+        job = jobs['test-evidence-report']
+        self.assertIs(job['continue-on-error'], True)
+        self.assertEqual(job['needs'], ['security-scan', 'changed-files'])
+        self.assertEqual(job['if'], "${{ !cancelled() && needs.security-scan.result == 'success' && github.event_name == 'pull_request' && needs.changed-files.outputs.test_evidence != 'false' }}")
+        self.assertEqual(jobs['changed-files']['outputs']['test_evidence'], '${{ steps.evidence_paths.outputs.changed }}')
+        for name, other in jobs.items():
+            needs = other.get('needs', [])
+            if isinstance(needs, str):
+                needs = [needs]
+            self.assertNotIn('test-evidence-report', needs, name)
+
+    def test_evidence_report_covers_both_builds_and_publishes_failures(self):
+        jobs = workflow_jobs()
+        job = jobs['test-evidence-report']
+        self.assertEqual({(e['variant'], e['tags']) for e in job['strategy']['matrix']['include']},
+                         {('oss', ''), ('enterprise', 'enterprise')})
+        steps = {s.get('name'): s for s in job['steps']}
+        self.assertEqual(steps['Produce test evidence']['env']['TAGS'], '${{ matrix.tags }}')
+        detect = next(s for s in jobs['changed-files']['steps'] if s.get('id') == 'evidence_paths')
+        self.assertEqual(detect['if'], "${{ github.event_name == 'pull_request' }}")
+        with tempfile.TemporaryDirectory() as temp:
+            cwd = Path(temp)
+            # The detect step, as written, on a path named exactly testdata
+            # (a symlink to a fixture tree changes no file below it).
+            fake_git = cwd / 'bin' / 'git'
+            fake_git.parent.mkdir()
+            fake_git.write_text('#!/bin/sh\nif [ "$1" = merge-base ]; then echo base; else printf "p/testdata\\0"; fi\n')
+            fake_git.chmod(0o700)
+            out = cwd / 'out'
+            env = {'PATH': f'{fake_git.parent}:/usr/bin:/bin', 'BASE_SHA': 'b', 'HEAD_SHA': 'h',
+                   'RUNNER_TEMP': temp, 'GITHUB_OUTPUT': str(out)}
+            subprocess.run(['bash', '-c', detect['run']], cwd=cwd, env=env, check=True, timeout=60)
+            self.assertIn('changed=true', out.read_text(encoding='utf-8'))
+            # The report step, as written: a failing report still lands in the
+            # job summary, and the step keeps the failing exit status.
+            (cwd / 'scripts').mkdir()
+            (cwd / 'scripts' / 'ci_test_evidence.py').write_text(
+                'import sys\nopen("test-evidence.md", "w").write("partial summary\\n")\nsys.exit(1)\n')
+            summary = cwd / 'summary.md'
+            env.update(GITHUB_STEP_SUMMARY=str(summary), TAGS='enterprise')
+            result = subprocess.run(['bash', '-c', steps['Produce test evidence']['run']], cwd=cwd, env=env, timeout=60)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn('partial summary', summary.read_text(encoding='utf-8'))
+
+    def test_evidence_fallback_never_reads_as_clean(self):
+        # Execute the workflow's fallback shell exactly as written. A report
+        # survives only when the step succeeded, or when the script itself
+        # recorded an incomplete run (its stage names what failed).
+        step = next(s for s in workflow_jobs()['test-evidence-report']['steps']
+                    if s.get('name') == 'Ensure incomplete report exists')
+        # The shell below is run with these values injected, so the workflow
+        # must bind each one the same way, or the injection proves nothing.
+        self.assertEqual(step['env'], {
+            'REPORT_OUTCOME': '${{ steps.report.outcome }}',
+            'MATRIX_VARIANT': '${{ matrix.variant }}',
+            'TAGS': '${{ matrix.tags }}',
+            'BASE_SHA': '${{ github.event.pull_request.base.sha }}',
+            'HEAD_SHA': '${{ github.event.pull_request.head.sha }}',
+        })
+        script = ROOT / 'scripts' / 'ci_test_evidence.py'
+        good = {'schema': 'test-evidence-report/v1', 'incomplete': False, 'tests': []}
+        own = {'schema': 'test-evidence-report/v1', 'incomplete': True, 'stage': 'changed-tests'}
+        cases = [
+            ('missing', 'success', None, 'workflow'),
+            ('kept on success', 'success', json.dumps(good), None),
+            ('script incomplete kept', 'failure', json.dumps(own), 'changed-tests'),
+            ('complete-looking after failure', 'failure', json.dumps(good), 'workflow'),
+            ('garbage', 'failure', '{trunc', 'workflow'),
+            ('wrong schema on success', 'success', json.dumps({'schema': 'other', 'incomplete': False}), 'workflow'),
+        ]
+        for label, outcome, content, stage in cases:
+            with self.subTest(label), tempfile.TemporaryDirectory() as temp:
+                cwd = Path(temp)
+                (cwd / 'scripts').mkdir()
+                (cwd / 'scripts' / 'ci_test_evidence.py').symlink_to(script)
+                if content is not None:
+                    (cwd / 'test-evidence.json').write_text(content, encoding='utf-8')
+                env = {'PATH': '/usr/bin:/bin', 'REPORT_OUTCOME': outcome, 'BASE_SHA': 'b', 'HEAD_SHA': 'h',
+                       'TAGS': 'enterprise', 'MATRIX_VARIANT': 'enterprise'}
+                subprocess.run(['bash', '-e', '-c', step['run']], cwd=cwd, env=env, check=True, timeout=60)
+                data = json.loads((cwd / 'test-evidence.json').read_text(encoding='utf-8'))
+                if stage is None:
+                    self.assertEqual(data, good)
+                else:
+                    self.assertIs(data['incomplete'], True)
+                    self.assertEqual(data['stage'], stage)
+                    if stage == 'workflow':
+                        # The enterprise leg's fallback must not label itself OSS.
+                        self.assertEqual(data['tags'], 'enterprise')
+
     def test_receipt_load_failure_artifacts(self):
         jobs = yaml.safe_load(WORKFLOW.read_text())["jobs"]
         for name in ("test-unit-go126", "test-oss-go126", "test-oss-go127", "test-enterprise-go126", "test-enterprise-go127", "test-changed-race-go126"):
@@ -642,7 +794,10 @@ class CIWorkflowTopologyTest(unittest.TestCase):
                 self.assertEqual(tests[0]["env"]["RECEIPT_LOAD_EVIDENCE_DIR"], "${{ runner.temp }}/receipt-load-evidence")
                 steps = [s for s in job["steps"] if s.get("name") == "Upload receipt-load failure evidence"]
                 self.assertEqual(len(steps), 1)
-                self.assertEqual(steps[0]["if"], "${{ failure() }}")
+                # A paired race shard can fail while its partner runs on; if the
+                # job is then cancelled, failure() never fires for that shard.
+                paired = name in RACE_PRODUCERS
+                self.assertEqual(steps[0]["if"], "${{ failure() || cancelled() }}" if paired else "${{ failure() }}")
                 matrix = job["strategy"]["matrix"]
                 self.assertTrue(all("${{ matrix.%s }}" % key in steps[0]["with"]["name"] for key in matrix if key != "include"))
                 self.assertEqual(steps[0]["with"]["retention-days"], 7)
@@ -813,14 +968,14 @@ test "${{ needs.test-replay-go127.result }}" = "success"
 
     def test_changed_race_measurements_feed_required_check_on_every_event(self):
         job = self.jobs["test-changed-race-go126"]
-        self.assertNotIn("if", job, "non-Go PRs still need a successful check")
-        self.assertEqual(job["needs"], ["security-scan"])
+        self.assertIn("github.event_name == 'push'", job["if"])
+        self.assertEqual(job["needs"], ["security-scan", "changed-files"])
         self.assertEqual(job["strategy"]["matrix"], {"variant": ["oss", "enterprise"]})
         self.assertIn("test-changed-race-go126", self.jobs["test-go126"]["needs"])
         run = "\n".join(step.get("run", "") for step in job["steps"])
         self.assertIn("--measure-changed-tests", run)
         self.assertIn("--changed-tests-base", run)
-        self.assertIn("git merge-base", run)
+        self.assertIn("scripts/ci_diff_range.py", run)
         self.assertIn("--tags enterprise", run)
         self.assertIn("No test source changes", run)
         self.assertIn("weekly ci-shard-drift.yaml", WORKFLOW.read_text())
@@ -834,6 +989,417 @@ test "${{ needs.test-replay-go127.result }}" = "success"
         self.assertIn(".base.json", upload["with"]["path"])
         self.assertIn(".base.selection.json", upload["with"]["path"])
 
+    def test_shard_requires_requested_session_record_before_planning(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            scripts = Path(tmp) / "scripts"
+            scripts.mkdir()
+            (scripts / "ci_test_packages.py").write_text(
+                'from pathlib import Path\nPath("planned").touch()\nraise SystemExit(42)\n'
+            )
+            for variant in ("oss", "enterprise"):
+                with self.subTest(variant=variant):
+                    (Path(tmp) / "planned").unlink(missing_ok=True)
+                    result = subprocess.run(
+                        ["bash", str(ROOT / "scripts/ci_race_shard.sh"), "--variant", variant,
+                         "--shard", "proxy-0", "--session-file", tmp, "--json-out", "out.json"],
+                        cwd=tmp, capture_output=True, timeout=HANG_GUARD,
+                    )
+                    self.assertFalse((Path(tmp) / "planned").exists(), result.stderr)
+                    self.assertEqual(result.returncode, 3)
+
+    def test_shard_reserves_status_three_for_session_failure(self):
+        # Status 3 makes the pair step stop the partner, so an ordinary failure
+        # that happens to exit 3 must not be reported as 3.
+        with tempfile.TemporaryDirectory() as tmp:
+            scripts = Path(tmp) / "scripts"
+            scripts.mkdir()
+            (scripts / "ci_test_packages.py").write_text("raise SystemExit(3)\n")
+            result = subprocess.run(
+                ["bash", str(ROOT / "scripts/ci_race_shard.sh"), "--variant", "oss",
+                 "--shard", "proxy-0", "--session-file", str(Path(tmp) / "session"), "--json-out", "out.json"],
+                cwd=tmp, capture_output=True, timeout=HANG_GUARD,
+            )
+            self.assertEqual(result.returncode, 1, result.stderr)
+
+    @unittest.skipUnless(all(shutil.which(tool) for tool in ("setsid", "pkill", "pgrep")),
+                         "pair cancellation needs util-linux setsid and procps pkill/pgrep (GitHub's Ubuntu runners have them)")
+    def test_pair_cancellation_stops_both_shards(self):
+        for producer in sorted(RACE_PRODUCERS):
+            step = next(s for s in self.jobs[producer]["steps"] if "ci_race_shard.sh" in s.get("run", ""))
+            with self.subTest(producer=producer), tempfile.TemporaryDirectory() as tmp:
+                scripts = Path(tmp) / "scripts"
+                scripts.mkdir()
+                # Each stub shard writes its summary, leaves one ordinary and one
+                # TERM-resistant grandchild in its session, and waits.
+                (scripts / "ci_race_shard.sh").write_text(
+                    'while [ "$#" -gt 0 ]; do [ "$1" = --session-file ] && echo "$$" > "$2"; shift; done\n'
+                    'echo "section $$" > "$GITHUB_STEP_SUMMARY"\n'
+                    'sleep 600 & echo $! > "$GITHUB_STEP_SUMMARY.child"\n'
+                    "bash -c 'trap \"\" TERM; sleep 600' & echo $! > \"$GITHUB_STEP_SUMMARY.stubborn\"\n"
+                    'trap \'echo stopped; exit 143\' TERM\necho ready\nsleep 600\n'
+                )
+                env = dict(os.environ, SHARD="a", PARTNER="b", RUNNER_TEMP=tmp,
+                           RECEIPT_LOAD_EVIDENCE_DIR=tmp, GITHUB_STEP_SUMMARY=str(Path(tmp) / "step-summary.md"))
+                with subprocess.Popen(
+                    ["bash", "-e", "-c", step["run"]], cwd=tmp, env=env,
+                    stdout=subprocess.PIPE, bufsize=0,
+                ) as proc:
+                    try:
+                        for _ in range(2):
+                            self.assertTrue(select.select([proc.stdout], [], [], HANG_GUARD)[0])
+                            self.assertEqual(proc.stdout.readline(), b"ready\n")
+                        proc.terminate()
+                        output, _ = proc.communicate(timeout=HANG_GUARD)
+                        self.assertNotEqual(proc.returncode, 0)
+                        self.assertEqual(output.splitlines(), [b"stopped", b"stopped"])
+                        for shard in ("a", "b"):
+                            base = Path(tmp) / "race" / shard
+                            self.assertTrue((base / "summary.md").read_text().startswith("section "))
+                            for name in ("summary.md.child", "summary.md.stubborn"):
+                                child = int((base / name).read_text())
+                                self.assertTrue(wait_until_gone(child), f"{shard} {name} still alive")
+                    finally:
+                        if proc.poll() is None:
+                            proc.kill()
+                        # A failed assertion can leave both sleepers behind.
+                        for record in Path(tmp).glob("race/*/session"):
+                            try:
+                                os.killpg(int(record.read_text()), signal.SIGKILL)
+                            except (ProcessLookupError, ValueError):
+                                pass
+
+    @unittest.skipUnless(all(shutil.which(tool) for tool in ("setsid", "pkill", "pgrep")),
+                         "pair cancellation needs util-linux setsid and procps pkill/pgrep (GitHub's Ubuntu runners have them)")
+    def test_pair_cancellation_signals_recorded_session_once(self):
+        # When setsid execs in place, jobs -p and the recorded session id are
+        # the same PID. Trace actual pkill and kill invocations directly so
+        # signal coalescing or scheduler timing cannot hide duplicate sends.
+        for producer in sorted(RACE_PRODUCERS):
+            step = next(s for s in self.jobs[producer]["steps"] if "ci_race_shard.sh" in s.get("run", ""))
+            with self.subTest(producer=producer), tempfile.TemporaryDirectory() as tmp:
+                scripts = Path(tmp) / "scripts"
+                scripts.mkdir()
+                trace_file = Path(tmp) / "signal-trace.log"
+                hold_fifo = Path(tmp) / "hold.fifo"
+                os.mkfifo(hold_fifo)
+                (scripts / "ci_race_shard.sh").write_text(
+                    'while [ "$#" -gt 0 ]; do [ "$1" = --session-file ] && echo "$$" > "$2"; shift; done\n'
+                    'trap \'echo stopped; exit 143\' TERM\n'
+                    'echo ready\n'
+                    'cat "$HOLD_FIFO" &\n'
+                    'wait $!\n'
+                )
+                wrapper = (
+                    'pkill() { printf "pkill %s\\n" "$*" >> "$SIGNAL_TRACE_FILE"; command pkill "$@"; }\n'
+                    'kill() { printf "kill %s\\n" "$*" >> "$SIGNAL_TRACE_FILE"; builtin kill "$@"; }\n'
+                ) + step["run"]
+                env = dict(os.environ, SHARD="a", PARTNER="b", RUNNER_TEMP=tmp,
+                           RECEIPT_LOAD_EVIDENCE_DIR=tmp, GITHUB_STEP_SUMMARY=str(Path(tmp) / "step-summary.md"),
+                           SIGNAL_TRACE_FILE=str(trace_file), HOLD_FIFO=str(hold_fifo))
+                hold_fd = os.open(hold_fifo, os.O_RDWR)
+                try:
+                    with subprocess.Popen(
+                        ["bash", "-e", "-c", wrapper], cwd=tmp, env=env,
+                        stdout=subprocess.PIPE, bufsize=0,
+                    ) as proc:
+                        try:
+                            for _ in range(2):
+                                self.assertTrue(select.select([proc.stdout], [], [], HANG_GUARD)[0])
+                                self.assertEqual(proc.stdout.readline(), b"ready\n")
+                            proc.terminate()
+                            output, _ = proc.communicate(timeout=HANG_GUARD)
+                            self.assertNotEqual(proc.returncode, 0)
+                            self.assertEqual(output.splitlines(), [b"stopped", b"stopped"])
+                            sids = [
+                                (Path(tmp) / "race" / shard / "session").read_text().strip()
+                                for shard in ("a", "b")
+                            ]
+                            trace = trace_file.read_text().splitlines()
+                            for sid in sids:
+                                self.assertEqual(trace.count(f"pkill -TERM -s {sid}"), 1, trace)
+                                self.assertNotIn(f"kill -TERM {sid}", trace)
+                        finally:
+                            if proc.poll() is None:
+                                proc.kill()
+                            for record in Path(tmp).glob("race/*/session"):
+                                try:
+                                    os.killpg(int(record.read_text()), signal.SIGKILL)
+                                except (ProcessLookupError, ValueError):
+                                    pass
+                finally:
+                    os.close(hold_fd)
+
+    @unittest.skipUnless(all(shutil.which(tool) for tool in ("setsid", "pkill", "pgrep")),
+                         "pair cancellation needs util-linux setsid and procps pkill/pgrep (GitHub's Ubuntu runners have them)")
+    def test_pair_cancellation_falls_back_to_direct_kill_when_pkill_fails(self):
+        # If pkill fails for a recorded session, signal_pair must still fall
+        # back to signaling the background job directly so cancellation never
+        # hangs waiting on a TERM-resistant leader.
+        for producer in sorted(RACE_PRODUCERS):
+            step = next(s for s in self.jobs[producer]["steps"] if "ci_race_shard.sh" in s.get("run", ""))
+            with self.subTest(producer=producer), tempfile.TemporaryDirectory() as tmp:
+                scripts = Path(tmp) / "scripts"
+                scripts.mkdir()
+                (scripts / "ci_race_shard.sh").write_text(
+                    'while [ "$#" -gt 0 ]; do [ "$1" = --session-file ] && echo "$$" > "$2"; shift; done\n'
+                    "trap '' TERM\n"
+                    'echo "$$" > "$GITHUB_STEP_SUMMARY.pid"\n'
+                    'echo ready\n'
+                    'while :; do :; done\n'
+                )
+                wrapper = 'pkill() { return 3; }\n' + step["run"]
+                env = dict(os.environ, SHARD="a", PARTNER="b", RUNNER_TEMP=tmp,
+                           RECEIPT_LOAD_EVIDENCE_DIR=tmp, GITHUB_STEP_SUMMARY=str(Path(tmp) / "step-summary.md"))
+                with subprocess.Popen(
+                    ["bash", "-e", "-c", wrapper], cwd=tmp, env=env,
+                    stdout=subprocess.PIPE, bufsize=0,
+                ) as proc:
+                    try:
+                        for _ in range(2):
+                            self.assertTrue(select.select([proc.stdout], [], [], HANG_GUARD)[0])
+                            self.assertEqual(proc.stdout.readline(), b"ready\n")
+                        proc.terminate()
+                        proc.communicate(timeout=HANG_GUARD)
+                        self.assertNotEqual(proc.returncode, 0)
+                        for shard in ("a", "b"):
+                            pid = int((Path(tmp) / "race" / shard / "summary.md.pid").read_text())
+                            self.assertTrue(wait_until_gone(pid), f"{shard} leader still alive after failed pkill")
+                    finally:
+                        if proc.poll() is None:
+                            proc.kill()
+                        for pid_file in Path(tmp).glob("race/*/summary.md.pid"):
+                            try:
+                                os.kill(int(pid_file.read_text()), signal.SIGKILL)
+                            except (ProcessLookupError, ValueError):
+                                pass
+
+    @unittest.skipUnless(all(shutil.which(tool) for tool in ("setsid", "pkill", "pgrep")),
+                         "pair cancellation needs util-linux setsid and procps pkill/pgrep (GitHub's Ubuntu runners have them)")
+    def test_pair_cancellation_stops_shards_still_starting(self):
+        # Cancellation can arrive before a shard records its session. A shard
+        # stuck there, ignoring TERM, must still be killed in time.
+        for producer in sorted(RACE_PRODUCERS):
+            step = next(s for s in self.jobs[producer]["steps"] if "ci_race_shard.sh" in s.get("run", ""))
+            with self.subTest(producer=producer), tempfile.TemporaryDirectory() as tmp:
+                scripts = Path(tmp) / "scripts"
+                scripts.mkdir()
+                (scripts / "ci_race_shard.sh").write_text(
+                    "trap '' TERM\n"
+                    'echo "$$" > "$GITHUB_STEP_SUMMARY.pid"\n'
+                    "echo ready\n"
+                    "while :; do :; done\n"
+                )
+                env = dict(os.environ, SHARD="a", PARTNER="b", RUNNER_TEMP=tmp,
+                           RECEIPT_LOAD_EVIDENCE_DIR=tmp, GITHUB_STEP_SUMMARY=str(Path(tmp) / "step-summary.md"))
+                with subprocess.Popen(
+                    ["bash", "-e", "-c", step["run"]], cwd=tmp, env=env,
+                    stdout=subprocess.PIPE, bufsize=0,
+                ) as proc:
+                    try:
+                        for _ in range(2):
+                            self.assertTrue(select.select([proc.stdout], [], [], HANG_GUARD)[0])
+                            self.assertEqual(proc.stdout.readline(), b"ready\n")
+                        proc.terminate()
+                        proc.communicate(timeout=HANG_GUARD)
+                        self.assertNotEqual(proc.returncode, 0)
+                        for shard in ("a", "b"):
+                            base = Path(tmp) / "race" / shard
+                            self.assertFalse((base / "session").exists())
+                            stub = int((base / "summary.md.pid").read_text())
+                            self.assertTrue(wait_until_gone(stub), f"{shard} stub still alive")
+                    finally:
+                        if proc.poll() is None:
+                            proc.kill()
+                        # A regression leaves the stubs spinning; never leak them.
+                        for pid_file in Path(tmp).glob("race/*/summary.md.pid"):
+                            try:
+                                os.kill(int(pid_file.read_text()), signal.SIGKILL)
+                            except (ProcessLookupError, ValueError):
+                                pass
+
+    @unittest.skipUnless(all(shutil.which(tool) for tool in ("setsid", "pkill", "pgrep")),
+                         "pair cancellation needs util-linux setsid and procps pkill/pgrep (GitHub's Ubuntu runners have them)")
+    def test_pair_cancellation_drain_is_bounded_by_elapsed_time(self):
+        # Give the force-kill time to run before GitHub sends SIGTERM.
+        # Advance Bash's clock by a simulated second per poll to verify the
+        # five-second drain deadline without a wall-clock assertion.
+        for producer in sorted(RACE_PRODUCERS):
+            step = next(s for s in self.jobs[producer]["steps"] if "ci_race_shard.sh" in s.get("run", ""))
+            with self.subTest(producer=producer), tempfile.TemporaryDirectory() as tmp:
+                scripts = Path(tmp) / "scripts"
+                scripts.mkdir()
+                polls = Path(tmp) / "polls"
+                (scripts / "ci_race_shard.sh").write_text(
+                    'while [ "$#" -gt 0 ]; do [ "$1" = --session-file ] && echo "$$" > "$2"; shift; done\n'
+                    "trap '' TERM\necho ready\nsleep 600\n"
+                )
+                wrapper = (
+                    'sleep() {\n'
+                    '  [ "${FUNCNAME[1]:-}" = stop_pair ] || { command sleep "$@"; return; }\n'
+                    '  echo poll >> "$POLLS"; SECONDS=$((SECONDS + 1))\n'
+                    '}\n'
+                ) + step["run"]
+                env = dict(os.environ, SHARD="a", PARTNER="b", RUNNER_TEMP=tmp, POLLS=str(polls),
+                           RECEIPT_LOAD_EVIDENCE_DIR=tmp, GITHUB_STEP_SUMMARY=str(Path(tmp) / "step-summary.md"))
+                with subprocess.Popen(
+                    ["bash", "-e", "-c", wrapper], cwd=tmp, env=env,
+                    stdout=subprocess.PIPE, bufsize=0,
+                ) as proc:
+                    try:
+                        for _ in range(2):
+                            self.assertTrue(select.select([proc.stdout], [], [], HANG_GUARD)[0])
+                            self.assertEqual(proc.stdout.readline(), b"ready\n")
+                        proc.terminate()
+                        proc.communicate(timeout=HANG_GUARD)
+                        self.assertNotEqual(proc.returncode, 0)
+                        self.assertIn(len(polls.read_text().splitlines()), range(1, 6))
+                        for shard in ("a", "b"):
+                            leader = int((Path(tmp) / "race" / shard / "session").read_text())
+                            self.assertTrue(wait_until_gone(leader), f"{shard} survived the drain")
+                    finally:
+                        if proc.poll() is None:
+                            proc.kill()
+                        for record in Path(tmp).glob("race/*/session"):
+                            try:
+                                os.killpg(int(record.read_text()), signal.SIGKILL)
+                            except (ProcessLookupError, ValueError):
+                                pass
+
+    def run_pair_with_first_shard_status(
+        self,
+        producer: str,
+        first_status: int,
+        partner_seconds: int,
+        *,
+        wait_for_partner_ready: bool = True,
+        partner_status: int | None = None,
+    ):
+        """Run the pair step with stub shards: shard a exits first_status,
+        shard b runs partner_seconds (or exits partner_status at once) and
+        records whether it finished or was stopped."""
+        step = next(s for s in self.jobs[producer]["steps"] if "ci_race_shard.sh" in s.get("run", ""))
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        scripts = Path(tmp.name) / "scripts"
+        scripts.mkdir()
+        wait_ready = (
+            '  until [ -f "$RUNNER_TEMP/b-ready" ]; do sleep 0.05; done\n'
+            if wait_for_partner_ready else ""
+        )
+        partner_body = (
+            f'echo finished > "$GITHUB_STEP_SUMMARY"\nexit {partner_status}\n'
+            if partner_status is not None else
+            'trap \'echo stopped > "$GITHUB_STEP_SUMMARY"; exit 143\' TERM\n'
+            'echo "$$" > "$session"\n'
+            f'sleep {partner_seconds} &\n'
+            ': > "$RUNNER_TEMP/b-ready"\n'
+            'wait $!\n'
+            'echo finished > "$GITHUB_STEP_SUMMARY"\n'
+        )
+        (scripts / "ci_race_shard.sh").write_text(
+            'while [ "$#" -gt 0 ]; do case "$1" in --session-file) session="$2" ;; --shard) shard="$2" ;; esac; shift; done\n'
+            'if [ "$shard" = a ]; then\n'
+            f'{wait_ready}'
+            f'  exit {first_status}\n'
+            'fi\n'
+            f'{partner_body}'
+        )
+        env = dict(os.environ, SHARD="a", PARTNER="b", RUNNER_TEMP=tmp.name,
+                   RECEIPT_LOAD_EVIDENCE_DIR=tmp.name, GITHUB_STEP_SUMMARY=str(Path(tmp.name) / "step-summary.md"))
+        try:
+            result = subprocess.run(["bash", "-e", "-u", "-c", step["run"]], cwd=tmp.name, env=env,
+                                    capture_output=True, timeout=partner_seconds + HANG_GUARD)
+        finally:
+            record = Path(tmp.name) / "race" / "b" / "session"
+            if record.exists():
+                try:
+                    os.killpg(int(record.read_text()), signal.SIGKILL)
+                except (ProcessLookupError, ValueError):
+                    pass
+        summary_path = Path(tmp.name) / "race" / "b" / "summary.md"
+        partner = summary_path.read_text().strip() if summary_path.exists() else ""
+        return result, partner
+
+    @unittest.skipUnless(all(shutil.which(tool) for tool in ("setsid", "pkill", "pgrep")),
+                         "pair step needs util-linux setsid and procps pkill/pgrep (GitHub's Ubuntu runners have them)")
+    def test_pair_session_failure_stops_partner(self):
+        for producer in sorted(RACE_PRODUCERS):
+            with self.subTest(producer=producer):
+                result, partner = self.run_pair_with_first_shard_status(producer, 3, 30)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertEqual(partner, "stopped")
+                self.assertIn(b"Race shard setup failed", result.stdout)
+
+    @unittest.skipUnless(all(shutil.which(tool) for tool in ("setsid", "pkill", "pgrep")),
+                         "pair step needs util-linux setsid and procps pkill/pgrep (GitHub's Ubuntu runners have them)")
+    def test_pair_fast_completion_collects_every_shard_status(self):
+        for producer in sorted(RACE_PRODUCERS):
+            with self.subTest(producer=producer, case="both-pass-immediately"):
+                result, partner = self.run_pair_with_first_shard_status(
+                    producer, 0, 1, wait_for_partner_ready=False, partner_status=0
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(partner, "finished")
+            with self.subTest(producer=producer, case="immediate-session-failure-stops-partner"):
+                result, partner = self.run_pair_with_first_shard_status(
+                    producer, 3, 30, wait_for_partner_ready=False
+                )
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn(b"Race shard setup failed", result.stdout)
+                self.assertNotEqual(partner, "finished")
+
+    @unittest.skipUnless(all(shutil.which(tool) for tool in ("setsid", "pkill", "pgrep")),
+                         "pair step needs util-linux setsid and procps pkill/pgrep (GitHub's Ubuntu runners have them)")
+    def test_pair_test_failure_lets_partner_finish(self):
+        for producer in sorted(RACE_PRODUCERS):
+            for first_status in (1, 2):
+                with self.subTest(producer=producer, first_status=first_status):
+                    result, partner = self.run_pair_with_first_shard_status(producer, first_status, 2)
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                    self.assertEqual(partner, "finished")
+                    self.assertNotIn(b"Race shard setup failed", result.stdout)
+            with self.subTest(producer=producer, first_status=0):
+                result, partner = self.run_pair_with_first_shard_status(producer, 0, 1)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(partner, "finished")
+
+    def test_pair_summaries_publish_on_every_outcome(self):
+        for producer in sorted(RACE_PRODUCERS):
+            steps = self.jobs[producer]["steps"]
+            run_index = next(i for i, s in enumerate(steps) if "ci_race_shard.sh" in s.get("run", ""))
+            publish = steps[run_index + 1]
+            with self.subTest(producer=producer):
+                self.assertEqual(publish.get("name"), "Publish race shard summaries")
+                self.assertEqual(publish.get("if"), "${{ always() }}")
+                self.assertEqual(publish["env"], {"SHARD": "${{ matrix.shard }}", "PARTNER": "${{ matrix.partner }}"})
+                self.assertIn('for shard in "$SHARD" "$PARTNER"', publish["run"])
+                self.assertIn('>> "$GITHUB_STEP_SUMMARY"', publish["run"])
+                self.assertNotIn("GITHUB_STEP_SUMMARY\" >>", steps[run_index]["run"])
+
+    def test_race_pairs_cover_every_shard_exactly_once(self):
+        def pair_proxies(entries):
+            first, second = [e for e in entries if e["shard"].startswith("proxy-")][:2]
+            first["partner"], second["shard"] = second["shard"], first["partner"]
+
+        self.assertEqual(SHARDS, set(ci_test_packages.SHARDS))
+        self.assertEqual(race_pair_errors(self.jobs), [])
+        for producer in sorted(RACE_PRODUCERS):
+            broken = copy.deepcopy(self.jobs)
+            broken[producer]["strategy"]["matrix"]["repeat"] = [1, 2]
+            self.assertNotEqual(race_pair_errors(broken), [])
+            cases = {
+                "dropped shard": lambda inc: inc.pop(),
+                "duplicated shard": lambda inc: inc.__setitem__(0, {"shard": inc[1]["shard"], "partner": inc[0]["partner"]}),
+                "proxy pair": pair_proxies,
+                "extra key": lambda inc: inc[0].__setitem__("third", "rest-0"),
+                "unpaired": lambda inc: inc[0].pop("partner"),
+            }
+            for name, mutate in cases.items():
+                with self.subTest(producer=producer, case=name):
+                    broken = copy.deepcopy(self.jobs)
+                    mutate(broken[producer]["strategy"]["matrix"]["include"])
+                    self.assertNotEqual(race_pair_errors(broken), [], name)
+
     def test_race_lane_on_pull_requests_fails_the_contract(self):
         self.assertEqual(race_lane_errors(self.jobs), [])
         broken = copy.deepcopy(self.jobs)
@@ -845,7 +1411,7 @@ test "${{ needs.test-replay-go127.result }}" = "success"
     def test_uncapped_race_lane_fails_the_contract(self):
         for producer, value in (
             ("test-enterprise-go126", None),
-            ("test-enterprise-go126", 7),
+            ("test-enterprise-go126", RACE_MAX_PARALLEL["test-enterprise-go126"] + 1),
             ("test-oss-go127", None),
             ("test-oss-go127", RACE_MAX_PARALLEL["test-oss-go127"] + 1),
             ("test-oss-go126", 0),
@@ -963,6 +1529,70 @@ test "${{ needs.test-replay-go127.result }}" = "success"
             any("docs_only='false'" in error for error in errors),
             f"a skip without the docs-only proof went unreported: {errors}",
         )
+
+    def test_queue_reuse_policy_gates_and_wiring(self):
+        gate = next(step for step in self.jobs["build"]["steps"] if step.get("name") == "Report required build evidence")
+        base = {key: "success" for key in gate["env"]}
+        base.update(EVENT_NAME="merge_group", DOCS_ONLY="false", QUEUE_TREE_TESTED="true", BENCHMARK_SMOKE_REQUIRED="true")
+        for producer in ("LINT_POLICY_RESULT", "CONFIG_EXAMPLES_RESULT"):
+            for event, classifier, tree, docs, expected in (
+                ("merge_group", "success", "true", "false", 0),
+                ("merge_group", "success", "false", "false", 1),
+                ("merge_group", "failure", "true", "false", 1),
+                ("pull_request", "success", "false", "true", 1),
+                ("pull_request", "success", "true", "false", 1),
+                ("push", "success", "true", "false", 1),
+            ):
+                with self.subTest(producer=producer, event=event, classifier=classifier, tree=tree, docs=docs):
+                    env = base | {producer: "skipped", "EVENT_NAME": event, "CHANGED_FILES_RESULT": classifier,
+                                  "QUEUE_TREE_TESTED": tree, "DOCS_ONLY": docs}
+                    result = subprocess.run(["bash", "-e", "-c", gate["run"]], env=env, capture_output=True, text=True)
+                    self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+        for name in ("test-changed-race-go126", "benchmark-allocations", "benchmark-throughput"):
+            self.assertIn("scripts/ci_diff_range.py", "\n".join(step.get("run", "") for step in self.jobs[name]["steps"]))
+        self.assertIn("scripts/run_script_tests.py", "\n".join(step.get("run", "") for step in self.jobs["lint-policy"]["steps"]))
+        for name in ("security-scan", "govulncheck", "agent-review-contract", "test-replay-go126", "test-replay-go127"):
+            self.assertNotIn("queue_tree_tested", self.jobs[name].get("if", ""))
+
+    def test_resolved_range_and_skip_conditions_are_pinned(self):
+        def squash(text):
+            return " ".join(text.split())
+
+        def run_text(name):
+            return "\n".join(step.get("run", "") for step in self.jobs[name]["steps"])
+
+        # lint-policy and config-examples read docs, so only a verified identical
+        # queue tree may skip them; never a documentation-only change.
+        tree_only = (
+            "${{ !cancelled() && needs.security-scan.result == 'success' "
+            "&& (github.event_name == 'push' || needs.changed-files.outputs.queue_tree_tested != 'true') }}"
+        )
+        for name in ("lint-policy", "config-examples"):
+            self.assertEqual(squash(self.jobs[name]["if"]), tree_only, name)
+        self.assertEqual(
+            squash(self.jobs["test-changed-race-go126"]["if"]),
+            "${{ !cancelled() && needs.security-scan.result == 'success' "
+            "&& (github.event_name == 'push' || (needs.changed-files.outputs.docs_only != 'true' "
+            "&& needs.changed-files.outputs.queue_tree_tested != 'true')) }}",
+        )
+        reproducible = next(step for step in self.jobs["config-examples"]["steps"] if step.get("name") == "Reproducible OSS build")
+        self.assertEqual(
+            reproducible["if"],
+            "${{ github.event_name == 'push' || needs.changed-files.outputs.docs_only != 'true' }}",
+        )
+        # Every comparison base comes from the resolved range, never from the
+        # event payload's base or a fresh merge-base against it.
+        for name in ("benchmark-allocations", "benchmark-throughput"):
+            text = run_text(name)
+            adds = [line for line in text.splitlines() if "worktree add" in line]
+            self.assertEqual(len(adds), 1, name)
+            self.assertIn('"$resolved_base"', adds[0], name)
+            self.assertNotIn("BASE_SHA", adds[0], name)
+        changed_race = self.jobs["test-changed-race-go126"]["steps"]
+        self.assertNotIn("git merge-base", run_text("test-changed-race-go126"))
+        measure = next(step for step in changed_race if step.get("name") == "Measure changed tests and check shard budget")
+        self.assertEqual(measure["env"]["BASE_SHA"], "${{ steps.sources.outputs.base }}")
+        self.assertEqual(measure["env"]["HEAD_SHA"], "${{ steps.sources.outputs.head }}")
 
     def test_go127_failure_cannot_red_go126_aggregate(self):
         aggregate_needs = set(self.jobs["test-go126"]["needs"])
@@ -1116,6 +1746,17 @@ test "${{ needs.test-replay-go127.result }}" = "success"
             "summary reporting step can skip and green after failed evidence",
             topology_errors(broken),
         )
+
+
+class ShardCountAndReleasePartitionTests(unittest.TestCase):
+    def test_counts_and_release_partition_trees(self):
+        from scripts.ci_test_packages import HEAVY_TREES
+        self.assertEqual(len(SHARDS), 32)
+        self.assertEqual(len(UNIT_SHARDS), 14)
+        release = (ROOT / ".github/workflows/release-tests.yaml").read_text()
+        loop = re.search(r"for shard in ([^;]+); do", release)
+        self.assertIsNotNone(loop)
+        self.assertTrue({f"{tree}-0" for tree in HEAVY_TREES}.issubset(set(loop.group(1).split())))
 
 
 if __name__ == "__main__":

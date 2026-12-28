@@ -117,7 +117,7 @@ var KnownFeatures = map[string]bool{
 	"ssrf":           true,
 	"response":       true,
 	"encoding_aware": true, // recursive base64/hex/base32 detection
-	"checksum":       true, // Luhn, mod97, WIF, ABA, DEA, NPI validators
+	"checksum":       true, // Luhn, mod97, WIF, xprv, ABA, DEA, NPI validators
 }
 
 // featureNameRegex validates required_features entries: 1-64 chars,
@@ -500,6 +500,27 @@ func TestedThroughPipelockWarning(testedThrough, currentVersion string) (string,
 	}
 
 	return fmt.Sprintf("bundle tested through Pipelock %q, but running %q; tested_through_pipelock is advisory", testedThrough, currentVersion), nil
+}
+
+// CompareReleaseVersions orders two released versions as semver does, so a
+// prerelease is older than its own release. It returns ok=false when either one
+// is a source build or malformed: those have no place in the release order, and
+// a git-describe build such as "3.9.0-5-gabc1234" is newer than 3.9.0, although
+// semver alone would call it older.
+func CompareReleaseVersions(a, b string) (order int, ok bool) {
+	var parsed [2]strictSemverVersion
+	for i, s := range []string{a, b} {
+		s = stripDirtyMarker(strings.TrimSpace(s))
+		if isDevelopmentCurrentVersion(s) {
+			return 0, false
+		}
+		v, err := parseStrictSemverParts(strings.TrimPrefix(s, "v"))
+		if err != nil {
+			return 0, false
+		}
+		parsed[i] = v
+	}
+	return compareStrictSemverVersion(parsed[0], parsed[1]), true
 }
 
 type semverVersion struct {

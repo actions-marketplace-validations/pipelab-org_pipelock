@@ -11,8 +11,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net"
 	"os"
+	"os/exec"
 	"os/user"
 	"path/filepath"
 	"regexp"
@@ -144,6 +146,7 @@ func runInstall(ctx context.Context, env *installEnv, opts installOpts) error {
 	env.archivedBackups = make(map[string][]string)
 	env.serviceBinaryChanged = false
 	env.serviceConfigChanged = false
+	env.serviceFilesChanged = false
 	env.serviceUnitChanged = false
 	env.installServiceWasActive = false
 	env.installServiceStateKnown = false
@@ -212,6 +215,9 @@ func runInstall(ctx context.Context, env *installEnv, opts installOpts) error {
 	}
 
 	if opts.dryRun {
+		if err := dryRunHostPreflight(ctx, env, opts); err != nil {
+			return cliutil.ExitCodeError(cliutil.ExitConfig, err)
+		}
 		if err := preflightPipelockConfig(ctx, env, opts, true); err != nil {
 			return cliutil.ExitCodeError(cliutil.ExitConfig, err)
 		}
@@ -227,6 +233,103 @@ func runInstall(ctx context.Context, env *installEnv, opts installOpts) error {
 	_, _ = fmt.Fprintln(env.out, "install complete — run `pipelock contain verify` to confirm.")
 	printPostInstallNextActions(env)
 	return nil
+}
+
+// dryRunHostPreflight runs every read-only step 1 check, so a dry run refuses
+// the same missing prerequisites (certutil, an agent tool, required binaries)
+// that the real install refuses before it changes the host. A dry run that is
+// not root defers a check it cannot read. A command its PATH cannot find is
+// deferred only when a sudo secure_path directory cannot be searched; a
+// command absent from both is refused. The privileged install repeats a
+// deferred check. A root dry run refuses every failure.
+func dryRunHostPreflight(_ context.Context, env *installEnv, opts installOpts) error {
+	root := installEnvIsRoot(env)
+	for _, check := range hostPreflightChecks(env, opts) {
+		err := check()
+		if err == nil {
+			continue
+		}
+		// A root dry run sees what the install sees, so every failure refuses.
+		if !root && errors.Is(err, fs.ErrPermission) {
+			_, _ = fmt.Fprintf(env.out, "[DEFERRED] host preflight: %v; the privileged install checks it before changing the host\n", err)
+			continue
+		}
+		if !root && errors.Is(err, exec.ErrNotFound) {
+			found, lookErr := privilegedInstallCommand(env, err)
+			if found {
+				continue
+			}
+			if errors.Is(lookErr, fs.ErrPermission) {
+				_, _ = fmt.Fprintf(env.out, "[DEFERRED] host preflight: %v; a secure_path directory could not be searched, so the privileged install looks it up again before changing the host\n", err)
+				continue
+			}
+		}
+		return fmt.Errorf("preflight: %w", err)
+	}
+	return nil
+}
+
+// installCommandSearchDirs is the default secure_path from sudoers(5). sudo
+// resets PATH to it for the privileged install. A non-root dry run has to
+// look here itself: its own PATH often omits the sbin directories, and a miss
+// on that PATH is not proof the command is absent.
+var installCommandSearchDirs = []string{
+	"/usr/local/sbin",
+	"/usr/local/bin",
+	"/usr/sbin",
+	"/usr/bin",
+	"/sbin",
+	"/bin",
+}
+
+// privilegedInstallCommand reports whether the command named by a LookPath
+// failure exists and is executable somewhere on installCommandSearchDirs.
+// A permission error is returned only when no candidate was usable and at
+// least one directory could not be searched.
+func privilegedInstallCommand(env *installEnv, lookErr error) (bool, error) {
+	var execErr *exec.Error
+	if !errors.As(lookErr, &execErr) || execErr.Name == "" || strings.ContainsAny(execErr.Name, `/\`) {
+		return false, lookErr
+	}
+	stat := os.Stat
+	if env != nil && env.stat != nil {
+		stat = env.stat
+	}
+	var denied error
+	for _, dir := range installCommandSearchDirs {
+		info, statErr := stat(filepath.Join(dir, execErr.Name))
+		if statErr != nil {
+			if errors.Is(statErr, fs.ErrPermission) && denied == nil {
+				denied = statErr
+			}
+			continue
+		}
+		if info.Mode().IsRegular() && info.Mode().Perm()&0o111 != 0 {
+			return true, nil
+		}
+	}
+	if denied != nil {
+		return false, denied
+	}
+	return false, nil
+}
+
+// lookupCauseError keeps a package-specific message while carrying the
+// original lookup failure, so a dry run can still resolve the command on
+// sudo's secure_path. The message is unchanged from the display error.
+type lookupCauseError struct {
+	display error
+	cause   error
+}
+
+func (e lookupCauseError) Error() string   { return e.display.Error() }
+func (e lookupCauseError) Unwrap() []error { return []error{e.display, e.cause} }
+
+func installEnvIsRoot(env *installEnv) bool {
+	if env.euid != nil {
+		return env.euid() == 0
+	}
+	return os.Geteuid() == 0
 }
 
 // runInstallSteps holds the existing reconcile lock across config promotion,
@@ -583,7 +686,7 @@ func stepWaitPipelockReady() step {
 			if status != statusPass {
 				return false, fmt.Errorf("installed proxy doorway failed readiness: %s", detail)
 			}
-			return false, nil
+			return false, clearPendingServiceInstall(env)
 		},
 	}
 }
@@ -777,7 +880,7 @@ func renderCredentialGuardScript(agentUser, operatorHome, bashPath string) strin
 	b.WriteString("  shift\n")
 	b.WriteString("  [[ -d \"$root\" ]] || return 0\n")
 	b.WriteString("  find \"$root\" \"$@\" -type f \\( " + nameExpr + " \\) -exec setfacl -x \"u:${AGENT_USER}\" {} +\n")
-	b.WriteString("  find \"$root\" \"$@\" -type f \\( " + nameExpr + " \\) -exec chmod 0600 {} +\n")
+	b.WriteString("  find \"$root\" \"$@\" -type f \\( " + nameExpr + " \\) ! -perm 0600 -exec chmod 0600 {} +\n")
 	b.WriteString("}\n\n")
 	b.WriteString("lock_config_root() {\n")
 	b.WriteString("  local root=\"$1\"\n")
@@ -917,6 +1020,7 @@ type toolsListPlan struct {
 // is runnable. Preflight and the write step share it, so a host the write step
 // would refuse is refused before any step mutates it.
 func plannedToolsList(env *installEnv) (toolsListPlan, error) {
+	env.toolCheckDenied = false
 	defaults := resolvableDefaultToolEntries(env)
 	existing, err := readToolsList(env)
 	existed := true
@@ -1044,7 +1148,17 @@ func agentCanExecute(env *installEnv, path string) bool {
 		return false
 	}
 	info, err := env.stat(final)
+	noteToolCheckDenied(env, err)
 	return err == nil && info.Mode().IsRegular() && id.permits(info, 0o1)
+}
+
+// noteToolCheckDenied records a permission error met while checking whether
+// pipelock-agent can run a tool. An unprivileged caller cannot tell a missing
+// tool from one behind a directory it may not search.
+func noteToolCheckDenied(env *installEnv, err error) {
+	if errors.Is(err, fs.ErrPermission) {
+		env.toolCheckDenied = true
+	}
 }
 
 // maxSymlinkHops matches Linux's MAXSYMLINKS for one path resolution.
@@ -1066,6 +1180,7 @@ func agentWalkPath(env *installEnv, id agentIdentity, p string) (string, bool) {
 		// a trailing or doubled slash; the kernel refuses "file/", "file/." and
 		// "file/.." with ENOTDIR, and so must this walk.
 		dirInfo, err := env.stat(cur)
+		noteToolCheckDenied(env, err)
 		if err != nil || !dirInfo.IsDir() || !id.permits(dirInfo, 0o1) {
 			return "", false
 		}
@@ -1079,9 +1194,11 @@ func agentWalkPath(env *installEnv, id agentIdentity, p string) (string, bool) {
 		next := filepath.Join(cur, name)
 		linkInfo, err := env.lstat(next)
 		if err != nil {
+			noteToolCheckDenied(env, err)
 			// No lstat answer: accept only a path stat also finds, as a plain
 			// entry. On a real filesystem both fail together.
 			if _, statErr := env.stat(next); statErr != nil {
+				noteToolCheckDenied(env, statErr)
 				return "", false
 			}
 			cur = next
@@ -1108,8 +1225,13 @@ func agentWalkPath(env *installEnv, id agentIdentity, p string) (string, bool) {
 }
 
 func noAgentToolsError(env *installEnv) error {
-	return fmt.Errorf("no agent tools found: none of %s is executable in pipelock-agent PATH (%s) and %s lists no runnable tool; install one into /usr/local/bin and rerun pipelock contain install",
+	err := fmt.Errorf("no agent tools found: none of %s is executable in pipelock-agent PATH (%s) and %s lists no runnable tool; install one into /usr/local/bin and rerun pipelock contain install",
 		strings.Join(defaultToolNames(), ", "), agentExecPath(env.agentUserName), env.toolsListPath)
+	if env.toolCheckDenied {
+		// Wrapped so an unprivileged dry run defers rather than refuses.
+		return fmt.Errorf("%w (some tool paths could not be read: %w)", err, fs.ErrPermission)
+	}
+	return err
 }
 
 // renderDefaultToolsList emits the v0.2 default allow-list. Format is
@@ -1159,6 +1281,7 @@ func resolveToolInAgentPath(env *installEnv, name string) (string, bool) {
 		}
 		candidate := filepath.Join(dir, name)
 		info, err := env.stat(candidate)
+		noteToolCheckDenied(env, err)
 		if err == nil && !info.IsDir() && info.Mode().Perm()&0o111 != 0 {
 			return candidate, true
 		}
@@ -1303,36 +1426,55 @@ func stepPreflight(opts installOpts) step {
 		name: "preflight",
 		desc: "preflight: required binaries present (useradd / systemctl / visudo / sudo / setfacl / certutil) and an agent tool to allow-list",
 		apply: func(_ context.Context, env *installEnv) (bool, error) {
-			for _, b := range []string{"useradd", "userdel", "systemctl", "visudo", "sudo", "setfacl", "find", "chmod"} {
-				if err := expectExec(b); err != nil {
-					if b == "setfacl" {
-						return false, fmt.Errorf("setfacl missing; install acl: %w", err)
-					}
+			for _, check := range hostPreflightChecks(env, opts) {
+				if err := check(); err != nil {
 					return false, err
 				}
 			}
-			for label, path := range map[string]string{
-				"bash":    env.bashPath,
-				"nologin": env.nologinPath,
-				// The namespace doorway probe runs curl. Refusing here
-				// avoids writing units and then rolling them back.
-				"curl": env.curlPath,
-			} {
-				if err := expectExecutablePath(env.stat, label, path); err != nil {
-					return false, err
+			return true, nil
+		},
+		// Preflight is read-only. Nothing to undo.
+		undo: nil,
+	}
+}
+
+// hostPreflightChecks lists the step-1 checks in order. Each is independent,
+// so a dry run can defer one it cannot resolve and still run the rest; the
+// install itself stops at the first failure.
+func hostPreflightChecks(env *installEnv, opts installOpts) []func() error {
+	var checks []func() error
+	for _, b := range []string{"useradd", "userdel", "systemctl", "visudo", "sudo", "setfacl", "find", "chmod"} {
+		checks = append(checks, func() error {
+			if err := expectExec(b); err != nil {
+				if b == "setfacl" {
+					return fmt.Errorf("setfacl missing; install acl: %w", err)
 				}
+				return err
 			}
-			if err := expectPrivilegedExecutablePath(env.stat, "nft", env.nftPath); err != nil {
-				return false, err
-			}
-			// Later steps need these unconditionally. Checking here refuses the
-			// host before any mutation instead of rolling back a partial install.
+			return nil
+		})
+	}
+	for _, item := range []struct{ label, path string }{
+		{"bash", env.bashPath},
+		{"nologin", env.nologinPath},
+		// The namespace doorway probe runs curl. Refusing here
+		// avoids writing units and then rolling them back.
+		{"curl", env.curlPath},
+	} {
+		checks = append(checks, func() error { return expectExecutablePath(env.stat, item.label, item.path) })
+	}
+	checks = append(checks,
+		func() error { return expectPrivilegedExecutablePath(env.stat, "nft", env.nftPath) },
+		// Later steps need these unconditionally. Checking here refuses the
+		// host before any mutation instead of rolling back a partial install.
+		func() error {
 			if err := resolveCertutil(env.lookPath); err != nil {
-				return false, missingCertutilError(env.platformFamily)
+				return lookupCauseError{display: missingCertutilError(env.platformFamily), cause: err}
 			}
-			if err := agentToolsPrereq(env); err != nil {
-				return false, err
-			}
+			return nil
+		},
+		func() error { return agentToolsPrereq(env) },
+		func() error {
 			configPath := managedPipelockConfigPath(env)
 			if opts.configSource != "" {
 				configPath = opts.configSource
@@ -1341,15 +1483,14 @@ func stepPreflight(opts installOpts) step {
 				display := cfg.Containment.Display
 				if display.IsEnabled(xvfbInstalled(env)) && display.EffectiveBackend() == "xvnc" {
 					if _, err := findXvnc(env); err != nil {
-						return false, err
+						return err
 					}
 				}
 			}
-			return true, nil
+			return nil
 		},
-		// Preflight is read-only. Nothing to undo.
-		undo: nil,
-	}
+	)
+	return checks
 }
 
 // ---------------------------------------------------------------------------
@@ -1529,10 +1670,30 @@ func stepStagePipelockConfig(opts installOpts) step {
 			if err != nil {
 				return cleanup(fmt.Errorf("read file_sentry paths for service sandbox: %w", err))
 			}
+			// The next step checks this config as the proxy account. Migrated
+			// directories must let it traverse to the keys. Keep their owner in
+			// control of the names used by the remaining installer steps.
+			if len(migrated) > 0 {
+				uid, gid, err := uidGidFor(env, env.proxyUserName)
+				if err != nil {
+					return cleanup(err)
+				}
+				for _, artifact := range migrated {
+					owner := uid
+					if artifact.dir {
+						owner = -1
+					}
+					if err := env.lchown(artifact.path, owner, gid); err != nil {
+						return cleanup(fmt.Errorf("grant %s access to migrated %s: %w", env.proxyUserName, artifact.path, err))
+					}
+				}
+			}
 			if err := env.writeFile(stagedPipelockConfigPath(env), data, modeConfigSecret); err != nil {
 				return cleanup(fmt.Errorf("stage config candidate: %w", err))
 			}
 			env.serviceReadOnlyPaths = paths
+			// Only a file whose content changed needs a restart.
+			env.serviceFilesChanged = slices.ContainsFunc(migrated, func(a migratedConfigArtifact) bool { return !a.dir && !a.unchanged })
 			staged = true
 			// Report the mutation even when nothing was migrated. Staging
 			// writes a file, and a step that reports no mutation is left off
@@ -1540,14 +1701,28 @@ func stepStagePipelockConfig(opts installOpts) step {
 			// a later step fails.
 			return true, nil
 		},
-		undo: func(_ context.Context, env *installEnv) error {
+		undo: func(ctx context.Context, env *installEnv) error {
 			var stagedErr error
 			if staged {
 				if err := env.removeFile(stagedPipelockConfigPath(env)); err != nil && !errors.Is(err, os.ErrNotExist) {
 					stagedErr = err
 				}
 			}
-			return errors.Join(stagedErr, cleanupMigratedConfigArtifacts(env, migrated))
+			cleanupErr := cleanupMigratedConfigArtifacts(env, migrated)
+			if !migratedFilesRestored(env, migrated) {
+				// Config or binary undo may already have queued a restart.
+				// Their restored versions still need the previous companion files.
+				env.serviceRestartPending = false
+				if cleanupErr == nil {
+					cleanupErr = errors.New("could not confirm migrated config files were restored")
+				}
+				return errors.Join(stagedErr, cleanupErr)
+			}
+			var restartErr error
+			if env.serviceFilesChanged {
+				restartErr = restartRestoredServiceIfNeeded(ctx, env)
+			}
+			return errors.Join(stagedErr, cleanupErr, restartErr)
 		},
 	}
 }
@@ -1654,7 +1829,7 @@ func stepPromotePipelockConfig(opts installOpts) step {
 					"  WARN: --config %s differs from existing %s; overwriting (prior content saved to %s.bak)\n",
 					opts.configSource, dst, dst)
 			}
-			if err := backupAndWrite(env, dst, data, modeConfigSecret); err != nil {
+			if _, err := writeServiceInstallInput(env, dst, data, modeConfigSecret); err != nil {
 				return false, err
 			}
 			configWritten = true
@@ -1692,7 +1867,11 @@ func stepPreflightPipelockConfig(opts installOpts) step {
 		name: "preflight-pipelock-config",
 		desc: "preflight: selected pipelock binary accepts the managed config",
 		apply: func(ctx context.Context, env *installEnv) (bool, error) {
-			if err := preflightPipelockConfig(ctx, env, opts, false); err != nil {
+			// Check a reinstall against the unit and drop-ins now on disk, which
+			// are what the service will start with.
+			if err := withReloadedUnits(ctx, env, func() error {
+				return preflightPipelockConfig(ctx, env, opts, false)
+			}); err != nil {
 				return false, err
 			}
 			// The check ran and passed; report it like stepPreflight so the
@@ -1701,6 +1880,24 @@ func stepPreflightPipelockConfig(opts installOpts) step {
 		},
 		undo: nil,
 	}
+}
+
+// withReloadedUnits reloads systemd and runs a check that needs the unit files on
+// disk to be the loaded ones. Package managers and network setup also change
+// unit files, mostly just after boot, so a reload can be out of date by the time
+// the check asks. Try again then, but never accept a stale answer.
+func withReloadedUnits(ctx context.Context, env *installEnv, check func() error) error {
+	const attempts = 3
+	var err error
+	for range attempts {
+		if reloadErr := runOrErr(ctx, env, "systemctl", "daemon-reload"); reloadErr != nil {
+			return reloadErr
+		}
+		if err = check(); !errors.Is(err, serviceenv.ErrStaleDefinitions) {
+			return err
+		}
+	}
+	return err
 }
 
 type pipelockConfigPreflightTarget struct {
@@ -1756,6 +1953,10 @@ func preflightPipelockConfig(ctx context.Context, env *installEnv, opts installO
 	}); err != nil {
 		if dryRun && errors.Is(err, serviceenv.ErrUnavailable) {
 			_, _ = fmt.Fprintln(env.out, "  [DEFERRED] service environment validation unavailable; configuration not validated. The privileged install must validate after creating the service identity and again before service start.")
+			return requireContainForwardProxy(env, target.checkPath, target.unitPath, pathCheckOpts)
+		}
+		if dryRun && errors.Is(err, serviceenv.ErrStaleDefinitions) {
+			_, _ = fmt.Fprintln(env.out, "  [DEFERRED] systemd has not loaded the current unit files, and a dry run does not reload them; configuration not validated. The install reloads them and then validates.")
 			return requireContainForwardProxy(env, target.checkPath, target.unitPath, pathCheckOpts)
 		}
 		return fmt.Errorf("contain install config preflight failed for %s using selected binary %s: %w. "+
@@ -1994,7 +2195,7 @@ func stepInstallPipelockBinary() step {
 			if err := quiesceManagedNamespaceRuntimeUnits(ctx, env, managedUnits, managedStates); err != nil {
 				return true, err
 			}
-			if err := backupAndWrite(env, env.pipelockTarget, data, modeWrapperExec); err != nil {
+			if _, err := writeServiceInstallInput(env, env.pipelockTarget, data, modeWrapperExec); err != nil {
 				return true, err
 			}
 			binaryWritten = true
@@ -2146,7 +2347,7 @@ func stepWriteSystemUnit() step {
 			if existing, err := env.readFile(env.systemUnitPath); err == nil && string(existing) == body {
 				return false, nil
 			}
-			if err := backupAndWrite(env, env.systemUnitPath, []byte(body), modeUnitFile); err != nil {
+			if _, err := writeServiceInstallInput(env, env.systemUnitPath, []byte(body), modeUnitFile); err != nil {
 				return false, err
 			}
 			env.serviceUnitChanged = true
@@ -2332,35 +2533,60 @@ func stepEnableSystemUnit() step {
 		name: "enable-system-pipelock",
 		desc: "systemctl daemon-reload + enable --now pipelock.service",
 		apply: func(ctx context.Context, env *installEnv) (bool, error) {
-			if err := runOrErr(ctx, env, "systemctl", "daemon-reload"); err != nil {
-				return false, err
-			}
 			// This is the prospective unit after its replacement and reload.
 			// Checking the previous unit's environment before writing it cannot
 			// prove that an upgrade will still resolve its configuration inputs.
-			if err := validateProspectivePipelockConfig(ctx, env); err != nil {
+			if err := withReloadedUnits(ctx, env, func() error {
+				return validateProspectivePipelockConfig(ctx, env)
+			}); err != nil {
 				return false, err
 			}
-			activeOut, _, _ := env.runCmd(ctx, "systemctl", "is-active", "pipelock")
+			activeOut, code, err := env.runCmd(ctx, "systemctl", "show", "--property=ActiveState", "--value", "pipelock")
+			if err != nil {
+				return false, fmt.Errorf("read pipelock service active state: %w", err)
+			}
+			if code != 0 {
+				return false, fmt.Errorf("read pipelock service active state: systemctl exited %d: %s", code, oneLine(activeOut))
+			}
+			switch strings.TrimSpace(activeOut) {
+			case systemctlActive, "reloading", "refreshing":
+				wasActive = true
+			case systemctlInactive, "failed":
+				wasActive = false
+			default:
+				return false, fmt.Errorf("pipelock service active state %q is unresolved; retry install once systemd reports a stable state", oneLine(activeOut))
+			}
 			enabledOut, _, _ := env.runCmd(ctx, "systemctl", "is-enabled", "pipelock")
-			wasActive = strings.TrimSpace(activeOut) == systemctlActive
 			wasEnabled = strings.TrimSpace(enabledOut) == systemctlEnabled
 			preStateKnown = true
 			env.installServiceWasActive = wasActive
 			env.installServiceStateKnown = true
-			runtimeChanged := env.serviceBinaryChanged || env.serviceConfigChanged || env.serviceUnitChanged
+			env.pendingServiceRestarted = false
+			pending, err := pendingServiceInstall(env)
+			if err != nil {
+				return false, err
+			}
+			pendingOnlyRestart := pending && !env.serviceConfigChanged && !env.serviceFilesChanged
+			runtimeChanged := pending || env.serviceBinaryChanged || env.serviceConfigChanged || env.serviceFilesChanged || env.serviceUnitChanged
 			if wasActive && wasEnabled {
 				if !runtimeChanged {
 					return false, nil
 				}
-				return true, runOrErr(ctx, env, "systemctl", "restart", "pipelock")
+				if err := runOrErr(ctx, env, "systemctl", "restart", "pipelock"); err != nil {
+					return true, err
+				}
+				env.pendingServiceRestarted = pendingOnlyRestart
+				return true, nil
 			}
 			if wasActive {
 				if err := runOrErr(ctx, env, "systemctl", "enable", "pipelock"); err != nil {
 					return true, err
 				}
 				if runtimeChanged {
-					return true, runOrErr(ctx, env, "systemctl", "restart", "pipelock")
+					if err := runOrErr(ctx, env, "systemctl", "restart", "pipelock"); err != nil {
+						return true, err
+					}
+					env.pendingServiceRestarted = pendingOnlyRestart
 				}
 				return true, nil
 			}
@@ -2394,6 +2620,65 @@ func stepEnableSystemUnit() step {
 			return nil
 		},
 	}
+}
+
+const pendingServiceInstallRecord = "Pipelock contain install: proxy runtime update pending\n"
+
+func pendingServiceInstallPath(env *installEnv) string {
+	// The system unit's directory is outside the writable trees of the proxy
+	// and the contained agent.
+	return env.systemUnitPath + ".install-pending"
+}
+
+func pendingServiceInstall(env *installEnv) (bool, error) {
+	path := pendingServiceInstallPath(env)
+	if err := ensureSafeDirectory(env, filepath.Dir(path)); err != nil {
+		return false, fmt.Errorf("inspect pending proxy install %s: %w", path, err)
+	}
+	info, err := env.lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("inspect pending proxy install %s: %w", path, err)
+	}
+	if !info.Mode().IsRegular() || info.Size() != int64(len(pendingServiceInstallRecord)) {
+		return false, fmt.Errorf("pending proxy install %s has an unrecognized file type or size", path)
+	}
+	body, err := env.readFile(path)
+	if err != nil {
+		return false, fmt.Errorf("read pending proxy install %s: %w", path, err)
+	}
+	if string(body) != pendingServiceInstallRecord {
+		return false, fmt.Errorf("pending proxy install %s has unrecognized contents", path)
+	}
+	return true, nil
+}
+
+func writeServiceInstallInput(env *installEnv, path string, data []byte, mode os.FileMode) (bool, error) {
+	// Persist the restart requirement before changing any startup input. A
+	// killed installer can leave identical inputs for the next attempt.
+	pending, err := pendingServiceInstall(env)
+	if err != nil {
+		return false, err
+	}
+	if !pending {
+		if err := env.writeFile(pendingServiceInstallPath(env), []byte(pendingServiceInstallRecord), modeConfigSecret); err != nil {
+			return false, fmt.Errorf("record pending proxy install: %w", err)
+		}
+	}
+	return backupAndWriteTracked(env, path, data, mode)
+}
+
+func clearPendingServiceInstall(env *installEnv) error {
+	pending, err := pendingServiceInstall(env)
+	if err != nil || !pending {
+		return err
+	}
+	if err := env.removeFile(pendingServiceInstallPath(env)); err != nil {
+		return fmt.Errorf("clear pending proxy install: %w", err)
+	}
+	return nil
 }
 
 func validateProspectivePipelockConfig(ctx context.Context, env *installEnv) error {
@@ -2488,7 +2773,7 @@ func stepExportPipelockCA() step {
 			return changed, nil
 		},
 		undo: func(_ context.Context, env *installEnv) error {
-			if !wrote {
+			if !wrote || env.pendingServiceRestarted {
 				return nil
 			}
 			return restoreBackup(env, env.caExportPath)
@@ -2528,6 +2813,9 @@ func stepWriteCombinedCABundle() step {
 			return true, nil
 		},
 		undo: func(_ context.Context, env *installEnv) error {
+			if env.pendingServiceRestarted {
+				return nil
+			}
 			return restoreBackup(env, env.caBundlePath)
 		},
 	}

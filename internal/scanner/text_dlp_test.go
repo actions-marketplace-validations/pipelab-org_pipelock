@@ -853,7 +853,7 @@ func TestScanTextForDLP(t *testing.T) {
 		},
 		{
 			name:        "Extended Private Key (xprv) in text",
-			text:        "Master key: xprv" + strings.Repeat("A", 107),
+			text:        "Master key: " + syntheticBIP32ExtendedKey(0x0488ADE4, 0x00, 0x11),
 			wantClean:   false,
 			wantPattern: "Extended Private Key",
 		},
@@ -996,8 +996,8 @@ func TestScanTextForDLP(t *testing.T) {
 			wantClean: true,
 		},
 		{
-			name:      "FP: Together token followed by underscore suffix",
-			text:      "tok_" + strings.Repeat("a", 40) + "_payload",
+			name:      "FP: Together prefix with short suffix",
+			text:      "tgp_" + "v1_" + strings.Repeat("a", 39),
 			wantClean: true,
 		},
 		{
@@ -1061,7 +1061,7 @@ func TestScanTextForDLP(t *testing.T) {
 		},
 		{
 			name:        "raw DLP pattern match - Together AI Key",
-			text:        "My token is " + "tok_" + strings.Repeat("c", 40),
+			text:        "My token is " + "tgp_" + "v1_" + strings.Repeat("c", 43),
 			wantClean:   false,
 			wantPattern: "Together AI Key",
 		},
@@ -3384,13 +3384,13 @@ func TestScanTextForDLP_CreditCard_Amex465Format(t *testing.T) {
 	defer s.Close()
 
 	// Amex 4-6-5 display format with spaces - should match.
-	result := s.ScanTextForDLP(context.Background(), "Pay with 3782 822463 10005")
+	result := s.ScanTextForDLP(context.Background(), "Pay with "+"3400 000000 "+"00009")
 	if result.Clean {
 		t.Error("expected Amex 4-6-5 space format to be detected in text DLP")
 	}
 
 	// Amex 4-6-5 display format with dashes - should match.
-	result2 := s.ScanTextForDLP(context.Background(), "Pay with 3782-822463-10005")
+	result2 := s.ScanTextForDLP(context.Background(), "Pay with "+"3400-000000-"+"00009")
 	if result2.Clean {
 		t.Error("expected Amex 4-6-5 dash format to be detected in text DLP")
 	}
@@ -4167,5 +4167,60 @@ func TestCheckSecretsInText_PartialMatchSkipsLowEntropyWindows(t *testing.T) {
 	}
 	if r := s.ScanTextForDLP(context.Background(), "secret is "+secret); r.Clean {
 		t.Fatal("whole secret must still be detected")
+	}
+}
+
+// Contiguous token shapes are ambiguous without provenance. In particular, a
+// prefix character is not evidence that an AWS-shaped substring is non-secret.
+func TestPartitionInboundAWSContiguousTokens(t *testing.T) {
+	t.Parallel()
+	cfg := testConfig()
+	cfg.DLP.ScanEnv = false
+	s := MustNew(cfg)
+	t.Cleanup(s.Close)
+	key := "AKIA" + "IOSFODNN7EXAMPLE"
+	tests := []struct{ name, text string }{
+		{"ULID", "task 01HQ" + "A3T" + "X7K9M2PQRSTVWXYZ012 updated"},
+		{"standalone IAM shape", "id ANPA" + "5JZK8Q2W4E6R7T9Y1 done"},
+		{"lowercase region slug", "msgid asia" + "pacificsupport2024teamlist"},
+		{"mixed case region slug", "Asia" + "PacificSupport2024TeamList"},
+		{"standalone key", key},
+		{"lowercase key", strings.ToLower(key)},
+		{"delimiter after key", key + ";"},
+		{"prefix wrapped key", "x" + key},
+		{"suffix wrapped key", key + "x"},
+		{"both wrapped key", "x" + key + "x"},
+		{"credential context", "aws access key id x" + key},
+		{"base64 key", base64.StdEncoding.EncodeToString([]byte(key))},
+		{"whitespace split key", strings.Join([]string{"AKIA", "IOSFODNN7", "EXAMPLE"}, " ")},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result := s.ScanTextForDLPInbound(t.Context(), tt.text)
+			enforceable, low := PartitionInboundTextDLPMatches(tt.text, result.Matches)
+			found := false
+			for _, match := range enforceable {
+				found = found || match.PatternName == patternNameAWSAccessID
+			}
+			if !found {
+				t.Fatalf("AWS-shaped token must remain enforceable: enforceable=%+v low=%+v", enforceable, low)
+			}
+			for _, match := range low {
+				if match.Encoded != "whitespace" {
+					t.Fatalf("only whitespace evidence may be low confidence: %+v", match)
+				}
+			}
+		})
+	}
+}
+
+func TestProtocolSuffixAfterExampleRedaction(t *testing.T) {
+	t.Parallel()
+	s := MustNew(testConfig())
+	t.Cleanup(s.Close)
+	key := "AKIA" + "IOSFODNN7" + "EXAMPLE"
+	field := "Example credentials: aws_access_key_id = " + key + "\nhttps://www.propertydirectory24.example"
+	if result := s.ScanTextForDLPWithProtocolSuffix(t.Context(), field, "2.0"); !result.Clean {
+		t.Fatalf("documentation URL acquired a protocol suffix: %v", result.Findings())
 	}
 }

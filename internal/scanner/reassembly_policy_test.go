@@ -98,7 +98,7 @@ func TestPolicyInboundSignal(t *testing.T) {
 		if r.Incomplete || r.Clean != inbound || HasInspectionLimit(r.Matches) == inbound {
 			t.Fatal("wrong directional result", r)
 		}
-		if inbound && (len(r.Matches) != 1 || !r.Matches[0].IsInformational() || !r.Matches[0].Warn || CardRunAction(r.Matches, config.ActionBlock) != config.ActionWarn) {
+		if inbound && (len(r.Matches) != 0 || len(r.InformationalMatches) != 1 || !r.InformationalMatches[0].IsInformational() || !r.InformationalMatches[0].Warn || CardRunAction(r.InformationalMatches, config.ActionBlock) != config.ActionWarn) {
 			t.Fatal("partial signal enforces or is absent", r)
 		}
 	}
@@ -135,15 +135,25 @@ func TestPolicyDerivedBinaryViews(t *testing.T) {
 		t.Fatal("decoder-only caller allocated terminal state")
 	}
 	m := &decodingMemo{reassemblyPlan: reassemblyTestPlan(t), reassemblyDeferred: true}
-	m.reassemblySetKind("binary root", assembledDecoderView)
-	m.reassemblyDerive("binary root", "normalized view")
-	m.reassemblyDerive("normalized view", strings.Repeat("segment", 20))
+	root := strings.Repeat("binary root ", 4)
+	m.reassemblySetKind(root, assembledDecoderView)
+	m.reassemblyDerive(root, strings.Repeat("normalized view ", 4))
+	m.reassemblyDerive(strings.Repeat("normalized view ", 4), strings.Repeat("segment", 20))
 	if m.reassemblyViewKinds[strings.Repeat("segment", 20)].textual() {
 		t.Fatal("binary ancestry lost")
 	}
 	m.reassemblyObserveView(strings.Repeat("segment", 20), assembledTextView)
 	if !m.reassemblyViewKinds[strings.Repeat("segment", 20)].textual() {
 		t.Fatal("independent text path ignored")
+	}
+	// A view too short to be inspected records no origin, so what it derives
+	// counts as text and gets every pattern.
+	short := root[:m.reassemblyPlan.assembled.nestedMinimum-1]
+	m.reassemblySetKind(short, assembledDecoderView)
+	derived := strings.Repeat("derived", 20)
+	m.reassemblyDerive(short, derived)
+	if kind, known := m.viewKind(derived); !known || !kind.textual() {
+		t.Fatal("a view derived from a short one lost patterns")
 	}
 }
 

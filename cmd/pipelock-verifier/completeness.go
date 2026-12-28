@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/luckyPipewrench/pipelock/internal/evidence/receiptinput"
+
 	"github.com/spf13/cobra"
 
 	"github.com/luckyPipewrench/pipelock/internal/cliutil"
@@ -49,10 +51,10 @@ Exit-code contract:
 		Args:          exactOneArg,
 		SilenceUsage:  true,
 		SilenceErrors: true,
-		RunE: func(cmd *cobra.Command, args []string) error {
+		RunE: cliutil.WithOperatorPaths(func(cmd *cobra.Command, args []string) error {
 			opts.sessionExplicit = cmd.Flags().Changed("session")
 			return runCompleteness(cmd.OutOrStdout(), cmd.ErrOrStderr(), args[0], opts)
-		},
+		}),
 	}
 	cmd.SetFlagErrorFunc(usageFlagError)
 	cmd.Flags().StringVar(&opts.signerKey, "key", "", "expected signer public key (hex, public-key text, or file path)")
@@ -64,6 +66,9 @@ Exit-code contract:
 }
 
 func runCompleteness(stdout, stderr io.Writer, target string, opts completenessOptions) error {
+	if err := receiptinput.Refuse(target, "completeness", "the completeness verifier"); err != nil {
+		return cliutil.ExitCodeError(cliutil.ExitConfig, err)
+	}
 	keyHex, err := resolveSignerKey(strings.TrimSpace(opts.signerKey))
 	if err != nil {
 		return cliutil.ExitCodeError(cliutil.ExitConfig, fmt.Errorf("resolve signer key: %w", err))
@@ -78,6 +83,9 @@ func runCompleteness(stdout, stderr io.Writer, target string, opts completenessO
 		location, locationErr := recorder.ResolveEvidenceLocation(target, opts.locationID)
 		if locationErr != nil {
 			return cliutil.ExitCodeError(cliutil.ExitConfig, fmt.Errorf("resolve evidence location: %w", locationErr))
+		}
+		if err := receiptinput.Refuse(location.Dir, "completeness", "the completeness verifier"); err != nil {
+			return cliutil.ExitCodeError(cliutil.ExitConfig, err)
 		}
 		clean = location.Dir
 		resolvedLocation = &location

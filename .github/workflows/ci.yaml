@@ -11,7 +11,7 @@ on:
     branches: [main]
 
 # A new run cancels an in-progress run on the same ref, main included. Each
-# main push carries the full race suite (about an hour), so main runs queued
+# main push carries the full race suite, so main runs queued
 # behind one another; GitHub already cancelled superseded runs that were still
 # pending, and the newest main commit runs the complete suite over all earlier
 # changes. A release candidate whose main run was superseded needs that run
@@ -50,7 +50,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version: '1.27'
           cache: false
@@ -125,6 +125,83 @@ jobs:
             --exclude sdk/conformance/testdata/aarp-corpus/ \
             < "${diff_file}"
 
+  test-evidence-report:
+    needs: [security-scan, changed-files]
+    # Like the other jobs that run pull request code, only after the security
+    # scan succeeds. Runs unless detection positively found no test inputs: a
+    # failed or missing detection result runs the report rather than skipping it.
+    if: ${{ !cancelled() && needs.security-scan.result == 'success' && github.event_name == 'pull_request' && needs.changed-files.outputs.test_evidence != 'false' }}
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    # Above the sum of the step timeouts, so the fallback and upload still run.
+    timeout-minutes: 35
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: oss
+            tags: ''
+          - variant: enterprise
+            tags: enterprise
+    env:
+      # Base and head must use setup-go's toolchain, without auto-upgrades.
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: '1.26'
+          cache: false
+      - name: Download dependencies
+        timeout-minutes: 5
+        run: bash scripts/ci-retry.sh go mod download
+      - name: Produce test evidence
+        id: report
+        timeout-minutes: 23
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          TAGS: ${{ matrix.tags }}
+        run: |
+          set -uo pipefail
+          base=$(git merge-base "$BASE_SHA" "$HEAD_SHA") || exit 1
+          # A failing report still writes its summary; publish it before exiting.
+          rc=0
+          python3 scripts/ci_test_evidence.py --base "$base" --head "$HEAD_SHA" --tags "$TAGS" \
+            --out test-evidence.json --summary test-evidence.md || rc=$?
+          if [ -f test-evidence.md ]; then cat test-evidence.md >> "$GITHUB_STEP_SUMMARY"; fi
+          exit "$rc"
+      - name: Ensure incomplete report exists
+        if: ${{ always() }}
+        timeout-minutes: 1
+        env:
+          REPORT_OUTCOME: ${{ steps.report.outcome }}
+          MATRIX_VARIANT: ${{ matrix.variant }}
+          TAGS: ${{ matrix.tags }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          # Keep a parsable report when the step succeeded, or when the script
+          # already recorded itself as incomplete (it names the failed stage).
+          # Anything else becomes an incomplete record; nothing reads as clean.
+          if ! python3 -c 'import json, os, sys; d = json.load(open("test-evidence.json")); sys.exit(0 if isinstance(d, dict) and d.get("schema") == "test-evidence-report/v1" and (os.environ["REPORT_OUTCOME"] == "success" or d.get("incomplete") is True) else 1)'; then
+            python3 scripts/ci_test_evidence.py --base "$BASE_SHA" --head "$HEAD_SHA" --tags "${TAGS:-}" --out test-evidence.json --write-incomplete --stage workflow
+            echo "Test evidence report (${MATRIX_VARIANT:-unknown} build) is incomplete: the report step did not produce a usable report." >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+          fi
+      - name: Upload test evidence
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-evidence-report-${{ matrix.variant }}
+          path: test-evidence.json
+          if-no-files-found: error
+          retention-days: 7
+
   # Merge groups use the same test selection as pull requests on the combined
   # commit. The classifier compares the queue base/head, including Go toolchain changes.
   # The full Go 1.26 race lane remains main-push-only; cache writes stay main-push-only.
@@ -153,6 +230,7 @@ jobs:
       actions: read
       pull-requests: read
     outputs:
+      test_evidence: ${{ steps.evidence_paths.outputs.changed }}
       go_toolchain: ${{ steps.check.outputs.go_toolchain }}
       docs_only: ${{ steps.docs.outputs.docs_only }}
       queue_tree_tested: ${{ steps.reuse.outputs.queue_tree_tested || 'false' }}
@@ -165,6 +243,25 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+
+      - name: Detect changed test inputs
+        if: ${{ github.event_name == 'pull_request' }}
+        continue-on-error: true
+        id: evidence_paths
+        env:
+          BASE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+          HEAD_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.event.merge_group.head_sha }}
+        run: |
+          set -euo pipefail
+          base=$(git merge-base "$BASE_SHA" "$HEAD_SHA")
+          git diff --name-only --no-renames -z "$base" "$HEAD_SHA" > "$RUNNER_TEMP/test-inputs"
+          changed=false
+          while IFS= read -r -d '' path; do
+            case "$path" in
+              *_test.go|testdata|*/testdata|testdata/*|*/testdata/*) changed=true ;;
+            esac
+          done < "$RUNNER_TEMP/test-inputs"
+          echo "changed=$changed" >> "$GITHUB_OUTPUT"
 
       # The toolchain detector compares parsed setup-go steps, so PyYAML is a
       # real dependency here, installed hash-pinned as in lint-policy.
@@ -349,32 +446,54 @@ jobs:
           echo "$decision"
           echo "$decision" >> "$GITHUB_OUTPUT"
 
-  # Race lane. The race detector multiplies test time by five to eleven, so the
-  # full race suite costs about six runner-hours per run. Pull requests get the
-  # fast no-race suite below instead; this lane runs on every push to main.
-  # GitHub keeps at most one pending main run per ref, so a burst of merges is
-  # proven by one race run against the newest commit.
-  # max-parallel leaves most of the account's concurrent-job limit to pull
-  # requests, which are waiting on their results; main is not.
+  # Main pushes run the full race suite. Each variant schedules 16 pairs
+  # under its existing 16-job cap. Run 50322597237 used 514 job-minutes
+  # across 64 separate jobs. A local four-core probe ran two prebuilt scanner
+  # selections together in 350s versus 360s and 365s separately. Check hosted
+  # timings and queue delays separately, including compile and memory pressure.
   test-oss-go126:
     needs: [security-scan]
     if: ${{ github.event_name == 'push' }}
     runs-on: ubuntu-latest
-    name: race-oss (1.26, ${{ matrix.shard }})
-    # Two 31-minute whole-command attempts, kill grace, plus setup and upload.
-    timeout-minutes: 68
+    name: race-oss (1.26, ${{ matrix.shard }} + ${{ matrix.partner }})
+    # Two 31-minute whole-command attempts (62m), 15 minutes to classify a
+    # failure, and 6 minutes for setup, kill grace, and upload. The classifier
+    # runs only after a failure, and the step still has to reach its own exit:
+    # a job timeout cancels the shard before that exit and skips the timing upload.
+    timeout-minutes: 83
     strategy:
       fail-fast: false
-      max-parallel: 6
+      max-parallel: 16
+      # Two shards per runner, longest paired with shortest by the planner's
+      # predicted weight, and never two proxy shards together (proxy already
+      # serializes its packages to bound memory). Each shard is one
+      # scripts/ci_race_shard.sh process. Revisit pairs when weights change.
+      # The topology test proves every planner shard appears exactly once.
       matrix:
-        shard: ['proxy-0', 'proxy-1', 'proxy-2', 'proxy-3', 'proxy-4', 'proxy-5', 'proxy-6', 'proxy-7', 'proxy-8', 'scanner-0', 'scanner-1', 'scanner-2', 'scanner-3', 'scanner-4', 'mcp-0', 'mcp-1', 'mcp-2', 'mcp-3', 'mcp-4', 'mcp-5', 'mcp-6', 'mcp-7', 'runtime-0', 'runtime-1', 'rest-0', 'rest-1', 'rest-2', 'rest-3', 'rest-4', 'rest-5', 'rest-6', 'rest-7']
+        include:
+          - {shard: rest-0, partner: mcpsub-1}
+          - {shard: scanner-0, partner: mcpsub-0}
+          - {shard: scanner-1, partner: runtime-1}
+          - {shard: scanner-2, partner: runtime-0}
+          - {shard: scanner-3, partner: mcp-5}
+          - {shard: scanner-4, partner: mcp-4}
+          - {shard: rest-1, partner: mcp-3}
+          - {shard: proxy-0, partner: rest-2}
+          - {shard: proxy-1, partner: rest-3}
+          - {shard: proxy-2, partner: rest-4}
+          - {shard: proxy-3, partner: rest-5}
+          - {shard: proxy-4, partner: rest-6}
+          - {shard: proxy-6, partner: mcp-0}
+          - {shard: proxy-7, partner: mcp-1}
+          - {shard: proxy-8, partner: mcp-2}
+          - {shard: proxy-5, partner: rest-7}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version: '1.26'
 
@@ -386,59 +505,153 @@ jobs:
 
       - name: Run tests (OSS race)
         env:
-          RECEIPT_LOAD_EVIDENCE_DIR: ${{ runner.temp }}/receipt-load-evidence
-          TEST_LABEL: OSS race Go 1.26 ${{ matrix.shard }}
-          TEST_SHARD: ${{ matrix.shard }}
-          # Advisory test-step budget: warns when a shard drifts so its weights
-          # get refreshed. Never fails.
+          # Advisory test-step budget per shard: warns when a shard drifts so its
+          # weights get refreshed. Never fails.
           SHARD_BUDGET_SECONDS: '600'
           # Hard ceiling for one top-level test. The planner places whole
           # top-level tests, so one test this slow overloads its shard; the
           # summarizer fails the shard and names the test to split.
           TEST_CEILING_SECONDS: '300'
+          # Advisory early-warning threshold (60% of the ceiling, matching
+          # ci-shard-drift.yaml) so creeping tests warn on every main run.
+          EARLY_CEILING_SECONDS: '180'
+          SHARD: ${{ matrix.shard }}
+          PARTNER: ${{ matrix.partner }}
+          RECEIPT_LOAD_EVIDENCE_DIR: ${{ runner.temp }}/receipt-load-evidence
         run: |
-          set -o pipefail
-          set +e
-          packages="$(python3 scripts/ci_test_packages.py --shard "$TEST_SHARD")" || exit $?
-          # proxy-N and scanner-N run disjoint halves of one package tree's tests.
-          test_selector="$(python3 scripts/ci_test_packages.py --shard "$TEST_SHARD" --selector)" || exit $?
-          package_parallelism=2
-          if [[ "$TEST_SHARD" == proxy-* ]]; then
-            # The proxy shard has two race-instrumented packages. Running them
-            # sequentially lowers peak memory without serializing t.Parallel
-            # tests inside either package.
-            package_parallelism=1
-          fi
-          # Public runners are 4 vCPU, and -race multiplies scheduler pressure.
-          # Keep package and intra-package test fan-out below CPU count so
-          # deadline/timer tests are not starved by the shard matrix.
-          # go test's own -timeout must fire well inside the whole-command
-          # attempt deadline: only go test's timeout panic names the test that
-          # hung. With a 20m timeout and a 21m attempt, compile time let the
-          # attempt deadline win and the shard died without naming anything.
-          # The package timeout is a hang detector, not a performance gate.
-          # Hosted runner speed varies: unchanged scanner and mcp shards averaged
-          # 450s to 765s across main runs on Nov 7, and the tests running when
-          # the 15m timeout fired had been going for seconds. The tradeoff: a
-          # package can now grow past 15 minutes and still pass, including a
-          # product slowdown. Growth is flagged, not blocked, by the 600s warning
-          # and the weekly drift job; changed tests are still budget-checked on
-          # pull requests, and scan speed is measured by the benchmark gate.
-          bash scripts/ci-test-with-retry.sh --packages "$packages" --attempt-timeout-seconds 1860 -- \
-            go test -race -p="$package_parallelism" -parallel=2 -timeout=25m -count=1 ${test_selector:+"$test_selector"} -json \
-            | python3 scripts/stream_go_test_json.py --label "$TEST_LABEL" --json-out /tmp/go-test-oss.json
-          test_status=$?
-          python3 scripts/summarize_go_test_json.py --label "$TEST_LABEL" --max-test-seconds "$TEST_CEILING_SECONDS" < /tmp/go-test-oss.json
-          summary_status=$?
-          if [ "$SECONDS" -gt "$SHARD_BUDGET_SECONDS" ]; then
-            echo "::warning title=CI shard over time budget::${TEST_LABEL} took ${SECONDS}s, over the ${SHARD_BUDGET_SECONDS}s budget. Refresh scripts/ci_test_durations.json from the go-test-json artifacts or raise TEST_SPLITS for the tree."
-          fi
-          if [ "$summary_status" -ne 0 ]; then
-            exit "$summary_status"
-          fi
-          exit "$test_status"
+          set -uo pipefail
+          # Both shards start at once; each keeps its own retry, summary, failure
+          # classification and timing file. The step fails if either fails.
+          # Each shard runs in its own session (setsid) and records that
+          # session's id itself, so cancellation reaches every process in the
+          # shard, including the failure classifier timeout moves into its own
+          # process group. setsid --wait makes `wait` report the shard's status
+          # whether or not setsid had to fork.
+          pids=()
+          sessions() {
+            for shard in "$SHARD" "$PARTNER"; do
+              [ -s "$RUNNER_TEMP/race/$shard/session" ] && cat "$RUNNER_TEMP/race/$shard/session"
+            done
+          }
+          # A shard records its session only after parsing its arguments, so
+          # cancellation also signals any launched background job whose PID was
+          # not already signaled through a recorded session. Skipping PIDs that
+          # pkill already signaled avoids sending a second signal when setsid
+          # execs in place, while keeping direct fallback when pkill fails, for
+          # starting-up shards, and for forked setsid wrappers.
+          signal_pair() {
+            local signaled=() sid pid already
+            while IFS= read -r sid || [ -n "$sid" ]; do
+              [ -n "$sid" ] || continue
+              if pkill "-$1" -s "$sid" 2>/dev/null; then
+                signaled+=("$sid")
+              fi
+            done < <(sessions)
+            for pid in $(jobs -p); do
+              already=0
+              if [ "${#signaled[@]}" -gt 0 ]; then
+                for sid in "${signaled[@]}"; do
+                  if [ "$pid" = "$sid" ]; then
+                    already=1
+                    break
+                  fi
+                done
+              fi
+              [ "$already" -eq 1 ] && continue
+              kill "-$1" "$pid" 2>/dev/null || true
+            done
+          }
+          pair_alive() {
+            for sid in $(sessions); do
+              pgrep -s "$sid" >/dev/null 2>&1 && return 0
+            done
+            [ -n "$(jobs -rp)" ]
+          }
+          stop_pair() {
+            # GitHub allows about 7.5s after SIGINT before SIGTERM and SIGKILL,
+            # so drain for at most 5s, then force-kill what is left. Bound the
+            # elapsed time, not the polls: each poll takes longer on a busy
+            # runner.
+            local deadline=$((SECONDS + 5))
+            signal_pair TERM
+            while [ "$SECONDS" -lt "$deadline" ] && pair_alive; do
+              sleep 0.5
+            done
+            signal_pair KILL
+          }
+          cancel_pair() {
+            trap '' INT TERM
+            stop_pair
+            wait || true
+            exit 143
+          }
+          trap cancel_pair INT TERM
+          for shard in "$SHARD" "$PARTNER"; do
+            mkdir -p "$RUNNER_TEMP/race/$shard" "$RECEIPT_LOAD_EVIDENCE_DIR/$shard"
+            RECEIPT_LOAD_EVIDENCE_DIR="$RECEIPT_LOAD_EVIDENCE_DIR/$shard" \
+              GITHUB_STEP_SUMMARY="$RUNNER_TEMP/race/$shard/summary.md" \
+              setsid --wait bash scripts/ci_race_shard.sh --variant oss --shard "$shard" \
+              --session-file "$RUNNER_TEMP/race/$shard/session" \
+              --json-out "$RUNNER_TEMP/race/$shard/go-test-oss.json" &
+            pids+=("$!")
+          done
+          # Status 3 means a shard could not record its session and stopped
+          # before testing. The step fails either way, so stop the partner
+          # rather than let it run on. Any other failure lets the partner
+          # finish and publish its own summary. Poll Bash's own running job list
+          # (jobs -rp) and collect each launched PID with explicit wait so no
+          # early exit can be skipped by wait -n or fail under set -u.
+          record_shard_status() {
+            if [ "$1" -eq 3 ]; then
+              echo "::error title=Race shard setup failed::a shard could not record its session; stopping its partner"
+              stop_pair
+            fi
+            [ "$1" -eq 0 ] || status=1
+          }
+          remaining=("${pids[@]}")
+          status=0
+          while [ "${#remaining[@]}" -gt 0 ]; do
+            if [ "${#remaining[@]}" -eq 1 ]; then
+              shard_status=0
+              wait "${remaining[0]}" || shard_status=$?
+              record_shard_status "$shard_status"
+              break
+            fi
+            running="$(jobs -rp)"
+            reaped=0
+            next=()
+            for pid in "${remaining[@]}"; do
+              case $'\n'"$running"$'\n' in
+                *$'\n'"$pid"$'\n'*) next+=("$pid") ;;
+                *)
+                  shard_status=0
+                  wait "$pid" || shard_status=$?
+                  record_shard_status "$shard_status"
+                  reaped=1
+                  ;;
+              esac
+            done
+            remaining=("${next[@]}")
+            [ "$reaped" -eq 1 ] || sleep 0.2
+          done
+          exit "$status"
 
-      - name: Upload test timing
+      - name: Publish race shard summaries
+        # Runs after a failure, cancellation or job timeout too, so the rows
+        # each shard's summarizer and failure classifier already wrote always
+        # reach the job summary, in pair order so they never interleave.
+        if: ${{ always() }}
+        env:
+          SHARD: ${{ matrix.shard }}
+          PARTNER: ${{ matrix.partner }}
+        run: |
+          for shard in "$SHARD" "$PARTNER"; do
+            if [ -f "$RUNNER_TEMP/race/$shard/summary.md" ]; then
+              cat "$RUNNER_TEMP/race/$shard/summary.md" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done
+
+      - name: Upload test timing (${{ matrix.shard }})
         # Raw go test JSON, kept so scripts/ci_test_durations.py can refresh
         # the shard weights from real runner timings.
         if: ${{ !cancelled() }}
@@ -446,15 +659,27 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: go-test-json-oss-go126-${{ matrix.shard }}
-          path: /tmp/go-test-oss.json
+          path: ${{ runner.temp }}/race/${{ matrix.shard }}/go-test-oss.json
+          retention-days: 14
+          if-no-files-found: ignore
+
+      - name: Upload test timing (${{ matrix.partner }})
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: go-test-json-oss-go126-${{ matrix.partner }}
+          path: ${{ runner.temp }}/race/${{ matrix.partner }}/go-test-oss.json
           retention-days: 14
           if-no-files-found: ignore
 
       - name: Upload receipt-load failure evidence
-        if: ${{ failure() }}
+        # A shard can fail while its partner still runs; if the job is then
+        # cancelled, the pair never reports failure(), so upload on cancel too.
+        if: ${{ failure() || cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: receipt-load-test-oss-go126-${{ matrix.shard }}
+          name: receipt-load-test-oss-go126-${{ matrix.shard }}-${{ matrix.partner }}
           path: ${{ runner.temp }}/receipt-load-evidence
           retention-days: 7
           if-no-files-found: ignore
@@ -497,14 +722,14 @@ jobs:
       matrix:
         variant: ['oss', 'enterprise']
         # Must equal scripts/ci_test_packages.py --list-unit-shards (UNIT_SPLITS).
-        shard: ['proxy-0', 'proxy-1', 'proxy-2', 'proxy-3', 'scanner-0', 'scanner-1', 'mcp-0', 'mcp-1', 'mcp-2', 'runtime', 'rest-0', 'rest-1', 'rest-2']
+        shard: ['proxy-0', 'proxy-1', 'proxy-2', 'proxy-3', 'scanner-0', 'scanner-1', 'scanner-2', 'mcp-0', 'mcp-1', 'mcpsub', 'runtime', 'rest-0', 'rest-1', 'rest-2']
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version: '1.26'
           # setup-go's one shared cache holds whichever job saved it first;
@@ -578,9 +803,15 @@ jobs:
           # Packages whose tests run the go tool in a subprocess depend on
           # source Go's result cache cannot see, so they always run fresh;
           # every other package may report main's cached result.
-          fresh_packages="$(python3 scripts/ci_test_packages.py "${planner_tags[@]}" --unit-shard "$TEST_SHARD" --fresh only)" || exit $?
-          cached_packages="$(python3 scripts/ci_test_packages.py "${planner_tags[@]}" --unit-shard "$TEST_SHARD" --fresh exclude)" || exit $?
+          fresh_packages="$(python3 scripts/ci_test_packages.py ${planner_tags[@]+"${planner_tags[@]}"} --unit-shard "$TEST_SHARD" --fresh only)" || exit $?
+          cached_packages="$(python3 scripts/ci_test_packages.py ${planner_tags[@]+"${planner_tags[@]}"} --unit-shard "$TEST_SHARD" --fresh exclude)" || exit $?
           test_selector="$(python3 scripts/ci_test_packages.py --unit-shard "$TEST_SHARD" --selector)" || exit $?
+          selector_args=()
+          if [ -n "$test_selector" ]; then
+            while IFS= read -r flag; do
+              [ -n "$flag" ] && selector_args+=("$flag")
+            done <<< "$test_selector"
+          fi
           test_status=0
           : > /tmp/go-test.json
           profiles=()
@@ -591,7 +822,7 @@ jobs:
           cached_profile="$RUNNER_TEMP/coverage-cached.out"
           if [ -n "$fresh_packages" ]; then
             # shellcheck disable=SC2086 # a space-separated package list
-            go test "${tags[@]}" -p=4 -timeout=8m -count=1 -covermode=set -coverprofile="$fresh_profile" ${test_selector:+"$test_selector"} $fresh_packages -json \
+            go test ${tags[@]+"${tags[@]}"} -p=4 -timeout=8m -count=1 -covermode=set -coverprofile="$fresh_profile" ${selector_args[@]+"${selector_args[@]}"} $fresh_packages -json \
               | python3 scripts/stream_go_test_json.py --label "$TEST_LABEL fresh" --json-out /tmp/go-test-fresh.json
             status=$?
             [ "$status" -eq 0 ] || test_status=$status
@@ -600,7 +831,7 @@ jobs:
           fi
           if [ -n "$cached_packages" ]; then
             # shellcheck disable=SC2086 # a space-separated package list
-            go test "${tags[@]}" -p=4 -timeout=8m -covermode=set -coverprofile="$cached_profile" ${test_selector:+"$test_selector"} $cached_packages -json \
+            go test ${tags[@]+"${tags[@]}"} -p=4 -timeout=8m -covermode=set -coverprofile="$cached_profile" ${selector_args[@]+"${selector_args[@]}"} $cached_packages -json \
               | python3 scripts/stream_go_test_json.py --label "$TEST_LABEL" --json-out /tmp/go-test-cached.json
             status=$?
             [ "$status" -eq 0 ] || test_status=$status
@@ -698,20 +929,20 @@ jobs:
       # Size for GitHub Team's 60 standard concurrent jobs:
       # https://docs.github.com/en/actions/reference/limits#job-concurrency-limits-for-github-hosted-runners
       # Two 25-shard race matrices get 10 slots each (three waves). The PR also
-      # has 22 unit shards and 23 companion jobs, plus up to 16 jobs in other
+      # has 28 unit shards and 23 companion jobs, plus up to 16 jobs in other
       # PR workflows. Those short jobs can queue initially; after they drain,
       # the 20 race slots leave 40 for other PRs to make progress. Re-size if
-      # the plan limit, job counts, or ordinary PR workload (~52 jobs) changes.
+      # the plan limit, job counts, or ordinary PR workload (~58 jobs) changes.
       max-parallel: 10
       matrix:
-        shard: ['proxy-0', 'proxy-1', 'proxy-2', 'proxy-3', 'proxy-4', 'proxy-5', 'proxy-6', 'proxy-7', 'proxy-8', 'scanner-0', 'scanner-1', 'scanner-2', 'scanner-3', 'scanner-4', 'mcp-0', 'mcp-1', 'mcp-2', 'mcp-3', 'mcp-4', 'mcp-5', 'mcp-6', 'mcp-7', 'runtime-0', 'runtime-1', 'rest-0', 'rest-1', 'rest-2', 'rest-3', 'rest-4', 'rest-5', 'rest-6', 'rest-7']
+        shard: ['proxy-0', 'proxy-1', 'proxy-2', 'proxy-3', 'proxy-4', 'proxy-5', 'proxy-6', 'proxy-7', 'proxy-8', 'scanner-0', 'scanner-1', 'scanner-2', 'scanner-3', 'scanner-4', 'mcp-0', 'mcp-1', 'mcp-2', 'mcp-3', 'mcp-4', 'mcp-5', 'mcpsub-0', 'mcpsub-1', 'runtime-0', 'runtime-1', 'rest-0', 'rest-1', 'rest-2', 'rest-3', 'rest-4', 'rest-5', 'rest-6', 'rest-7']
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version: '1.27'
 
@@ -733,21 +964,28 @@ jobs:
           # top-level tests, so one test this slow overloads its shard; the
           # summarizer fails the shard and names the test to split.
           TEST_CEILING_SECONDS: '300'
+          EARLY_CEILING_SECONDS: '180'
         run: |
           set -o pipefail
           set +e
           packages="$(python3 scripts/ci_test_packages.py --shard "$TEST_SHARD")" || exit $?
           # proxy-N and scanner-N run disjoint halves of one package tree's tests.
           test_selector="$(python3 scripts/ci_test_packages.py --shard "$TEST_SHARD" --selector)" || exit $?
+          selector_args=()
+          if [ -n "$test_selector" ]; then
+            while IFS= read -r flag; do
+              [ -n "$flag" ] && selector_args+=("$flag")
+            done <<< "$test_selector"
+          fi
           package_parallelism=2
           if [[ "$TEST_SHARD" == proxy-* ]]; then
             package_parallelism=1
           fi
           bash scripts/ci-test-with-retry.sh --packages "$packages" --attempt-timeout-seconds 1860 -- \
-            go test -race -p="$package_parallelism" -parallel=2 -timeout=25m -count=1 ${test_selector:+"$test_selector"} -json \
+            go test -race -p="$package_parallelism" -parallel=2 -timeout=25m -count=1 ${selector_args[@]+"${selector_args[@]}"} -json \
             | python3 scripts/stream_go_test_json.py --label "$TEST_LABEL" --json-out /tmp/go-test-oss.json
           test_status=$?
-          python3 scripts/summarize_go_test_json.py --label "$TEST_LABEL" --max-test-seconds "$TEST_CEILING_SECONDS" < /tmp/go-test-oss.json
+          python3 scripts/summarize_go_test_json.py --label "$TEST_LABEL" --max-test-seconds "$TEST_CEILING_SECONDS" --warn-test-seconds "$EARLY_CEILING_SECONDS" < /tmp/go-test-oss.json
           summary_status=$?
           if [ "$SECONDS" -gt "$SHARD_BUDGET_SECONDS" ]; then
             echo "::warning title=CI shard over time budget::${TEST_LABEL} took ${SECONDS}s, over the ${SHARD_BUDGET_SECONDS}s budget. Refresh scripts/ci_test_durations.json from the go-test-json artifacts or raise TEST_SPLITS for the tree."
@@ -782,21 +1020,45 @@ jobs:
     needs: [security-scan]
     if: ${{ github.event_name == 'push' }}
     runs-on: ubuntu-latest
-    name: race-enterprise (1.26, ${{ matrix.shard }})
-    # Two 31-minute whole-command attempts, kill grace, plus setup and upload.
-    timeout-minutes: 68
+    name: race-enterprise (1.26, ${{ matrix.shard }} + ${{ matrix.partner }})
+    # Two 31-minute whole-command attempts (62m), 15 minutes to classify a
+    # failure, and 6 minutes for setup, kill grace, and upload. The classifier
+    # runs only after a failure, and the step still has to reach its own exit:
+    # a job timeout cancels the shard before that exit and skips the timing upload.
+    timeout-minutes: 83
     strategy:
       fail-fast: false
-      max-parallel: 6
+      max-parallel: 16
+      # Two shards per runner, longest paired with shortest by the planner's
+      # predicted weight, and never two proxy shards together (proxy already
+      # serializes its packages to bound memory). Each shard is one
+      # scripts/ci_race_shard.sh process. Revisit pairs when weights change.
+      # The topology test proves every planner shard appears exactly once.
       matrix:
-        shard: ['proxy-0', 'proxy-1', 'proxy-2', 'proxy-3', 'proxy-4', 'proxy-5', 'proxy-6', 'proxy-7', 'proxy-8', 'scanner-0', 'scanner-1', 'scanner-2', 'scanner-3', 'scanner-4', 'mcp-0', 'mcp-1', 'mcp-2', 'mcp-3', 'mcp-4', 'mcp-5', 'mcp-6', 'mcp-7', 'runtime-0', 'runtime-1', 'rest-0', 'rest-1', 'rest-2', 'rest-3', 'rest-4', 'rest-5', 'rest-6', 'rest-7']
+        include:
+          - {shard: rest-0, partner: mcpsub-1}
+          - {shard: scanner-0, partner: mcpsub-0}
+          - {shard: scanner-1, partner: runtime-1}
+          - {shard: scanner-2, partner: runtime-0}
+          - {shard: scanner-3, partner: mcp-5}
+          - {shard: scanner-4, partner: mcp-4}
+          - {shard: rest-1, partner: mcp-3}
+          - {shard: proxy-0, partner: rest-2}
+          - {shard: proxy-1, partner: rest-3}
+          - {shard: proxy-2, partner: rest-4}
+          - {shard: proxy-3, partner: rest-5}
+          - {shard: proxy-4, partner: rest-6}
+          - {shard: proxy-6, partner: mcp-0}
+          - {shard: proxy-7, partner: mcp-1}
+          - {shard: proxy-8, partner: mcp-2}
+          - {shard: proxy-5, partner: rest-7}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version: '1.26'
 
@@ -808,59 +1070,153 @@ jobs:
 
       - name: Run tests (enterprise race)
         env:
-          RECEIPT_LOAD_EVIDENCE_DIR: ${{ runner.temp }}/receipt-load-evidence
-          TEST_LABEL: enterprise race Go 1.26 ${{ matrix.shard }}
-          TEST_SHARD: ${{ matrix.shard }}
-          # Advisory test-step budget: warns when a shard drifts so its weights
-          # get refreshed. Never fails.
+          # Advisory test-step budget per shard: warns when a shard drifts so its
+          # weights get refreshed. Never fails.
           SHARD_BUDGET_SECONDS: '600'
           # Hard ceiling for one top-level test. The planner places whole
           # top-level tests, so one test this slow overloads its shard; the
           # summarizer fails the shard and names the test to split.
           TEST_CEILING_SECONDS: '300'
+          # Advisory early-warning threshold (60% of the ceiling, matching
+          # ci-shard-drift.yaml) so creeping tests warn on every main run.
+          EARLY_CEILING_SECONDS: '180'
+          SHARD: ${{ matrix.shard }}
+          PARTNER: ${{ matrix.partner }}
+          RECEIPT_LOAD_EVIDENCE_DIR: ${{ runner.temp }}/receipt-load-evidence
         run: |
-          set -o pipefail
-          set +e
-          packages="$(python3 scripts/ci_test_packages.py --tags enterprise --shard "$TEST_SHARD")" || exit $?
-          # proxy-N and scanner-N run disjoint halves of one package tree's tests.
-          test_selector="$(python3 scripts/ci_test_packages.py --shard "$TEST_SHARD" --selector)" || exit $?
-          package_parallelism=2
-          if [[ "$TEST_SHARD" == proxy-* ]]; then
-            # The proxy shard has two race-instrumented packages. Running them
-            # sequentially lowers peak memory without serializing t.Parallel
-            # tests inside either package.
-            package_parallelism=1
-          fi
-          # Public runners are 4 vCPU, and -race multiplies scheduler pressure.
-          # Keep package and intra-package test fan-out below CPU count so
-          # deadline/timer tests are not starved by the shard matrix.
-          # go test's own -timeout must fire well inside the whole-command
-          # attempt deadline: only go test's timeout panic names the test that
-          # hung. With a 20m timeout and a 21m attempt, compile time let the
-          # attempt deadline win and the shard died without naming anything.
-          # The package timeout is a hang detector, not a performance gate.
-          # Hosted runner speed varies: unchanged scanner and mcp shards averaged
-          # 450s to 765s across main runs on Nov 7, and the tests running when
-          # the 15m timeout fired had been going for seconds. The tradeoff: a
-          # package can now grow past 15 minutes and still pass, including a
-          # product slowdown. Growth is flagged, not blocked, by the 600s warning
-          # and the weekly drift job; changed tests are still budget-checked on
-          # pull requests, and scan speed is measured by the benchmark gate.
-          bash scripts/ci-test-with-retry.sh --packages "$packages" --attempt-timeout-seconds 1860 -- \
-            go test -tags enterprise -race -p="$package_parallelism" -parallel=2 -timeout=25m -count=1 ${test_selector:+"$test_selector"} -json \
-            | python3 scripts/stream_go_test_json.py --label "$TEST_LABEL" --json-out /tmp/go-test-enterprise.json
-          test_status=$?
-          python3 scripts/summarize_go_test_json.py --label "$TEST_LABEL" --max-test-seconds "$TEST_CEILING_SECONDS" < /tmp/go-test-enterprise.json
-          summary_status=$?
-          if [ "$SECONDS" -gt "$SHARD_BUDGET_SECONDS" ]; then
-            echo "::warning title=CI shard over time budget::${TEST_LABEL} took ${SECONDS}s, over the ${SHARD_BUDGET_SECONDS}s budget. Refresh scripts/ci_test_durations.json from the go-test-json artifacts or raise TEST_SPLITS for the tree."
-          fi
-          if [ "$summary_status" -ne 0 ]; then
-            exit "$summary_status"
-          fi
-          exit "$test_status"
+          set -uo pipefail
+          # Both shards start at once; each keeps its own retry, summary, failure
+          # classification and timing file. The step fails if either fails.
+          # Each shard runs in its own session (setsid) and records that
+          # session's id itself, so cancellation reaches every process in the
+          # shard, including the failure classifier timeout moves into its own
+          # process group. setsid --wait makes `wait` report the shard's status
+          # whether or not setsid had to fork.
+          pids=()
+          sessions() {
+            for shard in "$SHARD" "$PARTNER"; do
+              [ -s "$RUNNER_TEMP/race/$shard/session" ] && cat "$RUNNER_TEMP/race/$shard/session"
+            done
+          }
+          # A shard records its session only after parsing its arguments, so
+          # cancellation also signals any launched background job whose PID was
+          # not already signaled through a recorded session. Skipping PIDs that
+          # pkill already signaled avoids sending a second signal when setsid
+          # execs in place, while keeping direct fallback when pkill fails, for
+          # starting-up shards, and for forked setsid wrappers.
+          signal_pair() {
+            local signaled=() sid pid already
+            while IFS= read -r sid || [ -n "$sid" ]; do
+              [ -n "$sid" ] || continue
+              if pkill "-$1" -s "$sid" 2>/dev/null; then
+                signaled+=("$sid")
+              fi
+            done < <(sessions)
+            for pid in $(jobs -p); do
+              already=0
+              if [ "${#signaled[@]}" -gt 0 ]; then
+                for sid in "${signaled[@]}"; do
+                  if [ "$pid" = "$sid" ]; then
+                    already=1
+                    break
+                  fi
+                done
+              fi
+              [ "$already" -eq 1 ] && continue
+              kill "-$1" "$pid" 2>/dev/null || true
+            done
+          }
+          pair_alive() {
+            for sid in $(sessions); do
+              pgrep -s "$sid" >/dev/null 2>&1 && return 0
+            done
+            [ -n "$(jobs -rp)" ]
+          }
+          stop_pair() {
+            # GitHub allows about 7.5s after SIGINT before SIGTERM and SIGKILL,
+            # so drain for at most 5s, then force-kill what is left. Bound the
+            # elapsed time, not the polls: each poll takes longer on a busy
+            # runner.
+            local deadline=$((SECONDS + 5))
+            signal_pair TERM
+            while [ "$SECONDS" -lt "$deadline" ] && pair_alive; do
+              sleep 0.5
+            done
+            signal_pair KILL
+          }
+          cancel_pair() {
+            trap '' INT TERM
+            stop_pair
+            wait || true
+            exit 143
+          }
+          trap cancel_pair INT TERM
+          for shard in "$SHARD" "$PARTNER"; do
+            mkdir -p "$RUNNER_TEMP/race/$shard" "$RECEIPT_LOAD_EVIDENCE_DIR/$shard"
+            RECEIPT_LOAD_EVIDENCE_DIR="$RECEIPT_LOAD_EVIDENCE_DIR/$shard" \
+              GITHUB_STEP_SUMMARY="$RUNNER_TEMP/race/$shard/summary.md" \
+              setsid --wait bash scripts/ci_race_shard.sh --variant enterprise --shard "$shard" \
+              --session-file "$RUNNER_TEMP/race/$shard/session" \
+              --json-out "$RUNNER_TEMP/race/$shard/go-test-enterprise.json" &
+            pids+=("$!")
+          done
+          # Status 3 means a shard could not record its session and stopped
+          # before testing. The step fails either way, so stop the partner
+          # rather than let it run on. Any other failure lets the partner
+          # finish and publish its own summary. Poll Bash's own running job list
+          # (jobs -rp) and collect each launched PID with explicit wait so no
+          # early exit can be skipped by wait -n or fail under set -u.
+          record_shard_status() {
+            if [ "$1" -eq 3 ]; then
+              echo "::error title=Race shard setup failed::a shard could not record its session; stopping its partner"
+              stop_pair
+            fi
+            [ "$1" -eq 0 ] || status=1
+          }
+          remaining=("${pids[@]}")
+          status=0
+          while [ "${#remaining[@]}" -gt 0 ]; do
+            if [ "${#remaining[@]}" -eq 1 ]; then
+              shard_status=0
+              wait "${remaining[0]}" || shard_status=$?
+              record_shard_status "$shard_status"
+              break
+            fi
+            running="$(jobs -rp)"
+            reaped=0
+            next=()
+            for pid in "${remaining[@]}"; do
+              case $'\n'"$running"$'\n' in
+                *$'\n'"$pid"$'\n'*) next+=("$pid") ;;
+                *)
+                  shard_status=0
+                  wait "$pid" || shard_status=$?
+                  record_shard_status "$shard_status"
+                  reaped=1
+                  ;;
+              esac
+            done
+            remaining=("${next[@]}")
+            [ "$reaped" -eq 1 ] || sleep 0.2
+          done
+          exit "$status"
 
-      - name: Upload test timing
+      - name: Publish race shard summaries
+        # Runs after a failure, cancellation or job timeout too, so the rows
+        # each shard's summarizer and failure classifier already wrote always
+        # reach the job summary, in pair order so they never interleave.
+        if: ${{ always() }}
+        env:
+          SHARD: ${{ matrix.shard }}
+          PARTNER: ${{ matrix.partner }}
+        run: |
+          for shard in "$SHARD" "$PARTNER"; do
+            if [ -f "$RUNNER_TEMP/race/$shard/summary.md" ]; then
+              cat "$RUNNER_TEMP/race/$shard/summary.md" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done
+
+      - name: Upload test timing (${{ matrix.shard }})
         # Raw go test JSON, kept so scripts/ci_test_durations.py can refresh
         # the shard weights from real runner timings.
         if: ${{ !cancelled() }}
@@ -868,15 +1224,27 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: go-test-json-enterprise-go126-${{ matrix.shard }}
-          path: /tmp/go-test-enterprise.json
+          path: ${{ runner.temp }}/race/${{ matrix.shard }}/go-test-enterprise.json
+          retention-days: 14
+          if-no-files-found: ignore
+
+      - name: Upload test timing (${{ matrix.partner }})
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: go-test-json-enterprise-go126-${{ matrix.partner }}
+          path: ${{ runner.temp }}/race/${{ matrix.partner }}/go-test-enterprise.json
           retention-days: 14
           if-no-files-found: ignore
 
       - name: Upload receipt-load failure evidence
-        if: ${{ failure() }}
+        # A shard can fail while its partner still runs; if the job is then
+        # cancelled, the pair never reports failure(), so upload on cancel too.
+        if: ${{ failure() || cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: receipt-load-test-enterprise-go126-${{ matrix.shard }}
+          name: receipt-load-test-enterprise-go126-${{ matrix.shard }}-${{ matrix.partner }}
           path: ${{ runner.temp }}/receipt-load-evidence
           retention-days: 7
           if-no-files-found: ignore
@@ -898,20 +1266,20 @@ jobs:
       # Size for GitHub Team's 60 standard concurrent jobs:
       # https://docs.github.com/en/actions/reference/limits#job-concurrency-limits-for-github-hosted-runners
       # Two 25-shard race matrices get 10 slots each (three waves). The PR also
-      # has 22 unit shards and 23 companion jobs, plus up to 16 jobs in other
+      # has 28 unit shards and 23 companion jobs, plus up to 16 jobs in other
       # PR workflows. Those short jobs can queue initially; after they drain,
       # the 20 race slots leave 40 for other PRs to make progress. Re-size if
-      # the plan limit, job counts, or ordinary PR workload (~52 jobs) changes.
+      # the plan limit, job counts, or ordinary PR workload (~58 jobs) changes.
       max-parallel: 10
       matrix:
-        shard: ['proxy-0', 'proxy-1', 'proxy-2', 'proxy-3', 'proxy-4', 'proxy-5', 'proxy-6', 'proxy-7', 'proxy-8', 'scanner-0', 'scanner-1', 'scanner-2', 'scanner-3', 'scanner-4', 'mcp-0', 'mcp-1', 'mcp-2', 'mcp-3', 'mcp-4', 'mcp-5', 'mcp-6', 'mcp-7', 'runtime-0', 'runtime-1', 'rest-0', 'rest-1', 'rest-2', 'rest-3', 'rest-4', 'rest-5', 'rest-6', 'rest-7']
+        shard: ['proxy-0', 'proxy-1', 'proxy-2', 'proxy-3', 'proxy-4', 'proxy-5', 'proxy-6', 'proxy-7', 'proxy-8', 'scanner-0', 'scanner-1', 'scanner-2', 'scanner-3', 'scanner-4', 'mcp-0', 'mcp-1', 'mcp-2', 'mcp-3', 'mcp-4', 'mcp-5', 'mcpsub-0', 'mcpsub-1', 'runtime-0', 'runtime-1', 'rest-0', 'rest-1', 'rest-2', 'rest-3', 'rest-4', 'rest-5', 'rest-6', 'rest-7']
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version: '1.27'
 
@@ -933,21 +1301,28 @@ jobs:
           # top-level tests, so one test this slow overloads its shard; the
           # summarizer fails the shard and names the test to split.
           TEST_CEILING_SECONDS: '300'
+          EARLY_CEILING_SECONDS: '180'
         run: |
           set -o pipefail
           set +e
           packages="$(python3 scripts/ci_test_packages.py --tags enterprise --shard "$TEST_SHARD")" || exit $?
           # proxy-N and scanner-N run disjoint halves of one package tree's tests.
           test_selector="$(python3 scripts/ci_test_packages.py --shard "$TEST_SHARD" --selector)" || exit $?
+          selector_args=()
+          if [ -n "$test_selector" ]; then
+            while IFS= read -r flag; do
+              [ -n "$flag" ] && selector_args+=("$flag")
+            done <<< "$test_selector"
+          fi
           package_parallelism=2
           if [[ "$TEST_SHARD" == proxy-* ]]; then
             package_parallelism=1
           fi
           bash scripts/ci-test-with-retry.sh --packages "$packages" --attempt-timeout-seconds 1860 -- \
-            go test -tags enterprise -race -p="$package_parallelism" -parallel=2 -timeout=25m -count=1 ${test_selector:+"$test_selector"} -json \
+            go test -tags enterprise -race -p="$package_parallelism" -parallel=2 -timeout=25m -count=1 ${selector_args[@]+"${selector_args[@]}"} -json \
             | python3 scripts/stream_go_test_json.py --label "$TEST_LABEL" --json-out /tmp/go-test-enterprise.json
           test_status=$?
-          python3 scripts/summarize_go_test_json.py --label "$TEST_LABEL" --max-test-seconds "$TEST_CEILING_SECONDS" < /tmp/go-test-enterprise.json
+          python3 scripts/summarize_go_test_json.py --label "$TEST_LABEL" --max-test-seconds "$TEST_CEILING_SECONDS" --warn-test-seconds "$EARLY_CEILING_SECONDS" < /tmp/go-test-enterprise.json
           summary_status=$?
           if [ "$SECONDS" -gt "$SHARD_BUDGET_SECONDS" ]; then
             echo "::warning title=CI shard over time budget::${TEST_LABEL} took ${SECONDS}s, over the ${SHARD_BUDGET_SECONDS}s budget. Refresh scripts/ci_test_durations.json from the go-test-json artifacts or raise TEST_SPLITS for the tree."
@@ -990,7 +1365,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version: '1.26'
 
@@ -1032,7 +1407,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version: '1.26'
 
@@ -1041,6 +1416,25 @@ jobs:
 
       - name: Run Guard hostile-input conformance gate
         run: bash scripts/check-guard-conformance.sh
+
+      # The Go shim skips when its Python dependencies are missing, so a green
+      # run of the ordinary test shards cannot show the verifier ran. This step
+      # installs the hash-locked fixture dependencies into a throwaway venv,
+      # requires the test, and then checks that the named test reported PASS
+      # (a skipped or unmatched test has no PASS line and fails the step).
+      - name: Python verifier fixture proof
+        env:
+          PIPELOCK_REQUIRE_PYTHON_VERIFIER: '1'
+        run: |
+          set -euo pipefail
+          venv="${RUNNER_TEMP}/python-verifier-venv"
+          out="${RUNNER_TEMP}/python-verifier-test.log"
+          python3 -m venv "$venv"
+          "$venv/bin/python" -m pip install --require-hashes -r testdata/python_verifier_fixture/requirements.txt
+          # shellcheck disable=SC1091
+          . "$venv/bin/activate"
+          go test -count=1 -short=false -v -run '^TestGoldenVectors_PythonVerifier$' ./internal/contract 2>&1 | tee "$out"
+          grep -Eq -- '^--- PASS: TestGoldenVectors_PythonVerifier( |$)' "$out"
 
   test-replay-go126:
     needs: [security-scan]
@@ -1051,7 +1445,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version: '1.26'
       - name: Replay harness (deterministic regression)
@@ -1074,7 +1468,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version: '1.27'
       - name: Replay harness (deterministic regression)
@@ -1082,10 +1476,13 @@ jobs:
 
   # Run on every event so documentation-only PRs report success too. Main's
   # complete race lane already measures all tests; only PR/queue candidates need
-  # this targeted pass. Non-test code and shared-helper slowdowns aren't detected
-  # here; the weekly ci-shard-drift.yaml job still measures that class.
+  # this targeted pass. With --include-impacted this also race-checks a bounded
+  # intra-package impacted test sample ranked by companion file and symbol
+  # reference distance (cross-package consumer races remain proven by main's
+  # full race lane, and shared-helper slowdowns use weekly ci-shard-drift.yaml).
   test-changed-race-go126:
-    needs: [security-scan]
+    needs: [security-scan, changed-files]
+    if: ${{ !cancelled() && needs.security-scan.result == 'success' && (github.event_name == 'push' || (needs.changed-files.outputs.docs_only != 'true' && needs.changed-files.outputs.queue_tree_tested != 'true')) }}
     runs-on: ubuntu-latest
     name: changed-test race (1.26, ${{ matrix.variant }})
     # One 21-minute attempt and its retry; package runs keep -timeout=15m.
@@ -1106,6 +1503,7 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           BASE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
           HEAD_SHA: ${{ github.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
           if [ "$EVENT_NAME" = push ]; then
@@ -1117,11 +1515,15 @@ jobs:
               *) echo "Unknown changed-test event: $EVENT_NAME" >&2; exit 1 ;;
             esac
             # Resolve before the no-change path; a failed diff is not an empty one.
-            base=$(git merge-base "$BASE_SHA" "$HEAD_SHA")
+            args=(--event "$EVENT_NAME" --base-sha "$BASE_SHA" --head-sha "$HEAD_SHA" --github-output "$GITHUB_OUTPUT")
+            if [ "$EVENT_NAME" = pull_request ]; then args+=(--pr-head-sha "$PR_HEAD_SHA"); fi
+            range=$(python3 scripts/ci_diff_range.py "${args[@]}")
+            base=$(printf "%s\n" "$range" | sed -n "s/^base=//p")
+            head=$(printf "%s\n" "$range" | sed -n "s/^head=//p")
             status=0
-            git diff --quiet "$base" "$HEAD_SHA" -- '*_test.go' || status=$?
+            git diff --quiet "$base" "$head" -- '*.go' || status=$?
             case "$status" in
-              0) echo "No test source changes; race measurement is a no-op"
+              0) echo "No test source changes (no Go files changed); race measurement is a no-op"
                  echo 'changed=false' >> "$GITHUB_OUTPUT" ;;
               1) echo 'changed=true' >> "$GITHUB_OUTPUT" ;;
               *) exit "$status" ;;
@@ -1130,7 +1532,7 @@ jobs:
 
       - name: Set up Go
         if: steps.sources.outputs.changed == 'true'
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version: '1.26'
 
@@ -1144,19 +1546,24 @@ jobs:
           # Both revisions must use setup-go's toolchain, without auto-upgrades.
           GOTOOLCHAIN: local
           RECEIPT_LOAD_EVIDENCE_DIR: ${{ runner.temp }}/receipt-load-evidence
-          BASE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
-          HEAD_SHA: ${{ github.sha }}
+          BASE_SHA: ${{ steps.sources.outputs.base }}
+          HEAD_SHA: ${{ steps.sources.outputs.head }}
           VARIANT: ${{ matrix.variant }}
+          TEST_CEILING_SECONDS: '300'
+          EARLY_CEILING_SECONDS: '180'
         run: |
           set -euo pipefail
-          base=$(git merge-base "$BASE_SHA" "$HEAD_SHA")
+          base="$BASE_SHA"
           tags=()
           if [ "$VARIANT" = enterprise ]; then
             tags=(--tags enterprise)
           fi
           python3 scripts/ci_test_packages.py "${tags[@]}" \
             --changed-tests-base "$base" --changed-tests-head "$HEAD_SHA" \
-            --measure-changed-tests --json-out "changed-tests-${VARIANT}.json"
+            --include-impacted --measure-changed-tests \
+            --max-test-seconds "$TEST_CEILING_SECONDS" \
+            --warn-test-seconds "$EARLY_CEILING_SECONDS" \
+            --json-out "changed-tests-${VARIANT}.json"
 
       - name: Upload changed-test race timing
         continue-on-error: true
@@ -1202,7 +1609,14 @@ jobs:
           if [ "$EVENT_NAME" != "push" ]; then
             test "${{ needs.changed-files.result }}" = "success"
           fi
-          test "${{ needs.test-changed-race-go126.result }}" = "success"
+          if ! test "${{ needs.test-changed-race-go126.result }}" = "success"; then
+            if [ "$EVENT_NAME" = "push" ] || [ "${{ needs.test-changed-race-go126.result }}" != "skipped" ]; then
+              exit 1
+            fi
+            if [ "$EVENT_NAME" != "merge_group" ] || [ "${{ needs.changed-files.outputs.queue_tree_tested }}" != "true" ]; then
+              test "${{ needs.changed-files.outputs.docs_only }}" = "true"
+            fi
+          fi
           echo "test-unit-go126 result: ${{ needs.test-unit-go126.result }}"
           if ! test "${{ needs.test-unit-go126.result }}" = "success"; then
             if [ "$EVENT_NAME" = "push" ] || [ "${{ needs.test-unit-go126.result }}" != "skipped" ]; then
@@ -1235,10 +1649,13 @@ jobs:
 
   # Race lane rollup for main. It does not run on pull requests, where the race
   # producers are skipped by design, so a skipped "race (1.26)" on a pull request
-  # means "not this lane's event", never "proven".
+  # means "not this lane's event", never "proven". A newer push cancels this whole
+  # run, and the rollup is skipped then: reporting it as a failure showed a red
+  # race lane on commits where no test failed. cancelled() is true only for a
+  # cancelled run, so a producer that times out still fails this gate.
   race-go126:
     needs: [security-scan, test-oss-go126, test-enterprise-go126]
-    if: ${{ always() && github.event_name == 'push' }}
+    if: ${{ !cancelled() && github.event_name == 'push' }}
     runs-on: ubuntu-latest
     name: race (1.26)
     timeout-minutes: 5
@@ -1329,7 +1746,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version: '1.27'
 
@@ -1341,6 +1758,9 @@ jobs:
           echo "Go target: $go_target"
           test "$RUNNER_ARCH" = "ARM64"
           test "$go_target" = "darwin/arm64"
+
+      - name: Download dependencies
+        run: bash scripts/ci-retry.sh go mod download
 
       - name: Run sandbox tests (macOS seatbelt)
         run: go test -race -count=1 ./internal/sandbox/...
@@ -1361,7 +1781,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version: '1.27'
 
@@ -1373,6 +1793,9 @@ jobs:
           echo "Go target: $go_target"
           test "$RUNNER_ARCH" = "X64"
           test "$go_target" = "darwin/amd64"
+
+      - name: Download dependencies
+        run: bash scripts/ci-retry.sh go mod download
 
       - name: Run sandbox tests (macOS seatbelt)
         run: go test -race -count=1 ./internal/sandbox/...
@@ -1405,7 +1828,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version: '1.27'
 
@@ -1417,6 +1840,10 @@ jobs:
           Write-Output "Go target: $goTarget"
           if ($env:RUNNER_ARCH -ne "X64") { throw "expected X64 runner, got $env:RUNNER_ARCH" }
           if ($goTarget -ne "windows/amd64") { throw "expected windows/amd64 Go target, got $goTarget" }
+
+      - name: Download dependencies
+        shell: bash
+        run: bash scripts/ci-retry.sh go mod download
 
       - name: Verify Windows build (OSS + enterprise)
         run: |
@@ -1433,8 +1860,8 @@ jobs:
       - name: Discover classic and packaged desktop configurations
         run: go test -count=1 -run "TestDiscoverClaudeWindowsLayouts" ./internal/discover/...
 
-      - name: Signing key / salt / header-file load at any reported mode (#695)
-        run: go test -count=1 -run "TestWindows" ./internal/signing/... ./internal/contract/privacy/... ./internal/cli/runtime/... ./internal/recorder/...
+      - name: Windows file permissions and deferred journal ownership
+        run: go test -count=1 -run "TestWindows|TestLockDeferredJournal|TestMCPDeferredJournalOwnership" ./internal/signing/... ./internal/contract/privacy/... ./internal/cli/runtime/... ./internal/recorder/...
 
       - name: Key-free MCP capture writer smoke (#696)
         run: go test -count=1 -run "TestBuildCaptureWriter|TestParseCaptureEscrowKey" ./internal/cli/runtime/...
@@ -1445,6 +1872,9 @@ jobs:
       # Compiling this package is the point: it guards the Mkfifo-class break.
       - name: internal/config test package builds on Windows
         run: go test -count=1 -run "TestWindows" ./internal/config/...
+
+      - name: Built-in Schannel curl accepts intercepted certificates
+        run: go test -count=1 -run "^TestWindowsSchannelUsesCRLDistributionPoint$" ./internal/certgen/
 
       - name: Replace and roll back a running Windows executable
         run: go test -count=1 ./internal/cli/selfupdate/...
@@ -1461,7 +1891,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version: '1.27'
 
@@ -1473,6 +1903,10 @@ jobs:
           Write-Output "Go target: $goTarget"
           if ($env:RUNNER_ARCH -ne "ARM64") { throw "expected ARM64 runner, got $env:RUNNER_ARCH" }
           if ($goTarget -ne "windows/arm64") { throw "expected windows/arm64 Go target, got $goTarget" }
+
+      - name: Download dependencies
+        shell: bash
+        run: bash scripts/ci-retry.sh go mod download
 
       - name: Verify Windows build (OSS + enterprise)
         run: |
@@ -1487,8 +1921,8 @@ jobs:
       - name: Discover classic and packaged desktop configurations
         run: go test -count=1 -run "TestDiscoverClaudeWindowsLayouts" ./internal/discover/...
 
-      - name: Signing key / salt / header-file load at any reported mode (#695)
-        run: go test -count=1 -run "TestWindows" ./internal/signing/... ./internal/contract/privacy/... ./internal/cli/runtime/... ./internal/recorder/...
+      - name: Windows file permissions and deferred journal ownership
+        run: go test -count=1 -run "TestWindows|TestLockDeferredJournal|TestMCPDeferredJournalOwnership" ./internal/signing/... ./internal/contract/privacy/... ./internal/cli/runtime/... ./internal/recorder/...
 
       - name: Key-free MCP capture writer smoke (#696)
         run: go test -count=1 -run "TestBuildCaptureWriter|TestParseCaptureEscrowKey" ./internal/cli/runtime/...
@@ -1532,7 +1966,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version: '1.27'
 
@@ -1594,7 +2028,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version: '1.27'
 
@@ -1626,9 +2060,14 @@ jobs:
           persist-credentials: false
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version: '1.26'
+
+      # go mod verify checks downloaded modules against go.sum, but not stale or
+      # missing go.sum lines. Those used to surface only at release freeze.
+      - name: go.sum is tidy
+        run: bash scripts/ci-retry.sh make tidy-check
 
       - name: golangci-lint (OSS)
         uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9
@@ -1652,7 +2091,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version: '1.26'
 
@@ -1667,7 +2106,8 @@ jobs:
   # job. They need no lint result, so running them beside lint keeps both
   # jobs well inside the shard budget instead of one eleven-minute job.
   lint-policy:
-    needs: [security-scan]
+    needs: [security-scan, changed-files]
+    if: ${{ !cancelled() && needs.security-scan.result == 'success' && (github.event_name == 'push' || needs.changed-files.outputs.queue_tree_tested != 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -1677,7 +2117,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version: '1.26'
 
@@ -1695,7 +2135,7 @@ jobs:
       # Release-tooling tests had no PR-time runner, so breaks stayed invisible
       # until tag time. The pattern covers both test_*.py and *_test.py modules.
       - name: Release tooling unit tests
-        run: python3 -m unittest discover -s scripts -p '*test*.py'
+        run: python3 scripts/run_script_tests.py
 
       - name: Test stability policy
         run: bash scripts/check-test-stability.sh
@@ -1734,7 +2174,8 @@ jobs:
   # prove the OSS build is reproducible. All of it compiles; none of it needs
   # the lint-policy checks, so it runs beside them.
   config-examples:
-    needs: [security-scan]
+    needs: [security-scan, changed-files]
+    if: ${{ !cancelled() && needs.security-scan.result == 'success' && (github.event_name == 'push' || needs.changed-files.outputs.queue_tree_tested != 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -1744,7 +2185,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version: '1.26'
 
@@ -1759,6 +2200,7 @@ jobs:
           bash scripts/check-config-examples.sh "$RUNNER_TEMP/pipelock-enterprise"
 
       - name: Reproducible OSS build
+        if: ${{ github.event_name == 'push' || needs.changed-files.outputs.docs_only != 'true' }}
         run: make reproducible-build-check
 
   # Test files are compiled by `go test`, never by `go build`, so a test file
@@ -1793,7 +2235,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version: '1.26'
 
@@ -1817,7 +2259,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up Helm
-        uses: Azure/setup-helm@9bc31f4ebc9c6b171d7bfbaa5d006ae7abdb4310 # v5.0.1
+        uses: Azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
         with:
           version: v3.20.2
 
@@ -1839,12 +2281,13 @@ jobs:
           persist-credentials: false
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           # Pin the exact patched release. govulncheck analyzes the active
           # toolchain's stdlib (go env GOVERSION), so the setup-go version is the
-          # lever, not the go.mod directive. Go 1.26.11 fixes GO-2026-6859 in
-          # net/http. A float to '1.26' can lag on the
+          # lever, not the go.mod directive. Go 1.26.12 fixes GO-2026-7037,
+          # GO-2026-7039, GO-2026-7049, GO-2026-7051, and GO-2026-7052 in
+          # mime/multipart and net/http. A float to '1.26' can lag on the
           # actions/go-versions manifest, so the scan stays red until the
           # manifest publishes the patched toolchain. An EXACT version makes
           # setup-go fall back to a direct download from the official Go
@@ -1862,7 +2305,7 @@ jobs:
           # half-done bump fails loudly instead of scanning the wrong toolchain.
           # Revert to '1.26' + check-latest for steady-state self-healing once
           # the manifest reliably carries the newest patch.
-          go-version: '1.26.11'
+          go-version: '1.26.12'
           check-latest: true
 
       - name: Verify Go version
@@ -1871,7 +2314,7 @@ jobs:
         run: |
           got="$(go env GOVERSION)"
           echo "GOVERSION=$got"
-          test "$got" = "go1.26.11"
+          test "$got" = "go1.26.12"
 
       - name: Install govulncheck
         run: go install golang.org/x/vuln/cmd/govulncheck@v1.1.4
@@ -1920,18 +2363,22 @@ jobs:
           persist-credentials: false
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version: '1.26'
 
       - name: Compare base and merged allocations
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          HEAD_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
           baseline="$RUNNER_TEMP/benchmark-base"
           output="$RUNNER_TEMP/benchmark-allocations"
-          git worktree add --detach "$baseline" "$BASE_SHA"
+          range=$(python3 scripts/ci_diff_range.py --event pull_request --base-sha "$BASE_SHA" --pr-head-sha "$PR_HEAD_SHA" --head-sha "$HEAD_SHA")
+          resolved_base=$(printf "%s\n" "$range" | sed -n "s/^base=//p")
+          git worktree add --detach "$baseline" "$resolved_base"
           mkdir -m 750 "$output"
           # A failed comparison still publishes the report it wrote, then keeps
           # the script's own exit status.
@@ -1961,18 +2408,22 @@ jobs:
           persist-credentials: false
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version: '1.26'
 
       - name: Compare base and merged text DLP throughput
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          HEAD_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
           baseline="$RUNNER_TEMP/throughput-base"
           output="$RUNNER_TEMP/throughput-gate"
-          git worktree add --detach "$baseline" "$BASE_SHA"
+          range=$(python3 scripts/ci_diff_range.py --event pull_request --base-sha "$BASE_SHA" --pr-head-sha "$PR_HEAD_SHA" --head-sha "$HEAD_SHA")
+          resolved_base=$(printf "%s\n" "$range" | sed -n "s/^base=//p")
+          git worktree add --detach "$baseline" "$resolved_base"
           mkdir -m 750 "$output"
           status=0
           python3 scripts/bench_throughput_gate.py \
@@ -1994,7 +2445,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version: '1.26'
 
@@ -2017,7 +2468,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version: '1.26'
 
@@ -2047,6 +2498,175 @@ jobs:
         run: |
           GOOS=windows GOARCH=amd64 go build -tags enterprise -trimpath -o /tmp/pipelock-windows-amd64.exe ./cmd/pipelock
           GOOS=windows GOARCH=arm64 go build -tags enterprise -trimpath -o /tmp/pipelock-windows-arm64.exe ./cmd/pipelock
+
+  # One development build per commit, frozen. The public release targets
+  # (pipelock and pipelock-verifier on six platforms) are built once with the
+  # pinned Go and GoReleaser and the release build flags, and
+  # scripts/frozen_artifact.py records each binary's SHA-256 against an
+  # inventory it holds independently of GoReleaser's output. No secrets: the
+  # binaries embed no keyrings and carry scripts/git-version.sh's development
+  # version, so they are development evidence, never a release candidate.
+  # build-binaries above keeps the OSS build and its checks. artifact-smoke runs
+  # exactly these bytes on each platform. A green main push run's frozen
+  # artifact is the opt-in nightly (scripts/frozen_artifact.py fetch).
+  freeze:
+    needs: [security-scan, changed-files]
+    # Skipped only where build-binaries is: a documentation-only pull request or
+    # a merge group whose tree a green pull request run already tested.
+    if: ${{ !cancelled() && needs.security-scan.result == 'success' && needs.changed-files.outputs.docs_only != 'true' && needs.changed-files.outputs.queue_tree_tested != 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    # Smoke and the accepted record use the exact artifact ID and digest this
+    # upload returned, never the name: replacing an artifact by name is best
+    # effort, so a name can still resolve to an older upload. A rerun of failed
+    # jobs reuses a successful freeze, so smoke binds the manifest to the attempt
+    # that froze, not its own.
+    outputs:
+      version: ${{ steps.manifest.outputs.version }}
+      attempt: ${{ steps.manifest.outputs.attempt }}
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+      artifact_digest: ${{ steps.upload.outputs.artifact-digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: '1.26.12'
+          check-latest: true
+          cache: false
+
+      - name: Verify Go version
+        run: test "$(go env GOVERSION)" = "go1.26.12"
+
+      # The same archive and digest as release.yaml's release-build.
+      - name: Install and verify GoReleaser
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GORELEASER_VERSION: v2.15.4
+          GORELEASER_LINUX_AMD64_SHA256: aae00c71a4a6d55e08cce9273a1516bdce33c1e07cffb7e502fa6fec4377dede
+        run: |
+          set -euo pipefail
+          tool_dir="$RUNNER_TEMP/goreleaser-${GORELEASER_VERSION}"
+          mkdir -p "$tool_dir"
+          gh release download "$GORELEASER_VERSION" \
+            --repo goreleaser/goreleaser \
+            --pattern goreleaser_Linux_x86_64.tar.gz \
+            --dir "$tool_dir"
+          printf '%s  %s\n' \
+            "$GORELEASER_LINUX_AMD64_SHA256" \
+            "$tool_dir/goreleaser_Linux_x86_64.tar.gz" | sha256sum --check
+          tar -xzf "$tool_dir/goreleaser_Linux_x86_64.tar.gz" -C "$tool_dir"
+          got="$($tool_dir/goreleaser --version | awk '/^GitVersion:/ { print $2 }')"
+          test "$got" = "${GORELEASER_VERSION#v}"
+          echo "$tool_dir" >> "$GITHUB_PATH"
+
+      # Development keyrings are empty, as in build-binaries; release-build
+      # alone embeds the real public keyrings.
+      - name: Build the public targets once
+        env:
+          LICENSE_PUBLIC_KEY: ''
+          RULES_KEYRING_HEX: ''
+          RELEASE_KEYRING_HEX: ''
+        run: |
+          set -euo pipefail
+          PIPELOCK_SNAPSHOT_VERSION="$(./scripts/git-version.sh)"
+          GOVERSION="$(go env GOVERSION)"
+          export PIPELOCK_SNAPSHOT_VERSION GOVERSION
+          goreleaser build --snapshot --clean --id pipelock --id pipelock-verifier
+
+      - name: Write the digest manifest
+        id: manifest
+        run: |
+          set -euo pipefail
+          version="$(./scripts/git-version.sh)"
+          python3 scripts/frozen_artifact.py write dist dist/manifest.json \
+            --version "$version" --commit "$GITHUB_SHA" --tree "$(git rev-parse 'HEAD^{tree}')" \
+            --go "$(go env GOVERSION)" --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+          printf 'manifest sha256 %s\n' "$(sha256sum dist/manifest.json | cut -d' ' -f1)" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: upload
+        with:
+          name: frozen-${{ github.sha }}
+          overwrite: true
+          path: |
+            dist/manifest.json
+            dist/*/pipelock
+            dist/*/pipelock.exe
+            dist/*/pipelock-verifier
+            dist/*/pipelock-verifier.exe
+          if-no-files-found: error
+          retention-days: 30
+
+  # Runs the frozen bytes, never a rebuild, natively on every platform a
+  # release ships. The manifest must name this commit, run and attempt and list
+  # exactly the expected targets, and each file must match its digest.
+  artifact-smoke:
+    needs: [freeze]
+    if: ${{ !cancelled() && needs.freeze.result == 'success' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-latest, goos: linux, goarch: amd64}
+          - {os: ubuntu-26.04-arm, goos: linux, goarch: arm64}
+          - {os: macos-latest, goos: darwin, goarch: arm64}
+          - {os: macos-26-intel, goos: darwin, goarch: amd64}
+          - {os: windows-latest, goos: windows, goarch: amd64}
+          - {os: windows-11-arm, goos: windows, goarch: arm64}
+    name: artifact-smoke (${{ matrix.goos }}/${{ matrix.goarch }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.freeze.outputs.artifact_id }}
+          merge-multiple: true
+          digest-mismatch: error
+          path: ${{ runner.temp }}/frozen
+
+      - name: Check and run the frozen bytes
+        shell: bash
+        env:
+          FROZEN: ${{ runner.temp }}/frozen
+          GOOS_WANT: ${{ matrix.goos }}
+          GOARCH_WANT: ${{ matrix.goarch }}
+          VERSION_WANT: ${{ needs.freeze.outputs.version }}
+          ATTEMPT_WANT: ${{ needs.freeze.outputs.attempt }}
+        run: |
+          set -euo pipefail
+          py="$(command -v python3 || command -v python)"
+          paths="$("$py" scripts/frozen_artifact.py verify "$FROZEN" "$GOOS_WANT" "$GOARCH_WANT" \
+            --commit "$GITHUB_SHA" --version "$VERSION_WANT" \
+            --run-id "$GITHUB_RUN_ID" --run-attempt "$ATTEMPT_WANT" | tr -d '\r')"
+          pipelock="$(printf '%s\n' "$paths" | sed -n 's/^pipelock=//p')"
+          verifier="$(printf '%s\n' "$paths" | sed -n 's/^pipelock-verifier=//p')"
+          test -f "$pipelock" && test -f "$verifier"
+          chmod +x "$pipelock" "$verifier"
+          got="$("$pipelock" --version | head -1 | tr -d '\r')"
+          test "$got" = "pipelock version $VERSION_WANT" || { echo "::error::version stamp: $got"; exit 1; }
+          "$verifier" --help > /dev/null
+          count=0
+          for config in configs/*.yaml; do
+            "$pipelock" check --config "$config" > /dev/null
+            count=$((count + 1))
+          done
+          test "$count" -gt 0
+          "$py" scripts/first_run_smoke.py "$pipelock"
+          echo "frozen $GOOS_WANT/$GOARCH_WANT bytes ran: version, verifier, $count shipped configs and first-run MCP wrappers"
 
   # The /review caller calls a reusable workflow in pipelab-org/agent-review,
   # so without this job nothing here notices the caller drifting: inherited or
@@ -2179,7 +2799,7 @@ jobs:
   # so a compilation failure cannot present as a successful required build check.
   # The agent review caller contract flows through it too and never skips.
   build:
-    needs: [security-scan, changed-files, test-go126, test-go127, lint, lint-enterprise, lint-policy, config-examples, test-cross-target, helm, build-binaries, agent-review-contract, benchmark-smoke]
+    needs: [security-scan, changed-files, test-go126, test-go127, lint, lint-enterprise, lint-policy, config-examples, test-cross-target, helm, build-binaries, freeze, artifact-smoke, agent-review-contract, benchmark-smoke]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -2198,6 +2818,8 @@ jobs:
           BENCHMARK_SMOKE_RESULT: ${{ needs.benchmark-smoke.result }}
           BENCHMARK_SMOKE_REQUIRED: ${{ needs.changed-files.outputs.benchmark_smoke }}
           BUILD_BINARIES_RESULT: ${{ needs.build-binaries.result }}
+          FREEZE_RESULT: ${{ needs.freeze.result }}
+          ARTIFACT_SMOKE_RESULT: ${{ needs.artifact-smoke.result }}
           AGENT_REVIEW_CONTRACT_RESULT: ${{ needs.agent-review-contract.result }}
           CHANGED_FILES_RESULT: ${{ needs.changed-files.result }}
           DOCS_ONLY: ${{ needs.changed-files.outputs.docs_only }}
@@ -2241,9 +2863,16 @@ jobs:
             "$SECURITY_SCAN_RESULT" \
             "$TEST_GO126_RESULT" \
             "$TEST_GO127_RESULT" \
-            "$LINT_POLICY_RESULT" \
-            "$CONFIG_EXAMPLES_RESULT" \
             "$AGENT_REVIEW_CONTRACT_RESULT"; do
+            if [ "$result" != success ]; then
+              echo "required build evidence is incomplete or failed" >&2
+              exit 1
+            fi
+          done
+          for result in "$LINT_POLICY_RESULT" "$CONFIG_EXAMPLES_RESULT"; do
+            if [ "$result" = skipped ] && [ "$tree_skip_ok" = true ]; then
+              continue
+            fi
             if [ "$result" != success ]; then
               echo "required build evidence is incomplete or failed" >&2
               exit 1
@@ -2254,7 +2883,9 @@ jobs:
             "$LINT_ENTERPRISE_RESULT" \
             "$CROSS_TARGET_RESULT" \
             "$HELM_RESULT" \
-            "$BUILD_BINARIES_RESULT"; do
+            "$BUILD_BINARIES_RESULT" \
+            "$FREEZE_RESULT" \
+            "$ARTIFACT_SMOKE_RESULT"; do
             if [ "$result" = skipped ] && { [ "$docs_skip_ok" = true ] || [ "$tree_skip_ok" = true ]; }; then
               continue
             fi
@@ -2263,6 +2894,37 @@ jobs:
               exit 1
             fi
           done
+
+      # Only after the gate above passed, and only on a main push (the only
+      # runs a nightly fetch reads): name the exact frozen artifact this run
+      # accepted. A nightly fetch resolves the build through this record, by
+      # artifact ID and digest, and never by name.
+      - name: Record the accepted frozen artifact
+        if: ${{ needs.freeze.result == 'success' && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+        env:
+          FROZEN_ID: ${{ needs.freeze.outputs.artifact_id }}
+          FROZEN_DIGEST: ${{ needs.freeze.outputs.artifact_digest }}
+          FROZEN_ATTEMPT: ${{ needs.freeze.outputs.attempt }}
+        run: |
+          set -euo pipefail
+          digest="${FROZEN_DIGEST#sha256:}"
+          [[ "$FROZEN_ID" =~ ^[0-9]+$ && "$digest" =~ ^[0-9a-f]{64}$ && "$FROZEN_ATTEMPT" =~ ^[0-9]+$ ]] || {
+            echo "freeze reported no artifact identity" >&2
+            exit 1
+          }
+          mkdir -p "$RUNNER_TEMP/accepted"
+          printf '{"schema": 1, "commit": "%s", "run_id": "%s", "run_attempt": "%s", "freeze_attempt": "%s", "artifact_id": %s, "artifact_digest": "sha256:%s"}\n' \
+            "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$FROZEN_ATTEMPT" "$FROZEN_ID" "$digest" \
+            > "$RUNNER_TEMP/accepted/accepted.json"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ needs.freeze.result == 'success' && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+        with:
+          name: accepted-${{ github.sha }}
+          path: ${{ runner.temp }}/accepted/accepted.json
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 30
 
       # Only after the gate above passed: record the tree this pull request run
       # proved, so a merge group with the identical tree can reuse the result.

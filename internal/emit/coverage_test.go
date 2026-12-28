@@ -14,10 +14,12 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
 
 func TestGzipCompress_EmptyInput(t *testing.T) {
-	compressed, err := gzipCompress([]byte{})
+	compressed, err := new(OTLPSink).gzipCompress([]byte{})
 	if err != nil {
 		t.Fatalf("gzipCompress(empty): %v", err)
 	}
@@ -44,7 +46,7 @@ func TestGzipCompress_EmptyInput(t *testing.T) {
 func TestGzipCompress_LargeInput(t *testing.T) {
 	// Large repetitive data should compress well.
 	data := bytes.Repeat([]byte("pipelock audit event data "), 1000)
-	compressed, err := gzipCompress(data)
+	compressed, err := new(OTLPSink).gzipCompress(data)
 	if err != nil {
 		t.Fatalf("gzipCompress(large): %v", err)
 	}
@@ -168,7 +170,7 @@ func TestOTLPSink_RetryOn429(t *testing.T) {
 
 	select {
 	case <-doneCh:
-	case <-time.After(10 * time.Second):
+	case <-time.After(testwait.Deadline(10 * time.Second)):
 		t.Fatal("timeout waiting for 429 retry success")
 	}
 
@@ -208,7 +210,7 @@ func TestOTLPSink_RetryOn502(t *testing.T) {
 
 	select {
 	case <-doneCh:
-	case <-time.After(10 * time.Second):
+	case <-time.After(testwait.Deadline(10 * time.Second)):
 		t.Fatal("timeout waiting for 502 retry success")
 	}
 
@@ -248,7 +250,7 @@ func TestOTLPSink_RetryOn504(t *testing.T) {
 
 	select {
 	case <-doneCh:
-	case <-time.After(10 * time.Second):
+	case <-time.After(testwait.Deadline(10 * time.Second)):
 		t.Fatal("timeout waiting for 504 retry success")
 	}
 
@@ -334,7 +336,7 @@ func TestOTLPSink_InstanceIDInAttributes(t *testing.T) {
 	case <-bodyCh:
 		// Received the request. The instance ID attribute is embedded
 		// in the protobuf, verifying it doesn't error out is sufficient.
-	case <-time.After(5 * time.Second):
+	case <-time.After(testwait.Deadline(5 * time.Second)):
 		t.Fatal("timeout waiting for OTLP request")
 	}
 }

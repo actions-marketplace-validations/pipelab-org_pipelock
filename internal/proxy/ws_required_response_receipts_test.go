@@ -61,6 +61,7 @@ func TestWSRequiredResponseDecision(t *testing.T) {
 						cfg.ResponseScanning.Action = action
 						cfg.ResponseScanning.Patterns = []config.ResponseScanPattern{{Name: "response marker", Regex: "POLICY_MARKER"}}
 						cfg.FlightRecorder.RequireReceipts = failure != "optional"
+						cfg.MediaPolicy.StripImageMetadata = ptrBool(true)
 						p.cfgPtr.Store(cfg)
 						sc := scanner.MustNew(cfg)
 						defer sc.Close()
@@ -105,6 +106,12 @@ func TestWSRequiredResponseDecision(t *testing.T) {
 						source := &receiptFrameConn{input: bytes.NewReader(wire.Bytes())}
 						sink := &receiptFrameConn{input: bytes.NewReader(nil), syncs: &syncs}
 						relay := &wsRelay{requestActionID: requestActionID, proxy: p, cfg: cfg, scanner: sc, receiptShard: shard, hostname: "api.vendor.example", targetURL: "wss://api.vendor.example/socket", maxMsg: 4096, allowBinary: true, scanText: true}
+						// Exercise both a short ID and a full handshake ID within the
+						// 123-byte WebSocket close reason limit.
+						relay.requestID = "req-42"
+						if grouped {
+							relay.requestID = "req-0190a3c4-1234-7abc-89ab-0123456789ab"
+						}
 						ctx, cancel := context.WithCancel(t.Context())
 						defer cancel()
 						relay.upstreamConn = source
@@ -131,6 +138,18 @@ func TestWSRequiredResponseDecision(t *testing.T) {
 							}
 						}
 						want := failure == "healthy" || failure == "optional"
+						if !want {
+							fields := assertPolicyCloseRequestID(t, sink.output.Bytes(), "response_receipt_failed", relay.requestID)
+							if grouped {
+								_, retry := fields["retry"]
+								_, severity := fields["severity"]
+								if retry || severity {
+									t.Fatalf("expected optional fields to drop for full request ID: %v", fields)
+								}
+							} else if fields["retry"] != "none" {
+								t.Fatalf("unexpected retry hint for withheld frame: %v", fields)
+							}
+						}
 						if delivered != want || blocked == want {
 							t.Fatalf("delivered=%t blocked=%t want deliver=%t", delivered, blocked, want)
 						}

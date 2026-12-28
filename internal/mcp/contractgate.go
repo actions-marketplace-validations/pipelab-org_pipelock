@@ -17,7 +17,10 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/contract"
 	contractruntime "github.com/luckyPipewrench/pipelock/internal/contract/runtime"
+	"github.com/luckyPipewrench/pipelock/internal/decide"
+	"github.com/luckyPipewrench/pipelock/internal/egressobserve"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/policy"
+	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
@@ -28,6 +31,7 @@ const (
 
 type mcpContractGateOutput struct {
 	upstreamDenial     mcpDenialAudit
+	upstreamURLReason  blockreason.Reason
 	Verdict            string
 	LiveVerdict        string
 	PolicySources      []string
@@ -76,42 +80,20 @@ func evaluateMCPUpstreamGateForMethod(ctx context.Context, upstreamURL, method s
 	var scanResult scanner.Result
 	var scannerVerdict string
 	var scannerMatched bool
-	// Retain the existing scanner result for audit only. The gate continues to
-	// evaluate exactly the same result and contract precedence as before.
+	// Keep the winning URL check for audit and client reporting only.
 	defer func() {
 		if err == nil && out.Verdict == config.ActionBlock && out.WinningSource == contractruntime.WinningSourceScanner && scannerMatched {
+			out.upstreamURLReason = decide.URLBlockReason(scanResult)
 			out.upstreamDenial = mcpInputBlockAudit(InputVerdict{URLFindings: []scanner.Result{scanResult}})
 		}
 	}()
 
 	sc := opts.scanner()
-	if sc != nil {
-		scanResult = sc.Scan(ctx, gateURL)
-		scannerMatched = !scanResult.Allowed
-		if scannerMatched {
-			scannerVerdict = config.ActionBlock
-		} else {
-			scannerVerdict = config.ActionAllow
+	if sc == nil {
+		opts.egress.markIncomplete()
+		if loader != nil && loader.Current() != nil {
+			return mcpContractGateOutput{}, fmt.Errorf("scanner unavailable")
 		}
-		// The metadata SSRF hard floor applies even when no live-lock
-		// contract is configured. Preserve the historical no-loader allow
-		// fallback for other upstream scanner results in this narrow path.
-		if scannerMatched && scanResult.Scanner == scanner.ScannerSSRFMetadata {
-			if method == "" {
-				method = http.MethodPost
-			}
-			return evaluateMCPHTTPGate(mcpHTTPGateInput{
-				opts:             opts,
-				targetURL:        gateURL,
-				method:           method,
-				effectiveAction:  mcpContractURLAction,
-				scannerVerdict:   scannerVerdict,
-				scannerMatched:   scannerMatched,
-				killSwitchActive: opts.KillSwitch != nil && opts.KillSwitch.IsActive(),
-			})
-		}
-	}
-	if loader == nil || loader.Current() == nil {
 		return mcpContractGateOutput{
 			Verdict:       config.ActionAllow,
 			LiveVerdict:   config.ActionAllow,
@@ -119,8 +101,77 @@ func evaluateMCPUpstreamGateForMethod(ctx context.Context, upstreamURL, method s
 			WinningSource: contractruntime.WinningSourceScanner,
 		}, nil
 	}
-	if sc == nil {
-		return mcpContractGateOutput{}, fmt.Errorf("scanner unavailable")
+	hasLoader := loader != nil && loader.Current() != nil
+	upstreamCheck := opts.Metrics.BeginEgressCheck()
+	// Live-lock deployments intentionally keep the full sc.Scan security
+	// floor so signed contract rules cannot bypass allowlist, blocklist,
+	// rate-limit, or private-address SSRF checks (operators opt private
+	// upstreams in via ssrf.ip_allowlist). Without an active loader, use
+	// ScanMCPUpstream to enforce URL DLP and the cloud-metadata hard floor.
+	if hasLoader {
+		scanResult = sc.Scan(ctx, gateURL)
+	} else {
+		scanResult = sc.ScanMCPUpstream(ctx, gateURL)
+		// Reconcile first live-lock manifest activation before observing
+		// or authorizing the upstream: if a previously empty loader
+		// published its first active set while ScanMCPUpstream ran, upgrade
+		// to the full live-lock scanner floor.
+		if loader != nil && loader.Current() != nil {
+			hasLoader = true
+			scanResult = sc.Scan(ctx, gateURL)
+		}
+	}
+	upstreamStatus := mcpUpstreamEgressStatus(ctx, sc, gateURL, scanResult)
+	upstreamCheck.Finish(upstreamStatus)
+	opts.egress.observe(upstreamSite, upstreamStatus, nil)
+	scannerMatched = !scanResult.Allowed
+	if scannerMatched {
+		scannerVerdict = config.ActionBlock
+	} else {
+		scannerVerdict = config.ActionAllow
+	}
+	// The metadata SSRF hard floor applies even when no live-lock
+	// contract is configured, and even if DLP matched a secret on a
+	// literal cloud metadata URL first. Preserve the historical no-loader
+	// allow fallback for other upstream scanner results in this narrow path.
+	metadataBlocked := scannerMatched && scanResult.Scanner == scanner.ScannerSSRFMetadata
+	if !metadataBlocked && !hasLoader {
+		if parsed, parseErr := url.Parse(gateURL); parseErr == nil {
+			host := strings.ToLower(parsed.Hostname())
+			if ip := scanner.ParseIPLiteral(host); ip != nil && scanner.IsCloudMetadataIP(ip) {
+				metadataBlocked = true
+				scanResult = scanner.Result{
+					Allowed: false,
+					Reason:  fmt.Sprintf("SSRF blocked: %s is a cloud metadata endpoint", host),
+					Scanner: scanner.ScannerSSRFMetadata,
+					Score:   1.0,
+				}
+				scannerMatched = true
+				scannerVerdict = config.ActionBlock
+			}
+		}
+	}
+	if metadataBlocked {
+		if method == "" {
+			method = http.MethodPost
+		}
+		return evaluateMCPHTTPGate(mcpHTTPGateInput{
+			opts:             opts,
+			targetURL:        gateURL,
+			method:           method,
+			effectiveAction:  mcpContractURLAction,
+			scannerVerdict:   scannerVerdict,
+			scannerMatched:   scannerMatched,
+			killSwitchActive: opts.KillSwitch != nil && opts.KillSwitch.IsActive(),
+		})
+	}
+	if !hasLoader {
+		return mcpContractGateOutput{
+			Verdict:       config.ActionAllow,
+			LiveVerdict:   config.ActionAllow,
+			PolicySources: []string{contractruntime.PolicySourceScanner},
+			WinningSource: contractruntime.WinningSourceScanner,
+		}, nil
 	}
 	if method == "" {
 		method = http.MethodPost
@@ -134,6 +185,36 @@ func evaluateMCPUpstreamGateForMethod(ctx context.Context, upstreamURL, method s
 		scannerMatched:   scannerMatched,
 		killSwitchActive: opts.KillSwitch != nil && opts.KillSwitch.IsActive(),
 	})
+}
+
+func mcpUpstreamEgressStatus(ctx context.Context, sc *scanner.Scanner, gateURL string, scanResult scanner.Result) metrics.EgressResult {
+	if scanResult.Allowed {
+		return egressobserve.URL(scanResult)
+	}
+	switch scanResult.Scanner {
+	case scanner.ScannerDLP, scanner.ScannerCoreDLP, scanner.ScannerContext, scanner.ScannerParser, scanner.ScannerScheme:
+		return egressobserve.URL(scanResult)
+	}
+	// A non-DLP refusal (such as SSRF, allowlist, blocklist, or rate limit)
+	// must not misclassify an otherwise verified DLP check as unverified. If
+	// DLP already ran in scanResult, derive its status directly; if an earlier
+	// stage stopped before DLP, run ScanURLDLP so findings are never missed.
+	dlpEvaluated := false
+	dlpFired := false
+	scanResult.Decisions.Range(func(check, _ string, decision scanner.Decision) {
+		if check == scanner.ScannerDLP && decision != scanner.DecisionNotEvaluated {
+			dlpEvaluated = true
+			dlpFired = decision&scanner.DecisionFired != 0
+		}
+	})
+	if !dlpEvaluated {
+		return egressobserve.URL(sc.ScanURLDLP(ctx, gateURL))
+	}
+	limited := scanner.IsURLInspectionLimitResult(scanResult)
+	found := scanResult.HasStructuralExemption() || len(scanResult.WarnMatches) > 0 ||
+		len(scanResult.CredentialAudienceAllows) > 0 || len(scanResult.CredentialAudienceMismatches) > 0 ||
+		(!limited && dlpFired)
+	return egressobserve.Result(found, limited)
 }
 
 func mcpUpstreamGateURL(upstreamURL string) string {
@@ -356,41 +437,11 @@ func mcpScannerBlockReason(verdict InputVerdict, policyVerdict policy.Verdict, c
 	case len(verdict.Inject) > 0:
 		return blockreason.PromptInjection
 	case len(verdict.URLFindings) > 0:
-		return mcpURLBlockReason(verdict.URLFindings[0])
+		return decide.URLBlockReason(verdict.URLFindings[0])
 	case policyVerdict.Matched:
 		return blockreason.ToolPolicyDeny
 	case chainMatched:
 		return blockreason.ToolChainBlocked
-	default:
-		return blockreason.ParseError
-	}
-}
-
-func mcpURLBlockReason(result scanner.Result) blockreason.Reason {
-	if scanner.IsQueryEntropyResult(result) {
-		return blockreason.QueryEntropy
-	}
-	switch result.Scanner {
-	case scanner.ScannerScheme:
-		return blockreason.SchemeBlocked
-	case scanner.ScannerBlocklist:
-		return blockreason.DomainBlocklist
-	case scanner.ScannerSSRFMetadata:
-		return blockreason.SSRFMetadata
-	case scanner.ScannerSSRF, scanner.ScannerCoreSSRF:
-		return blockreason.SSRFPrivateIP
-	case scanner.ScannerEntropy:
-		return blockreason.PathEntropy
-	case scanner.ScannerSubdomainEntropy:
-		return blockreason.SubdomainEntropy
-	case scanner.ScannerLength:
-		return blockreason.URLLength
-	case scanner.ScannerRateLimit:
-		return blockreason.RateLimit
-	case scanner.ScannerDataBudget:
-		return blockreason.DataBudget
-	case scanner.ScannerDLP, scanner.ScannerCoreDLP:
-		return blockreason.DLPMatch
 	default:
 		return blockreason.ParseError
 	}
@@ -408,6 +459,11 @@ func mcpContractBlockReason(gate mcpContractGateOutput) blockreason.Reason {
 		return blockreason.KillSwitchActive
 	}
 	if gate.WinningSource == contractruntime.WinningSourceScanner {
+		// Other upstream scanner refusals, including private addresses,
+		// retain the documented fallback.
+		if gate.upstreamURLReason == blockreason.DomainNotAllowed {
+			return gate.upstreamURLReason
+		}
 		return blockreason.ParseError
 	}
 	if reason, ok := contractruntime.BlockReasonForDecision(gate.Reason); ok {

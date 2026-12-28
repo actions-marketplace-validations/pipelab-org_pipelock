@@ -317,12 +317,7 @@ func allNonEmptyStrings(values []string) []string {
 }
 
 func isASCIIString(value string) bool {
-	for i := range len(value) {
-		if value[i] >= 0x80 {
-			return false
-		}
-	}
-	return true
+	return asciiText(value)
 }
 
 // Generic credential-field words are common in benign URLs. They are safe as
@@ -431,20 +426,55 @@ func (pf *dlpPreFilter) candidates(text string) []int {
 // bytePairFilter) the bytes strings.ToLower(text) produces contain, without
 // building that string. One record serves every prefilter scanning the text.
 type dlpLoweredBytes struct {
-	present [4]uint64
-	pairs   bytePairFilter
+	// Borrowed only by paired, local matchers; shared summary values keep nil.
+	preparedASCII *asciiFoldedInput
+	positions     *matchingView
+	present       [4]uint64
+	pairs         bytePairFilter
 }
 
+// Unchanged BMP scalars can reuse their original UTF-8 bytes. Derive
+// the exceptions from the same case mapping used by strings.ToLower.
+var lowercaseChanges = func() [1024]uint64 {
+	var bits [1024]uint64
+	for r := rune(0); r <= 0xffff; r++ {
+		if unicode.ToLower(r) != r {
+			bits[r/64] |= 1 << (r % 64)
+		}
+	}
+	return bits
+}()
+
 func (l *dlpLoweredBytes) add(text string) {
+	if len(text) == 0 {
+		return
+	}
 	var prev byte
 	first := true
-	for i := 0; i < len(text); {
+	emit := func(b byte) {
+		l.present[b>>6] |= uint64(1) << (b & 63)
+		if !first {
+			idx := bytePairIndex(prev, b)
+			l.pairs[idx>>6] |= 1 << (idx & 63)
+		}
+		prev, first = b, false
+	}
+	i := 0
+	if c := text[0]; c < utf8.RuneSelf {
+		if 'A' <= c && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		l.present[c>>6] |= uint64(1) << (c & 63)
+		prev, first = c, false
+		i = 1
+	}
+	for i < len(text) {
 		c := text[i]
 		if c < utf8.RuneSelf {
 			if 'A' <= c && c <= 'Z' {
 				c += 'a' - 'A'
 			}
-			l.present[c/64] |= uint64(1) << (c % 64)
+			l.present[c>>6] |= uint64(1) << (c & 63)
 			if !first {
 				idx := bytePairIndex(prev, c)
 				l.pairs[idx>>6] |= 1 << (idx & 63)
@@ -453,24 +483,31 @@ func (l *dlpLoweredBytes) add(text string) {
 			i++
 			continue
 		}
+		if c < 0xc2 || c >= 0xf5 {
+			// Invalid UTF-8 byte maps to U+FFFD (0xef 0xbf 0xbd).
+			emit(0xef)
+			emit(0xbf)
+			emit(0xbd)
+			i++
+			continue
+		}
 		// strings.ToLower maps each rune with unicode.ToLower and writes a
 		// malformed byte as U+FFFD; DecodeRuneInString yields that rune.
 		r, size := utf8.DecodeRuneInString(text[i:])
-		var buf [utf8.UTFMax]byte
-		var lowered []byte
 		if r == utf8.RuneError && size == 1 {
-			// unicode.ToLower(U+FFFD) is U+FFFD; skip the lookup.
-			lowered = append(buf[:0], "\uFFFD"...)
-		} else {
-			lowered = buf[:utf8.EncodeRune(buf[:], unicode.ToLower(r))]
-		}
-		for _, b := range lowered {
-			l.present[b/64] |= uint64(1) << (b % 64)
-			if !first {
-				idx := bytePairIndex(prev, b)
-				l.pairs[idx>>6] |= 1 << (idx & 63)
+			emit(0xef)
+			emit(0xbf)
+			emit(0xbd)
+		} else if r <= 0xffff && lowercaseChanges[r/64]&(1<<(r%64)) == 0 {
+			for k := i; k < i+size; k++ {
+				emit(text[k])
 			}
-			prev, first = b, false
+		} else {
+			var buf [utf8.UTFMax]byte
+			n := utf8.EncodeRune(buf[:], unicode.ToLower(r))
+			for k := range n {
+				emit(buf[k])
+			}
 		}
 		i += size
 	}
@@ -481,6 +518,48 @@ func (l *dlpLoweredBytes) add(text string) {
 // through the same complete substring check of strings.ToLower(text), which
 // is built only when some prefix survives.
 func (pf *dlpPreFilter) candidatesWith(text string, lowered *dlpLoweredBytes) []int {
+	return pf.candidatesForScan(text, lowered, nil)
+}
+
+// A newly present literal must overlap an edit or straddle a deletion.
+// Align after Unicode lowercasing, which can change both lengths and offsets.
+type dlpLiteralMisses struct {
+	parent string
+	absent map[string]bool
+}
+
+const literalDeltaWidth = 64
+
+func (m *decodingMemo) literalDelta(text, lower string) (*dlpLiteralMisses, []regexpWindowRange) {
+	if m == nil || !m.reassemblyDeferred && !m.readableOnly || len(lower) < 128<<10 || len(lower) > 1<<20 {
+		return nil, nil
+	}
+	if m.literalMisses == nil {
+		// ToLower can return a substring of a much larger allocation unchanged.
+		saved := lower
+		if lower == text {
+			saved = strings.Clone(lower)
+		}
+		m.literalMisses = &dlpLiteralMisses{parent: saved, absent: make(map[string]bool)}
+	}
+	parent := m.literalMisses
+	if parent.parent == lower {
+		return parent, nil
+	}
+	edits, _, ok := responseDeltaEdits(parent.parent, lower)
+	if !ok {
+		return nil, nil
+	}
+	windows, ok := responseDeltaRanges(lower, edits, literalDeltaWidth)
+	if !ok || len(windows) == 0 {
+		return nil, nil
+	}
+	return parent, windows
+}
+
+func (pf *dlpPreFilter) candidatesForScan(text string, lowered *dlpLoweredBytes, memo *decodingMemo) []int {
+	var parent *dlpLiteralMisses
+	var windows []regexpWindowRange
 	var lower string
 	var hits []int
 	for _, prefix := range pf.prefixes {
@@ -493,9 +572,21 @@ func (pf *dlpPreFilter) candidatesWith(text string, lowered *dlpLoweredBytes) []
 		}
 		if lower == "" {
 			lower = strings.ToLower(text)
+			if lowered.positions == nil {
+				parent, windows = memo.literalDelta(text, lower)
+			}
 		}
-		if strings.Contains(lower, prefix.text) {
+		if len(windows) > 0 && parent.absent[prefix.text] {
+			for _, window := range windows {
+				if strings.Contains(lower[window.start:window.end], prefix.text) {
+					hits = append(hits, prefix.indices...)
+					break
+				}
+			}
+		} else if strings.Contains(lower, prefix.text) {
 			hits = append(hits, prefix.indices...)
+		} else if parent != nil && len(windows) == 0 && len(prefix.text) <= literalDeltaWidth && len(parent.absent) < matchingMaxWindows {
+			parent.absent[prefix.text] = true
 		}
 	}
 	return hits
@@ -505,6 +596,54 @@ func (pf *dlpPreFilter) candidatesWith(text string, lowered *dlpLoweredBytes) []
 // evaluated against the given text: prefix-matched candidates plus alwaysRun.
 // Returns nil only when both candidates and alwaysRun are empty.
 // Indices are returned in ascending order for deterministic match reporting.
+// positionedCandidates shares ASCII-lowered literal presence with the
+// regexp plans. Unicode lowercasing has different semantics; keep its
+// existing byte-pair filter and exact search.
+func (pf *dlpPreFilter) positionedCandidates(view *matchingView) ([]int, bool) {
+	if view == nil || !view.isASCII() {
+		return nil, false
+	}
+	var hits []int
+	for _, prefix := range pf.prefixes {
+		positions, complete := view.positions(prefix.text)
+		if !complete {
+			return nil, false
+		}
+		if len(positions) != 0 {
+			hits = append(hits, prefix.indices...)
+		}
+	}
+	return pf.mergeAlwaysRun(hits), true
+}
+
+// loweredSummary shares only the byte sets between serial detectors on
+// the same matching view. Return a value so matcher scratch stays local.
+func (v *matchingView) loweredSummary(text string) dlpLoweredBytes {
+	if v != nil && v.text == text && v.lowered != nil {
+		return *v.lowered
+	}
+	var summary dlpLoweredBytes
+	summary.add(text)
+	if v != nil && v.text == text {
+		v.lowered = &summary
+	}
+	return summary
+}
+
+func (pf *dlpPreFilter) patternsToCheckInView(text string, view *matchingView) []int {
+	if !pf.admitsLength(text) {
+		return nil
+	}
+	if hits, ok := pf.positionedCandidates(view); ok {
+		return hits
+	}
+	if view == nil || len(pf.prefixes) == 0 {
+		return pf.mergeAlwaysRun(pf.candidates(text))
+	}
+	summary := view.loweredSummary(text)
+	return pf.mergeAlwaysRun(pf.candidatesWith(text, &summary))
+}
+
 func (pf *dlpPreFilter) patternsToCheck(text string) []int {
 	if !pf.admitsLength(text) {
 		return nil
@@ -514,14 +653,19 @@ func (pf *dlpPreFilter) patternsToCheck(text string) []int {
 
 // patternsToCheckWith is patternsToCheck for a text whose lowered bytes are
 // already recorded.
-func (pf *dlpPreFilter) patternsToCheckWith(text string, lowered *dlpLoweredBytes) []int {
+func (pf *dlpPreFilter) patternsToCheckWith(text string, lowered *dlpLoweredBytes, memo *decodingMemo) []int {
 	if !pf.admitsLength(text) {
 		return nil
+	}
+	if lowered != nil {
+		if hits, ok := pf.positionedCandidates(lowered.positions); ok {
+			return hits
+		}
 	}
 	if len(pf.prefixes) == 0 {
 		return pf.mergeAlwaysRun(nil)
 	}
-	return pf.mergeAlwaysRun(pf.candidatesWith(text, lowered))
+	return pf.mergeAlwaysRun(pf.candidatesForScan(text, lowered, memo))
 }
 
 func (pf *dlpPreFilter) mergeAlwaysRun(hits []int) []int {
@@ -563,7 +707,9 @@ func patternMinimumRunes(p *compiledPattern) int {
 }
 
 func (pf *dlpPreFilter) admitsLength(text string) bool {
-	return pf.minimumRunes <= 0 || utf8.RuneCountInString(text) >= pf.minimumRunes
+	// Even the widest valid rune consumes at most UTFMax bytes. A malformed
+	// byte counts as one rune. Only an inconclusive bound needs a full count.
+	return pf.minimumRunes <= len(text)/utf8.UTFMax || utf8.RuneCountInString(text) >= pf.minimumRunes
 }
 
 // ForDLP leaves ASCII unchanged or deletes controls, and repairs each malformed

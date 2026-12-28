@@ -399,6 +399,8 @@ func TestIssuerQueryAllowReceiptKind(t *testing.T) {
 		{issuerQueryOAuthRedirect, string(issuerQueryOAuthRedirect)},
 		{issuerQueryPageOrigin, string(issuerQueryPageOrigin)},
 		{issuerQueryServerID, string(issuerQueryServerID)},
+		{issuerQueryJoinedView, "issued_joined_view"},
+		{issuerQueryNumericCardJoin, "issued_numeric_card_join"},
 		{"", string(issuerQueryObserved)},
 		{"unrecognized_rule", string(issuerQueryObserved)},
 	} {
@@ -414,9 +416,18 @@ func TestIssuerQueryAllowReceiptKind(t *testing.T) {
 			}
 			t.Cleanup(p.Close)
 			_ = p.recordIssuerQueryAllow(nil, audit.LogContext{}, "https://app.vendor.example/cb?code=x", "req", "agent-one", http.MethodGet, tc.kind)
-			got := rph.requireReceipt(t, issuerQueryReceiptExtensionKey)
-			if !strings.Contains(string(got.Ext), `"`+tc.want+`"`) {
-				t.Fatalf("extension = %s, want %s", got.Ext, tc.want)
+			// Joined-view and numeric card-join allowances are DLP decisions
+			// and must not be labelled as query entropy ones.
+			layer := issuerQueryReceiptExtensionKey
+			switch tc.kind {
+			case issuerQueryJoinedView:
+				layer = issuerJoinedViewReceiptKey
+			case issuerQueryNumericCardJoin:
+				layer = issuerNumericCardJoinReceiptKey
+			}
+			got := rph.requireReceipt(t, layer)
+			if !strings.Contains(string(got.Ext), `"`+layer+`":"`+tc.want+`"`) {
+				t.Fatalf("extension = %s, want %s under %s", got.Ext, tc.want, layer)
 			}
 		})
 	}

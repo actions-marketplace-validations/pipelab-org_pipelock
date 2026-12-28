@@ -116,7 +116,7 @@ func wsControlSendServer(t *testing.T, opcode ws.OpCode, payload []byte) (string
 		}
 		select {
 		case <-done:
-		case <-time.After(time.Second):
+		case <-time.After(testwait.Deadline(time.Second)):
 			t.Error("control server did not stop")
 		}
 	})
@@ -128,7 +128,7 @@ func awaitCapturedWSFrame(t *testing.T, frames <-chan capturedWSFrame) capturedW
 	select {
 	case frame := <-frames:
 		return frame
-	case <-time.After(3 * time.Second):
+	case <-time.After(testwait.Deadline(3 * time.Second)):
 		t.Fatal("upstream did not receive a frame")
 		return capturedWSFrame{}
 	}
@@ -415,7 +415,7 @@ func TestWSProxyClosePayloadNotForwardedVerbatim_Reproduction(t *testing.T) {
 		if string(got.payload) == string(secret) {
 			t.Fatalf("upstream received client close payload verbatim: %q", got.payload)
 		}
-	case <-time.After(3 * time.Second):
+	case <-time.After(testwait.Deadline(3 * time.Second)):
 		t.Fatal("upstream did not receive replacement close frame")
 	}
 }
@@ -478,19 +478,6 @@ func TestWSProxyUpstreamControlResponseAskEmitsOneBlockReceipt(t *testing.T) {
 				t.Fatalf("upstream frame = (%v, %x), want policy-violation close", upstreamClose.opcode, upstreamClose.payload)
 			}
 			_ = conn.Close()
-			// The close frame is written before the relay returns to handleWebSocket,
-			// which then emits the terminal session_close receipt. Wait for that
-			// completed lifecycle before closing the recorder: otherwise this test
-			// observes either the response-scan decision alone or its valid terminal
-			// companion depending on scheduling.
-			testwait.For(t, waitForReceiptTimeout, func() bool {
-				for _, rcpt := range extractReceiptsFromDir(t, rph.dir) {
-					if rcpt.ActionRecord.Layer == "session_close" {
-						return true
-					}
-				}
-				return false
-			}, "%s session-close receipt", opCodeLabel(opcode))
 
 			var responseBlocks, sessionCloseBlocks int
 			for _, rcpt := range rph.findReceipts(t) {

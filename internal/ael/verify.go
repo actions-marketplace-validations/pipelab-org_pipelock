@@ -29,13 +29,15 @@ const (
 	maxVerifyStreamBytes = 256 << 20
 )
 
-var errAELStreamTooLarge = errors.New("native AEL stream exceeds 256 MiB")
+// ErrStreamTooLarge identifies a native stream above the verification ceiling.
+var ErrStreamTooLarge = errors.New("native AEL stream exceeds 256 MiB")
 
 // VerifiedHead is the final signed native AEL record, including the close.
 type VerifiedHead struct {
 	FinalSeq    uint64
 	FinalHash   string
 	RecordCount uint64
+	Closed      bool // The last record is the signed close.
 }
 
 // VerifyRun reads one native AEL run with constant memory and requires its
@@ -52,17 +54,22 @@ func VerifyPresentRun(recorderDir, run, signerHex string) (VerifiedHead, error) 
 	return verifyRun(recorderDir, run, signerHex, false)
 }
 
+// ErrNoSignedClose means every complete record present verified, but the run was
+// required to end with a signed close and does not. An unfinished final line, as
+// a crash during the close leaves, counts as no close.
+var ErrNoSignedClose = errors.New("native AEL run has no signed close")
+
 // VerifyRunWithOptions preserves the complete/present run contracts while
 // reporting authenticated records and checking ceremony cancellation.
 func VerifyRunWithOptions(recorderDir, run, signerHex string, requireClose bool, options verification.Options) (VerifiedHead, error) {
-	return verifyRunWithOptions(recorderDir, run, signerHex, requireClose, options)
+	return verifyRunWithOptions(recorderDir, run, signerHex, requireClose, options, (*os.File).Stat)
 }
 
 func verifyRun(recorderDir, run, signerHex string, requireClose bool) (VerifiedHead, error) {
-	return verifyRunWithOptions(recorderDir, run, signerHex, requireClose, verification.Options{})
+	return verifyRunWithOptions(recorderDir, run, signerHex, requireClose, verification.Options{}, (*os.File).Stat)
 }
 
-func verifyRunWithOptions(recorderDir, run, signerHex string, requireClose bool, options verification.Options) (VerifiedHead, error) {
+func verifyRunWithOptions(recorderDir, run, signerHex string, requireClose bool, options verification.Options, stat func(*os.File) (os.FileInfo, error)) (VerifiedHead, error) {
 	if err := options.Check(); err != nil {
 		return VerifiedHead{}, err
 	}
@@ -81,7 +88,10 @@ func verifyRunWithOptions(recorderDir, run, signerHex string, requireClose bool,
 	dir := filepath.Join(filepath.Clean(recorderDir), "ael", run)
 	for _, path := range []string{filepath.Join(filepath.Clean(recorderDir), "ael"), dir, filepath.Join(dir, "keys"), filepath.Join(dir, "recorders")} {
 		info, err := os.Lstat(path)
-		if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		if err != nil {
+			return VerifiedHead{}, fmt.Errorf("native AEL directory %q is missing or redirected: %w", path, err)
+		}
+		if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
 			return VerifiedHead{}, fmt.Errorf("native AEL directory %q is missing or redirected", path)
 		}
 	}
@@ -94,8 +104,12 @@ func verifyRunWithOptions(recorderDir, run, signerHex string, requireClose bool,
 		return VerifiedHead{}, err
 	}
 	defer func() { _ = f.Close() }()
+	beforeIdentity, err := captureEvidenceIdentity(path, before)
+	if err != nil {
+		return VerifiedHead{}, err
+	}
 	if before.Size() > maxVerifyStreamBytes {
-		return VerifiedHead{}, errAELStreamTooLarge
+		return VerifiedHead{}, ErrStreamTooLarge
 	}
 	r := bufio.NewReaderSize(f, maxVerifyRecordBytes)
 	prev := zeroHash
@@ -112,7 +126,7 @@ func verifyRunWithOptions(recorderDir, run, signerHex string, requireClose bool,
 				return VerifiedHead{}, err
 			}
 		}
-		if errors.Is(readErr, errAELStreamTooLarge) {
+		if errors.Is(readErr, ErrStreamTooLarge) {
 			return VerifiedHead{}, readErr
 		}
 		if errors.Is(readErr, bufio.ErrBufferFull) {
@@ -121,8 +135,11 @@ func verifyRunWithOptions(recorderDir, run, signerHex string, requireClose bool,
 		if errors.Is(readErr, io.EOF) && len(line) == 0 {
 			break
 		}
-		if errors.Is(readErr, io.EOF) && !requireClose && !closed {
-			break // A live write may leave only its final line incomplete.
+		if errors.Is(readErr, io.EOF) && !closed {
+			break // A live or interrupted write may leave only its final line incomplete.
+		}
+		if readErr != nil && !errors.Is(readErr, io.EOF) {
+			return VerifiedHead{}, fmt.Errorf("read native AEL stream: %w", readErr)
 		}
 		if readErr != nil || len(line) == 0 || line[len(line)-1] != '\n' || len(line) > maxVerifyRecordBytes {
 			return VerifiedHead{}, errors.New("native AEL stream has torn or oversized line")
@@ -138,18 +155,26 @@ func verifyRunWithOptions(recorderDir, run, signerHex string, requireClose bool,
 		}
 		prev, count, closed = next.prev, next.count, next.closed
 	}
-	if requireClose && (!closed || count < 2) {
-		return VerifiedHead{}, errors.New("native AEL run has no signed close")
+	after, err := stat(f)
+	if err == nil && after.Size() > maxVerifyStreamBytes {
+		return VerifiedHead{}, ErrStreamTooLarge
 	}
-	after, err := f.Stat()
-	if err != nil || !os.SameFile(before, after) || before.Size() != after.Size() || !before.ModTime().Equal(after.ModTime()) {
-		return VerifiedHead{}, errors.New("native AEL stream changed during verification")
+	if err != nil || !os.SameFile(before, after) || before.Size() != after.Size() || !before.ModTime().Equal(after.ModTime()) || evidenceIdentityChanged(path, beforeIdentity, after) {
+		return VerifiedHead{}, fmt.Errorf("native AEL stream changed during verification: %w", recorder.ErrEvidenceChanged)
+	}
+	// The manifest and key vouched for the stream before it was read, so they
+	// have to still say the same afterwards.
+	if err := verifyRunManifest(dir, run, keyID, pub); err != nil {
+		return VerifiedHead{}, err
+	}
+	if requireClose && (!closed || count < 2) {
+		return VerifiedHead{}, ErrNoSignedClose
 	}
 	finalSeq := uint64(0)
 	if count > 0 {
 		finalSeq = count - 1
 	}
-	return VerifiedHead{FinalSeq: finalSeq, FinalHash: prev, RecordCount: count}, nil
+	return VerifiedHead{FinalSeq: finalSeq, FinalHash: prev, RecordCount: count, Closed: closed}, nil
 }
 
 // verifyRunRecord checks one complete physical stream line and advances the
@@ -215,7 +240,7 @@ func verifyRunRecord(line []byte, state runRecordState) (runRecordState, error) 
 func readBoundedAELLine(r *bufio.Reader, total *int64, limit int64) ([]byte, error) {
 	line, err := r.ReadSlice('\n')
 	if int64(len(line)) > limit-*total {
-		return nil, errAELStreamTooLarge
+		return nil, ErrStreamTooLarge
 	}
 	*total += int64(len(line))
 	return line, err
@@ -223,6 +248,20 @@ func readBoundedAELLine(r *bufio.Reader, total *int64, limit int64) ([]byte, err
 
 func openRegularAEL(path string) (*os.File, os.FileInfo, error) {
 	return recorder.OpenEvidenceFile(path)
+}
+
+// captureEvidenceIdentity records the metadata identity of info as it was
+// statted. A later call can see a rewrite that put the modification time back.
+func captureEvidenceIdentity(path string, info os.FileInfo) (string, error) {
+	if info == nil {
+		return "", errors.New("native AEL file has no metadata")
+	}
+	return recorder.EvidenceMetadataIdentity(path, info)
+}
+
+func evidenceIdentityChanged(path, before string, info os.FileInfo) bool {
+	after, err := captureEvidenceIdentity(path, info)
+	return err != nil || after != before
 }
 
 func verifyRunManifest(dir, run, keyID string, pub []byte) error {
@@ -236,8 +275,11 @@ func verifyRunManifest(dir, run, keyID string, pub []byte) error {
 		return errors.New("native AEL manifest exceeds limit")
 	}
 	raw, err := io.ReadAll(io.LimitReader(mf, 4097))
-	if err != nil || len(raw) > 4096 {
-		return errors.New("cannot read bounded native AEL manifest")
+	if err != nil {
+		return fmt.Errorf("read native AEL manifest: %w", err)
+	}
+	if len(raw) > 4096 {
+		return errors.New("native AEL manifest exceeds limit")
 	}
 	if err := jsonscan.RejectDuplicateKeys(raw); err != nil {
 		return err
@@ -266,7 +308,10 @@ func verifyRunManifest(dir, run, keyID string, pub []byte) error {
 		return errors.New("native AEL published key length differs")
 	}
 	keyBytes, err := io.ReadAll(io.LimitReader(kf, 128))
-	if err != nil || string(keyBytes) != base64.StdEncoding.EncodeToString(pub) {
+	if err != nil {
+		return fmt.Errorf("read native AEL published key: %w", err)
+	}
+	if string(keyBytes) != base64.StdEncoding.EncodeToString(pub) {
 		return errors.New("native AEL published key differs from trusted signer")
 	}
 	return nil

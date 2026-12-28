@@ -35,6 +35,27 @@ var evidenceReceiptProducer = receiptcontent.Register(receiptcontent.Schema{
 // evidenceReceiptFixedValues are the producer constants of a v2 receipt:
 // each may stand as the one fixed piece of a fragment combination.
 var evidenceReceiptFixedValues = map[string][]string{
+	// Exact closed values remain in direct views and can bridge fragments.
+	// Policy references, destination text and unknown values remain variable.
+	"payload.decision.plane":                          {"proxy"},
+	"payload.decision.transport":                      {"fetch", "forward", "connect", "intercept", "reverse", "websocket", "mcp_stdio", "mcp_http_listener", "mcp_http_upstream", "mcp_ws"},
+	"payload.decision.location":                       {"url", "header", "body", "tool_arguments", "envelope", "frame"},
+	"payload.decision.view":                           {"original", "normalized", "post_transform", "reassembled", "authorization"},
+	"payload.decision.boundary":                       {"upstream_request", "upstream_frame", "tunnel_admission", "tool_dispatch"},
+	"payload.decision.phase":                          {"intent", "outcome"},
+	"payload.decision.destination_kind":               {"network", "local_process"},
+	"payload.decision.destination_redaction.reason":   {"classified_sensitive"},
+	"payload.decision.pattern_class":                  {"core_floor", "configured"},
+	"payload.decision.finding_disposition":            {"block", "redact", "observe", "authorize", "exempt"},
+	"payload.decision.planned_byte_form":              {"none", "original", "transformed"},
+	"payload.decision.authorization.kind":             {"none", "authorization", "exemption"},
+	"payload.decision.authorization.origin":           {"builtin", "operator"},
+	"payload.decision.rewrite_fallback.reason":        {"unparseable_body", "no_safe_raw_span", "unsupported_encoding", "unsupported_shape", "opaque_arguments"},
+	"payload.decision.rewrite_fallback.policy_origin": {"builtin", "operator"},
+	"payload.decision.persistence_policy":             {"required_before_action", "best_effort"},
+	"payload.decision.outcome.release":                {"none", "partial", "complete", "unknown"},
+	"payload.decision.outcome.byte_form":              {"none", "original", "transformed", "unknown"},
+
 	"payload_kind":             {string(PayloadProxyDecision), string(PayloadProxyDecisionWithSpans), string(PayloadSecretEgressDecisionV1), string(PayloadContractRatified), string(PayloadContractPromoteIntent), string(PayloadContractPromoteCommitted), string(PayloadContractRollbackAuthorized), string(PayloadContractRollbackCommitted), string(PayloadContractDemoted), string(PayloadContractExpired), string(PayloadContractDrift), string(PayloadShadowDelta), string(PayloadOpportunityMissing), string(PayloadKeyRotation), string(PayloadContractRedactionRequest), string(PayloadDeferOpened), string(PayloadDeferResolved)},
 	"payload.transport":        {"proxy", "fetch", "forward", "connect", "intercept", "websocket", "mcp_http", "mcp_stdio", "reverse"},
 	"payload.action_type":      {"read", "write", "http_request", "mcp_tool_call", "websocket_frame"},
@@ -80,6 +101,24 @@ func evidenceReceiptFields() map[string]receiptcontent.Class {
 	// the fragment search.
 	f["payload.rule_id"] = receiptcontent.Standalone
 	f["payload.policy_sources[]"] = receiptcontent.Content
+	// Only the field names come from the typed decision schema. Keep
+	// values, including references, and unknown member names in the scan.
+	// Process-minted action/decision IDs carry the generated-ID proof and are
+	// excluded as ProvenID; unproven or caller-chosen values remain scanned
+	// identity fields (never redacted).
+	f["payload.registry_hash"] = receiptcontent.Content
+	f["payload.decision"] = receiptcontent.Content
+	for _, name := range []string{
+		"version", "site_id", "plane", "transport", "location", "view", "boundary", "phase",
+		"destination_kind", "destination_ref", "destination_redaction", "destination_redaction.reason",
+		"pattern_class", "rule_id", "finding_disposition", "planned_byte_form", "authorization", "authorization.kind",
+		"authorization.ref", "authorization.origin", "rewrite_fallback", "rewrite_fallback.reason", "rewrite_fallback.policy_ref",
+		"rewrite_fallback.policy_origin", "persistence_policy", "outcome", "outcome.byte_form", "outcome.release",
+	} {
+		f["payload.decision."+name] = receiptcontent.Content
+	}
+	f["payload.decision.action_id"] = receiptcontent.ProvenID
+	f["payload.decision.decision_id"] = receiptcontent.ProvenID
 	return f
 }
 
@@ -218,7 +257,10 @@ func (s *Stamper) Record(ctx context.Context, rec EntryRecorder, session string,
 // fields (chain position, timestamp, signature) are final. Content does not
 // depend on them, so a producer can scan outside its chain lock and bind the
 // result to the final bytes under it.
-type Prescan struct{ cs *recorder.ContentScan }
+type Prescan struct {
+	cs      *recorder.ContentScan
+	Storage recorder.StorageRequest `json:"-"`
+}
 
 // Prescan scans rcpt's content. A rejection is returned as an error, exactly
 // as Record would return it. A recorder that does not scan content needs no
@@ -250,37 +292,62 @@ func (s *Stamper) Prescan(ctx context.Context, rec EntryRecorder, rcpt EvidenceR
 // do not, the final bytes are scanned again here, so a stale scan is never
 // trusted. A nil prescan scans in place, as Record does.
 func (s *Stamper) RecordPrescanned(ctx context.Context, rec EntryRecorder, session string, rcpt EvidenceReceipt, durable bool, pre *Prescan) error {
+	ticket, err := s.AppendPrescanned(ctx, rec, session, rcpt, durable, pre)
+	if err != nil {
+		return err
+	}
+	return ticket.Wait()
+}
+
+// AppendPrescanned binds and appends like RecordPrescanned. Callers must
+// wait on the returned ticket after releasing their chain lock. A nil
+// ticket means the recorder completed the write synchronously.
+func (s *Stamper) AppendPrescanned(ctx context.Context, rec EntryRecorder, session string, rcpt EvidenceReceipt, durable bool, pre *Prescan) (*recorder.DurableTicket, error) {
+	return s.AppendPrescannedPreAdvance(ctx, rec, session, rcpt, durable, pre, nil)
+}
+
+// AppendPrescannedPreAdvance behaves like AppendPrescanned and invokes advance
+// immediately before the recorder attempts to write the entry. A failure while
+// advance was not called means no bytes were written to the recorder.
+func (s *Stamper) AppendPrescannedPreAdvance(ctx context.Context, rec EntryRecorder, session string, rcpt EvidenceReceipt, durable bool, pre *Prescan, advance func()) (*recorder.DurableTicket, error) {
 	if s == nil || s.name == "" {
-		return ErrNoStamper
+		return nil, ErrNoStamper
 	}
 	rcptJSON, err := json.Marshal(rcpt)
 	if err != nil {
-		return fmt.Errorf("marshal evidence receipt: %w", err)
+		return nil, fmt.Errorf("marshal evidence receipt: %w", err)
 	}
-	var cs *recorder.ContentScan
+	w := evidenceWrite{session: session, rcptJSON: rcptJSON, durable: durable, advance: advance}
 	if pre != nil {
-		cs = pre.cs
+		w.pre = pre.cs
+		w.storage = pre.Storage
 	}
-	return recordEvidenceAs(ctx, s.contentProducer(), rec, evidenceWrite{session: session, rcptJSON: rcptJSON, durable: durable, pre: cs})
+	return recordEvidenceAs(ctx, s.contentProducer(), rec, w)
 }
 
 func recordEvidence(ctx context.Context, rec EntryRecorder, session string, rcptJSON []byte, durable bool) error {
-	return recordEvidenceAs(ctx, evidenceReceiptProducer, rec, evidenceWrite{session: session, rcptJSON: rcptJSON, durable: durable})
+	ticket, err := recordEvidenceAs(ctx, evidenceReceiptProducer, rec, evidenceWrite{session: session, rcptJSON: rcptJSON, durable: durable})
+	if err != nil {
+		return err
+	}
+	return ticket.Wait()
 }
 
 // evidenceWrite is one serialized v2 receipt and how to persist it.
 type evidenceWrite struct {
+	storage  recorder.StorageRequest
 	session  string
 	rcptJSON []byte
 	durable  bool
 	pre      *recorder.ContentScan
+	advance  func()
 }
 
-func recordEvidenceAs(ctx context.Context, producer *receiptcontent.Producer, rec EntryRecorder, w evidenceWrite) error {
+func recordEvidenceAs(ctx context.Context, producer *receiptcontent.Producer, rec EntryRecorder, w evidenceWrite) (*recorder.DurableTicket, error) {
 	session, rcptJSON, durable, pre := w.session, w.rcptJSON, w.durable, w.pre
 	outer, err := evidenceReceiptOuter(rcptJSON)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	entry := recorder.Entry{
 		SessionID: session,
@@ -293,22 +360,41 @@ func recordEvidenceAs(ctx context.Context, producer *receiptcontent.Producer, re
 	cr, ok := rec.(contentRecorder)
 	if !ok {
 		if !durable {
-			return rec.Record(entry)
+			if w.advance != nil {
+				w.advance()
+			}
+			return nil, rec.Record(entry)
 		}
 		dr, ok := rec.(interface{ RecordDurable(recorder.Entry) error })
 		if !ok {
-			return ErrNoDurableRecorder
+			return nil, ErrNoDurableRecorder
 		}
-		return dr.RecordDurable(entry)
+		if w.advance != nil {
+			w.advance()
+		}
+		return nil, dr.RecordDurable(entry)
 	}
 	scan, err := bindEvidenceContent(ctx, cr, producer, rcptJSON, pre)
 	if err != nil {
-		return err
+		return nil, err
 	}
+	scan.Storage = w.storage
 	if durable {
-		return cr.RecordDurableWithReceiptScan(entry, &scan)
+		if r, ok := rec.(*recorder.Recorder); ok {
+			return r.AppendDurableWithReceiptScanPreAdvance(entry, &scan, w.advance)
+		}
+		if w.advance != nil {
+			w.advance()
+		}
+		return nil, cr.RecordDurableWithReceiptScan(entry, &scan)
 	}
-	return cr.RecordWithReceiptScan(entry, &scan)
+	if r, ok := rec.(*recorder.Recorder); ok {
+		return nil, r.RecordWithReceiptScanPreAdvance(entry, &scan, w.advance)
+	}
+	if w.advance != nil {
+		w.advance()
+	}
+	return nil, cr.RecordWithReceiptScan(entry, &scan)
 }
 
 // bindEvidenceContent binds pre to rcptJSON, or scans rcptJSON when there is

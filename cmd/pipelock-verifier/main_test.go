@@ -40,6 +40,21 @@ const (
 	v2ContractHash = "sha256:v2-contract"
 )
 
+func TestChainHelpExitCodes(t *testing.T) {
+	for _, tc := range []struct{ name, text string }{
+		{"legacy prefix", "prints VALID PREFIX, END UNPROVEN and exits 3"},
+		{"legacy unpinned", "exit 1\nunless --allow-unpinned is set, even with --allow-prefix"},
+		{"v3 incomplete", "INCOMPLETE or UNSUPPORTED evidence exits 3"},
+		{"v3 prefix trust", "Otherwise, without a pinned --key it exits 1 unless --allow-unpinned is set"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if !strings.Contains(newChainCmd().Long, tc.text) {
+				t.Errorf("help missing %q", tc.text)
+			}
+		})
+	}
+}
+
 // fixture holds a fully signed chain of receipts plus the keys that signed
 // them. Tests reuse this shape to derive packets, evidence files, and
 // signing-key files.
@@ -2950,41 +2965,6 @@ func TestDecodePinnedEvidenceKey_Errors(t *testing.T) {
 			t.Errorf("empty should return nil key, got %v", key)
 		}
 	})
-}
-
-func TestDetectSingleReceiptRecordType(t *testing.T) {
-	t.Parallel()
-	tests := []struct {
-		name     string
-		data     string
-		wantType string
-		wantErr  bool
-	}{
-		{name: "v2", data: `{"record_type":"evidence_receipt_v2"}`, wantType: recordTypeEvidenceV2},
-		{name: "v1_explicit", data: `{"record_type":"action_receipt_v1"}`, wantType: recordTypeActionV1},
-		{name: "v1_implicit", data: `{"version":1}`, wantType: recordTypeActionV1},
-		{name: "empty_object", data: `{}`, wantType: ""},
-		{name: "invalid_json", data: `{not json`, wantErr: true},
-		{name: "truncated", data: `{"record_type":`, wantErr: true},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-			got, err := detectSingleReceiptRecordType([]byte(tt.data))
-			if tt.wantErr {
-				if err == nil {
-					t.Fatal("expected error")
-				}
-				return
-			}
-			if err != nil {
-				t.Fatalf("unexpected error: %v", err)
-			}
-			if got != tt.wantType {
-				t.Errorf("got %q, want %q", got, tt.wantType)
-			}
-		})
-	}
 }
 
 func TestVerifyEvidenceReceipt_ValidateOnlyPath(t *testing.T) {

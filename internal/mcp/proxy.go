@@ -14,23 +14,28 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/luckyPipewrench/pipelock/internal/ael"
+	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/capture"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	decide "github.com/luckyPipewrench/pipelock/internal/decide"
 	"github.com/luckyPipewrench/pipelock/internal/envcontrol"
-	"github.com/luckyPipewrench/pipelock/internal/hitl"
 	"github.com/luckyPipewrench/pipelock/internal/jsonscan"
 	"github.com/luckyPipewrench/pipelock/internal/killswitch"
+	"github.com/luckyPipewrench/pipelock/internal/launchcontract"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/integrity"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/jsonrpc"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/provenance"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/tools"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/transport"
+	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 	session "github.com/luckyPipewrench/pipelock/internal/session"
@@ -44,19 +49,83 @@ import (
 // should log it but not report it to error tracking services.
 var ErrSubprocessExit = errors.New("subprocess exited")
 
+var errMCPDownstreamFrameWrite = errors.New("MCP downstream frame write failed")
+
+func newMCPClientWriter(out io.Writer, opts MCPProxyOpts) *syncWriter {
+	return &syncWriter{w: out, requireFullMessage: opts.receiptEffects.enabled}
+}
+
 // syncWriter wraps an io.Writer with a mutex to make concurrent writes safe.
 // Used in RunProxy where multiple goroutines write to clientOut and logW.
 type syncWriter struct {
-	mu sync.Mutex
-	w  io.Writer
+	receiptFailures receipt.FailureLog
+	receiptMetrics  *metrics.Metrics
+	// admit guards retired. mu is held only across the caller write, which may
+	// block. The two locks stay split so retirement can publish the flag
+	// while a write is blocked inside the caller's writer.
+	admit              sync.Mutex
+	mu                 sync.Mutex
+	w                  io.Writer
+	requireFullMessage bool
+	retired            bool
+	// Only the HTTP bridge diagnostic sink can have a tool warning still
+	// writing after the flush budget. Client and subprocess writers stay synchronous.
+	bridgeWarning *atomic.Bool
+	// beforeWriteLockForTest, when set, runs after a write passes the first
+	// retirement check and before it waits for mu. Production leaves it nil.
+	beforeWriteLockForTest func()
 }
+
+func receiptLogMetrics(logW io.Writer) *metrics.Metrics {
+	if w, ok := logW.(*syncWriter); ok {
+		return w.receiptMetrics
+	}
+	return nil
+}
+
+// errMCPWriterRetired is returned for a write attempted after the proxy call
+// that owns the writer has returned.
+var errMCPWriterRetired = errors.New("MCP output closed: proxy call returned")
 
 // Compile-time assertion: syncWriter implements transport.MessageWriter.
 var _ transport.MessageWriter = (*syncWriter)(nil)
 
-func (sw *syncWriter) Write(p []byte) (int, error) {
+// beginWrite reports whether this write may touch the caller's writer.
+// On success the caller holds mu and must unlock it.
+//
+// admit is never held while waiting for mu: a write blocked inside the
+// caller's writer can hold mu indefinitely, and retirement must still be able
+// to take admit to publish the flag. The flag is therefore checked again under
+// admit once mu is held, so a write queued behind a blocked one is refused.
+func (sw *syncWriter) beginWrite() bool {
+	if sw.isRetired() {
+		return false
+	}
+	if sw.beforeWriteLockForTest != nil {
+		sw.beforeWriteLockForTest()
+	}
 	sw.mu.Lock()
+	if sw.isRetired() {
+		sw.mu.Unlock()
+		return false
+	}
+	return true
+}
+
+func (sw *syncWriter) isRetired() bool {
+	sw.admit.Lock()
+	defer sw.admit.Unlock()
+	return sw.retired
+}
+
+func (sw *syncWriter) Write(p []byte) (int, error) {
+	if !sw.beginWrite() {
+		return 0, errMCPWriterRetired
+	}
 	defer sw.mu.Unlock()
+	if sw.bridgeWarning != nil && sw.bridgeWarning.Load() {
+		return 0, os.ErrDeadlineExceeded
+	}
 	return sw.w.Write(p)
 }
 
@@ -64,7 +133,13 @@ func (sw *syncWriter) Write(p []byte) (int, error) {
 // Write call under the mutex, preventing interleaving between concurrent
 // goroutines (e.g., the blocked request drainer and ForwardScanned).
 func (sw *syncWriter) WriteMessage(msg []byte) error {
-	sw.mu.Lock()
+	return sw.writeMessageBefore(msg, nil)
+}
+
+func (sw *syncWriter) writeMessageBefore(msg []byte, beforeWrite func()) error {
+	if !sw.beginWrite() {
+		return errMCPWriterRetired
+	}
 	defer sw.mu.Unlock()
 	if len(msg) > transport.MaxLineSize {
 		return fmt.Errorf("message too large: %d bytes", len(msg))
@@ -72,10 +147,112 @@ func (sw *syncWriter) WriteMessage(msg []byte) error {
 	buf := make([]byte, len(msg)+1)
 	copy(buf, msg)
 	buf[len(msg)] = '\n'
-	if _, err := sw.w.Write(buf); err != nil {
+	if beforeWrite != nil {
+		beforeWrite()
+	}
+	if n, err := sw.w.Write(buf); err != nil {
+		if sw.requireFullMessage {
+			return fmt.Errorf("%w: %w", errMCPDownstreamFrameWrite, err)
+		}
 		return fmt.Errorf("writing message: %w", err)
+	} else if sw.requireFullMessage && n != len(buf) {
+		return fmt.Errorf("%w: %w", errMCPDownstreamFrameWrite, io.ErrShortWrite)
 	}
 	return nil
+}
+
+// retireMCPWriters stops the writers from starting any further write to the
+// caller's writers, then waits for a write that already passed the check so
+// none begins after this returns. A write blocked inside the caller's writer
+// holds the lock indefinitely, so the wait is bounded; that write began before
+// the call returned and cannot be recalled.
+func retireMCPWriters(writers ...*syncWriter) {
+	barriers := make([]chan struct{}, len(writers))
+	for i, sw := range writers {
+		sw.admit.Lock()
+		sw.retired = true
+		sw.admit.Unlock()
+		barriers[i] = make(chan struct{})
+		go func() {
+			// Taking mu waits for a write already past the retirement check.
+			sw.mu.Lock()
+			close(barriers[i])
+			sw.mu.Unlock()
+		}()
+	}
+	timeout := time.After(logFlushGrace)
+	for _, barrier := range barriers {
+		select {
+		case <-barrier:
+		case <-timeout:
+			return
+		}
+	}
+}
+
+// retirableReader hides client input from the input goroutine once the proxy
+// call that owns it is leaving. RunProxy cannot stop a goroutine blocked in
+// an arbitrary io.Reader that is not an io.Closer, so that goroutine can
+// outlive the call. When its Read finally returns, the data is discarded and
+// the goroutine sees EOF.
+//
+// That is not enough on its own. The stdio framer buffers a whole Read, then
+// yields one line at a time. retirableStdioReader is the check the framer
+// actually passes through, so a line already sitting in that buffer is not
+// scanned, tracked, forwarded, or answered after the gate closes.
+type retirableReader struct {
+	mu      sync.Mutex
+	r       io.Reader
+	retired bool
+}
+
+func (g *retirableReader) retire() {
+	g.mu.Lock()
+	g.retired = true
+	g.mu.Unlock()
+}
+
+func (g *retirableReader) closed() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.retired
+}
+
+func (g *retirableReader) Read(p []byte) (int, error) {
+	if g.closed() {
+		return 0, io.EOF
+	}
+	n, err := g.r.Read(p)
+	if g.closed() {
+		return 0, io.EOF
+	}
+	return n, err
+}
+
+// retirableStdioReader is the message view of a retirableReader. Closing the
+// gate discards every line not yet returned, including lines the framer
+// already pulled into its buffer.
+type retirableStdioReader struct {
+	gate  *retirableReader
+	inner *transport.StdioReader
+}
+
+func newRetirableStdioReader(gate *retirableReader) *retirableStdioReader {
+	return &retirableStdioReader{gate: gate, inner: transport.NewStdioReader(gate)}
+}
+
+func (s *retirableStdioReader) ReadMessage() ([]byte, error) {
+	if s.gate.closed() {
+		return nil, io.EOF
+	}
+	msg, err := s.inner.ReadMessage()
+	if err != nil {
+		return nil, err
+	}
+	if s.gate.closed() {
+		return nil, io.EOF
+	}
+	return msg, nil
 }
 
 // drainStderr waits for the wrapped process's stderr copier without allowing
@@ -96,25 +273,222 @@ func drainStderr(stderrDone <-chan struct{}, serverErr io.Closer, grace time.Dur
 	}
 }
 
+// stdioLocalReplyFailure reports a withheld reply and wakes both sides of
+// forwarding so the session owner can tear down the subprocess before Wait.
+func stdioLocalReplyFailure(clientIn io.Reader, serverIn, serverOut io.Closer, sessionExit *sessionExitState, killChild func() bool) (func(error), <-chan error) {
+	failed := make(chan error, 1)
+	var once sync.Once
+	return func(err error) {
+		once.Do(func() {
+			failed <- err
+			sessionExit.begin()
+			_ = serverOut.Close()
+			killChild()
+			_ = serverIn.Close()
+			if closer, ok := clientIn.(io.Closer); ok {
+				_ = closer.Close()
+			}
+		})
+	}, failed
+}
+
+// mcpLostReply returns why a bridge's context ended when the client did not
+// receive a reply, so the bridge can't exit as if it had.
+func mcpLostReply(ctx context.Context) error {
+	if err := context.Cause(ctx); errors.Is(err, errMCPV3ReplyAdmission) || errors.Is(err, errMCPDownstreamFrameWrite) {
+		return err
+	}
+	return nil
+}
+
+func stdioReplyFailure(scanErr error, failed <-chan error) error {
+	select {
+	case err := <-failed:
+		return err
+	default:
+		return scanErr
+	}
+}
+
+func stdioIncompleteReason(scanErr error, fallback string) string {
+	switch {
+	case errors.Is(scanErr, errMCPV3ReplyAdmission):
+		return "receipt_admission_failed"
+	case errors.Is(scanErr, errMCPDownstreamFrameWrite):
+		return "downstream_write_failed"
+	default:
+		return fallback
+	}
+}
+
+func waitMCPInputDrain(ctx context.Context, inputDone, blockedDone <-chan struct{}) bool {
+	for _, done := range []<-chan struct{}{inputDone, blockedDone} {
+		select {
+		case <-done:
+		case <-ctx.Done():
+			return false
+		}
+	}
+	return true
+}
+
+// emitPendingTimeoutResponsesReleasing writes the pending timeout replies after
+// an input drain that gave up, then releases the client output.
+//
+// Interrupting the output first would cut those replies off, because the
+// interrupt closes the output or expires its write deadline. A write still
+// blocked on the client holds the writer lock, though, so the replies would
+// wait on it forever. The interrupt is therefore armed to fire only if the
+// replies have not been written within the drain grace, and fires
+// unconditionally once they have.
+func emitPendingTimeoutResponsesReleasing(clientOut io.Writer, writer transport.MessageWriter, logW io.Writer, tracker *RequestTracker, opts MCPProxyOpts) {
+	guard, cancel := context.WithTimeout(context.Background(), opts.inputDrainGrace())
+	defer cancel()
+	stop := context.AfterFunc(guard, func() { interruptNativeOutput(clientOut) })
+	if opts.receiptEffects.enabled || opts.ReceiptEmitter != nil || opts.ReceiptEmitterFn != nil ||
+		opts.V2ReceiptEmitter != nil || opts.V2ReceiptEmitterFn != nil || opts.ReceiptGroup != nil {
+		// Receipt settlement follows delivery and must finish before teardown.
+		emitPendingTimeoutResponses(writer, logW, tracker, opts)
+	} else {
+		done := make(chan struct{})
+		go func() {
+			emitPendingTimeoutResponses(writer, logW, tracker, opts)
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-guard.Done():
+		}
+	}
+	stop()
+	interruptNativeOutput(clientOut)
+}
+
+const missingToolReplyWarning = "pipelock: MCP tool outcome unknown. Check the destination before repeating the action.\n"
+
+func logMissingToolReply(logW io.Writer) {
+	wait := startToolWarning(logW)
+	wait()
+}
+
+func startToolWarning(logW io.Writer) func() bool {
+	if logW == nil {
+		return func() bool { return true }
+	}
+	if sw, ok := logW.(*syncWriter); ok && sw.bridgeWarning != nil {
+		return startLogWrite(sw.writeBridgeWarning)
+	}
+	return startLogWrite(func() { _, _ = logW.Write([]byte(missingToolReplyWarning)) })
+}
+
+// Bound ownership of the log lock as well as the caller's wait. The next
+// request may need that lock to report an error. A stalled Write cannot be
+// cancelled, so don't touch the sink again until that one write completes.
+func (sw *syncWriter) writeBridgeWarning() {
+	if !sw.beginWrite() {
+		return
+	}
+	defer sw.mu.Unlock()
+	if sw.bridgeWarning.Load() {
+		return
+	}
+	sw.bridgeWarning.Store(true)
+	wait := startLogWrite(func() {
+		defer sw.bridgeWarning.Store(false)
+		_, _ = sw.w.Write([]byte(missingToolReplyWarning))
+	})
+	wait()
+}
+
+func (o TrackedRequestOutcome) warnMissingToolReply(logW io.Writer) {
+	wait := o.startMissingToolReply(logW)
+	wait()
+}
+
+// startMissingToolReply lets a caller send the client's error before waiting
+// for the warning. Either output can stall.
+func (o TrackedRequestOutcome) startMissingToolReply(logW io.Writer) func() {
+	if o.Method != methodToolsCall {
+		return func() {}
+	}
+	wait := startToolWarning(logW)
+	return func() { wait() }
+}
+
+// warnMissingToolReply uses the method just sent. A reused ID can still carry
+// the first request's method in the tracker.
+func (f MCPFrame) warnMissingToolReply(logW io.Writer) {
+	TrackedRequestOutcome{Method: f.Method}.warnMissingToolReply(logW)
+}
+
 func emitPendingTimeoutResponses(writer transport.MessageWriter, logW io.Writer, tracker *RequestTracker, opts MCPProxyOpts) {
 	if tracker == nil {
 		return
 	}
-	for _, pending := range tracker.DrainPendingOutcomes() {
-		resp := timeoutErrorResponse(pending.ID)
-		if wErr := writer.WriteMessage(resp); wErr != nil {
-			_, _ = fmt.Fprintf(logW, "pipelock: failed to send timeout response: %v\n", wErr)
+	requests := tracker.DrainPendingOutcomes()
+	// Either output can stall. Start the warning before writing to the client,
+	// but leave the full drain window available to the timeout replies.
+	waitWarning := func() bool { return true }
+	if !opts.auditsReplyFailure() {
+		for _, pending := range requests {
+			if pending.Outcome.Method == methodToolsCall {
+				waitWarning = startToolWarning(logW)
+				break
+			}
 		}
-		emitMCPOutcomeReceipt(opts.receiptEmitter(), opts.v2ReceiptEmitter(), opts.ReceiptGroup, logW, pending.Outcome.Receipt, "error", int64(len(resp)), "response_timeout", opts.requireReceipts())
 	}
+	var writeErrs strings.Builder
+	for _, pending := range requests {
+		reply := opts.localV3ReplyWriter(writer, logW, opts.pendingV3Send(pending.ID))
+		if writeErr := emitMCPTimeoutReply(reply, logW, pending.ID, pending.Outcome, opts); writeErr != nil {
+			_, _ = fmt.Fprintf(&writeErrs, "pipelock: failed to send timeout response: %v\n", writeErr)
+		}
+	}
+	if waitWarning() && writeErrs.Len() > 0 {
+		logAsync(logW, "%s", writeErrs.String())
+	}
+}
+
+// Only the v3 timeout and upstream error paths call writeMCPDenial with
+// recovery advice. Other recording modes need a local warning instead.
+func (opts MCPProxyOpts) auditsReplyFailure() bool {
+	return opts.receiptEffects.enabled && opts.AuditLogger.RecordsBlocked()
+}
+
+func emitMCPTimeoutReply(writer transport.MessageWriter, logW io.Writer, id json.RawMessage, outcome TrackedRequestOutcome, opts MCPProxyOpts) error {
+	resp := timeoutErrorResponse(id)
+	size := int64(len(resp))
+	var writeErr error
+	if opts.receiptEffects.enabled {
+		writeErr = writeMCPDenial(opts, mcpResponseInspectionBlockAudit("response_timeout"), writer, resp)
+		if writeErr != nil {
+			size = -1
+		}
+	} else {
+		writeErr = deliverMCPDeniedMessage(writer, resp)
+	}
+	status := "error"
+	if opts.receiptEffects.enabled && writeErr != nil && opts.warnContext().Err() != nil {
+		status = "incomplete"
+	}
+	outcome.settle(logW, opts, status, size, "response_timeout")
+	return writeErr
 }
 
 func emitPendingIncompleteOutcomes(logW io.Writer, tracker *RequestTracker, opts MCPProxyOpts, reason string) {
 	if tracker == nil {
 		return
 	}
+	if reason == "upstream_closed" && opts.nativeCapacityStopError() != nil {
+		reason = nativeCapacityReason
+	}
+	var missingToolReply bool
 	for _, pending := range tracker.DrainPendingOutcomes() {
-		emitMCPOutcomeReceipt(opts.receiptEmitter(), opts.v2ReceiptEmitter(), opts.ReceiptGroup, logW, pending.Outcome.Receipt, "incomplete", -1, reason, opts.requireReceipts())
+		pending.Outcome.settle(logW, opts, "incomplete", -1, reason)
+		missingToolReply = missingToolReply || (pending.Outcome.Method == methodToolsCall && !pending.Outcome.warnedOnAck)
+	}
+	if missingToolReply {
+		logMissingToolReply(logW)
 	}
 }
 
@@ -162,17 +536,23 @@ func isRequest(msg []byte) bool {
 // When ks is non-nil, the kill switch is checked on each message so activation
 // mid-stream terminates already-open sessions immediately.
 // Returns true if any response security finding was detected.
-func ForwardScanned(reader transport.MessageReader, writer transport.MessageWriter, logW io.Writer, tracker *RequestTracker, opts MCPProxyOpts) (bool, error) {
+func ForwardScanned(reader transport.MessageReader, writer transport.MessageWriter, logW io.Writer, tracker *RequestTracker, opts MCPProxyOpts) (foundInjection bool, scanErr error) {
 	opts = opts.snapshotScanPolicy()
 	if opts.ServerIdentityFn != nil {
-		writer = &serverIdentityMessageWriter{writer: writer, opts: opts}
+		if stream, ok := writer.(*mcpV3NetworkStreamWriter); ok {
+			guarded := *stream
+			guarded.base = &serverIdentityMessageWriter{writer: stream.base, opts: opts}
+			writer = &guarded
+		} else {
+			writer = &serverIdentityMessageWriter{writer: writer, opts: opts}
+		}
 	}
 	sc := opts.scanner()
-	approver := opts.Approver
 	toolCfg := opts.toolCfg()
-	if toolCfg != nil && (opts.validateToolHeaders || opts.toolContractDiscovery) {
+	if toolCfg != nil {
 		copyCfg := *toolCfg
-		copyCfg.RequireHeaderContracts = true
+		copyCfg.RequireHeaderContracts = copyCfg.RequireHeaderContracts || opts.validateToolHeaders || opts.toolContractDiscovery
+		copyCfg.ResponseManagedRefusals = true
 		copyCfg.ContractDiscovery = opts.toolContractDiscovery
 		toolCfg = &copyCfg
 	}
@@ -183,7 +563,6 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 	obs := opts.captureObserver()
 	mediaPolicy := opts.mediaPolicy()
 	receiptEmitter := opts.receiptEmitter()
-	v2ReceiptEmitter := opts.v2ReceiptEmitter()
 	provenanceCfg := opts.provenanceCfg()
 	respScanOpts := opts.responseScanOptions()
 	resetFile := opts.AdaptiveResetFile
@@ -200,14 +579,89 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 			session.EscalationLabel(rec.EscalationLevel()))
 	}
 
-	foundInjection := false
 	// lineNum counts non-empty messages, not raw lines. StdioReader skips
 	// empty lines internally, so this is a message index. ScanStream (scan.go)
 	// preserves raw line counting for user-facing diagnostics.
 	lineNum := 0
+	streamAdmission := opts.nativeAdmission
+	var eventAdmission receipt.EmitOpts
+	var trackedOutcome TrackedRequestOutcome
+	responsePending := false
+	var warnIfUndelivered bool
+	var outcomeStatus, outcomeReason string
+	var outcomeSize int64
+	var cardDelivery *mcpV3EffectToken
+	finishWarnings := func() {}
+	baseWarnContext := opts.warnContext()
+	finishMessage := func() {
+		// A warning summary still needs the response's reservation.
+		finishWarnings()
+		finishWarnings = func() {}
+		logMCPV3Error(logW, cardDelivery.Refuse(opts.warnContext()))
+		cardDelivery = nil
+		if reply, ok := writer.(*mcpV3ReplyWriter); ok {
+			logMCPV3Error(logW, reply.writeDeniedMessage(nil))
+		}
+		if responsePending {
+			if outcomeStatus == "" {
+				outcomeStatus, outcomeReason, outcomeSize = "incomplete", "response_not_delivered", -1
+				if trackedOutcome.ownsNativeLease && scanErr != nil {
+					outcomeReason = "downstream_write_failed"
+				}
+			}
+			trackedOutcome.settle(logW, opts, outcomeStatus, outcomeSize, outcomeReason)
+			// The reply consumed the request ID before the client write.
+			// A failed delivery won't appear in the pending-request drain.
+			if scanErr != nil && outcomeStatus == "incomplete" && warnIfUndelivered {
+				logMissingToolReply(logW)
+			}
+		}
+		eventAdmission.ReleaseNativeAdmission()
+		eventAdmission = receipt.EmitOpts{}
+		trackedOutcome = TrackedRequestOutcome{}
+		responsePending = false
+		warnIfUndelivered = false
+		outcomeStatus = ""
+	}
+	defer finishMessage()
 
+	baseWriter := writer
+	writeEarlyDenial := func(descriptor mcpDenialAudit, frame MCPFrame, outbound []byte, reason string) error {
+		denialWriter := writer
+		id := attributableMCPResponseID(frame.Raw)
+		var outcome TrackedRequestOutcome
+		var correlated bool
+		recordV3 := opts.receiptEffects.enabled && opts.responseDropped == nil
+		if recordV3 {
+			if !isRPCNotification(id) {
+				outcome, correlated = opts.consumeMCPResponse(tracker, id)
+			}
+			denialWriter = earlyMCPV3ResponseWriter(opts, baseWriter, frame, logW, correlated)
+		}
+		if err := writeMCPDenial(opts, descriptor, denialWriter, outbound); err != nil {
+			if correlated {
+				outcome.settle(logW, opts, "incomplete", -1, "response_not_delivered")
+				outcome.warnMissingToolReply(logW)
+			}
+			return err
+		}
+		if !recordV3 && !isRPCNotification(id) {
+			outcome, correlated = opts.consumeMCPResponse(tracker, id)
+		}
+		if correlated {
+			outcome.recordResponseOutcome(logW, opts, mcpOutcomeStatusBlocked, int64(len(outbound)), reason)
+		}
+		return nil
+	}
 	for {
+		finishMessage()
+		writer = baseWriter
+		opts.WarnContext = baseWarnContext
+		opts.nativeAdmission = streamAdmission
 		line, err := reader.ReadMessage()
+		if opts.nativeSSE && err != nil && errors.Is(context.Cause(baseWarnContext), ael.ErrCapacity) {
+			return foundInjection, ael.ErrCapacity
+		}
 		if err != nil {
 			// A clean stream end is io.EOF; a proxy-initiated connection
 			// teardown surfaces net.ErrClosed ("use of closed network
@@ -232,19 +686,75 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 			}
 			return foundInjection, fmt.Errorf("reading input: %w", err)
 		}
-		lineNum++
-		var denialAudit mcpDenialAudit
-		if err := opts.checkServerIdentity(); err != nil {
-			dropMCPDenial(opts, mcpIdentityMcpResponseDenialAudit(), "response")
-			return foundInjection, &mcpFinalizedDenialError{err: err}
-		}
-
 		// Parse the inbound frame once per message; every gate below reads
 		// ID / Method / tool fields from this frame instead of re-parsing.
 		frame := ParseMCPFrame(line)
+		if opts.v3POST != nil && (frame.KeyValidationErr != nil || isResponse(line)) && !opts.v3POST.ownsID(postResponseDiagnosticID(frame)) {
+			dropMCPDenial(opts, mcpCorrelationResponseDenialAudit(), "response")
+			_, _ = fmt.Fprintln(logW, "pipelock: dropped response outside its upstream POST")
+			continue
+		}
+		if opts.nativeSSE {
+			var admission receipt.EmitOpts
+			if frame.Method == "" && isResponse(line) {
+				admission = tracker.nativeAdmission(frame.ID)
+			}
+			if admission.NativeLease == nil {
+				var admissionErr error
+				eventAdmission, admissionErr = streamAdmission.ReserveNativeChild(nativeMCPEventRecords)
+				eventAdmission, admissionErr = opts.resolveNativeAdmission(logW, eventAdmission, admissionErr)
+				if admissionErr != nil {
+					if errors.Is(admissionErr, ael.ErrCapacity) && opts.nativeSSEPending != nil && opts.nativeSSEPending() {
+						continue // Refuse the event and keep reading for this POST's admitted reply.
+					}
+					return foundInjection, admissionErr
+				}
+				admission = eventAdmission
+			}
+			opts.nativeAdmission = admission
+			opts.WarnContext, finishWarnings = opts.nativeWarningContext(baseWarnContext, admission)
+		}
+		lineNum++
+		var denialAudit mcpDenialAudit
+		if err := opts.checkServerIdentity(); err != nil {
+			dropEarlyMCPResponse(opts, mcpIdentityMcpResponseDenialAudit(), baseWriter, frame, logW)
+			return foundInjection, &mcpFinalizedDenialError{err: err}
+		}
+
+		if opts.nativeStdio {
+			var selected receipt.EmitOpts
+			if frame.Method == "" && isResponse(line) {
+				selected = tracker.nativeAdmission(frame.ID)
+			}
+			if selected.NativeLease == nil {
+				var admissionErr error
+				eventAdmission, admissionErr = opts.admitNativeRequest(logW)
+				if admissionErr != nil {
+					if errors.Is(admissionErr, ael.ErrCapacity) {
+						continue // Only already-admitted responses can finish.
+					}
+					return foundInjection, admissionErr
+				}
+				selected = eventAdmission
+			}
+			opts.nativeAdmission = selected
+			opts.WarnContext, finishWarnings = opts.nativeWarningContext(baseWarnContext, selected)
+		}
+		if opts.v3Session != nil {
+			writer = opts.localV3ReplyWriter(baseWriter, logW, nil)
+		} else if stream, ok := baseWriter.(*mcpV3NetworkStreamWriter); ok {
+			writer = stream.localReplyWriter()
+		}
 		// Key rejection must precede tracker consumption, adaptive recovery,
 		// tool drift promotion, inventory reservations and taint observations.
 		if frame.KeyValidationErr != nil {
+			var expected *requestRegistration
+			if opts.v3POST != nil {
+				expected = opts.v3POST.registration
+			}
+			if tracker.tracksToolList(attributableMCPResponseID(line), expected) {
+				toolCfg.BeginDefinitionRecovery().InspectListing(line).Refuse(nil, nil)
+			}
 			detected, outbound, err := rejectResponseKeys(frame, lineNum, sc, writer, logW, opts)
 			foundInjection = foundInjection || detected
 			if err != nil {
@@ -266,7 +776,7 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 				denialAudit = mcpKillMcpResponseDenialAudit()
 				rpcID := frame.ID
 				if rpcID == nil {
-					dropMCPDenial(opts, denialAudit, "response")
+					dropEarlyMCPResponse(opts, denialAudit, baseWriter, frame, logW)
 					// Notification: drop silently (no response possible).
 					_, _ = fmt.Fprintf(logW, "pipelock: response line %d: kill switch dropped notification (source=%s)\n",
 						lineNum, d.Source)
@@ -275,7 +785,7 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 				_, _ = fmt.Fprintf(logW, "pipelock: response line %d: kill switch denied (source=%s)\n",
 					lineNum, d.Source)
 				resp := killswitch.ErrorResponse(rpcID, d.Message)
-				if wErr := writeMCPDenial(opts, denialAudit, writer, resp); wErr != nil {
+				if wErr := writeEarlyDenial(denialAudit, frame, resp, "kill_switch"); wErr != nil {
 					return foundInjection, fmt.Errorf("writing kill switch response: %w", wErr)
 				}
 				continue
@@ -329,11 +839,11 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 			// Notifications (no ID) must not receive a response per JSON-RPC spec.
 			// Drop them silently instead of writing an error.
 			if rpcID == nil {
-				dropMCPDenial(opts, denialAudit, "response")
+				dropEarlyMCPResponse(opts, denialAudit, baseWriter, frame, logW)
 				continue
 			}
 			resp := blockSessionDenyResponse(rpcID, mcpAdaptiveBlockMessage(rec, adaptiveCfg, "session_deny", logW))
-			if wErr := writeMCPDenial(opts, denialAudit, writer, resp); wErr != nil {
+			if wErr := writeEarlyDenial(denialAudit, frame, resp, "session_deny"); wErr != nil {
 				return foundInjection, fmt.Errorf("writing session deny: %w", wErr)
 			}
 			continue
@@ -345,7 +855,7 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 		// frame: WebSocket and SSE can preserve leading whitespace that
 		// a raw first-byte check would miss.
 		if frame.IsBatch {
-			dropMCPDenial(opts, mcpBatchResponseDenialAudit(), "response")
+			dropEarlyMCPResponse(opts, mcpBatchResponseDenialAudit(), baseWriter, frame, logW)
 			_, _ = fmt.Fprintf(logW, "pipelock: line %d: blocked batch JSON-RPC message (not supported by MCP)\n", lineNum)
 			continue
 		}
@@ -358,9 +868,8 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 		// arrives before ForwardScannedInput tracks the outbound request ID
 		// (concurrent goroutines). The window is not exploitable: before any
 		// client request, no valid request ID exists to hijack.
-		var trackedOutcome TrackedRequestOutcome
-		var hasTrackedOutcome bool
 		var trackedMethod string
+		var correlated bool
 		if tracker != nil && tracker.Seeded() && isResponse(line) {
 			rpcID := frame.ID
 			// Once a request has been tracked, every result/error envelope must
@@ -377,12 +886,14 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 				continue
 			}
 			if rpcID != nil {
-				var valid bool
-				trackedOutcome, valid = tracker.Consume(rpcID)
-				if valid {
+				trackedOutcome, correlated = opts.consumeMCPResponse(tracker, rpcID)
+				if correlated {
 					trackedMethod = trackedOutcome.Method
+					if trackedOutcome.ownsNativeLease {
+						opts.nativeAdmission = trackedOutcome.Receipt
+					}
 				}
-				if !valid {
+				if !correlated {
 					_, _ = fmt.Fprintf(logW, "pipelock: line %d: confused deputy: unsolicited response ID %s\n",
 						lineNum, string(rpcID))
 					blockID := rpcID
@@ -396,18 +907,53 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 					}
 					continue
 				}
-				hasTrackedOutcome = trackedOutcome.Receipt.ActionID != ""
+				responsePending = !opts.listenerOwnsResponseOutcome
+				// A reused ID can carry an earlier method. Other replies on
+				// this stream still belong to their own tracked requests.
+				warnIfUndelivered = trackedMethod == methodToolsCall
+				if post := opts.untrackedPOST; post != nil && bytes.Equal(post.ID, rpcID) {
+					warnIfUndelivered = post.Method == methodToolsCall
+				}
+			}
+		}
+
+		switch stream := baseWriter.(type) {
+		case *mcpV3NetworkStreamWriter:
+			writer = stream.messageWriter(line, frame, correlated)
+		default:
+			if opts.v3Session != nil && isResponse(line) && !correlated {
+				writer = mcpV3WithheldWriter{}
+			} else {
+				writer = opts.v3ResponseWriter(baseWarnContext, logW, baseWriter, line, frame)
 			}
 		}
 
 		emitTrackedOutcome := func(status, reason string, outbound []byte) {
-			if !hasTrackedOutcome {
+			if trackedOutcome.Receipt.ActionID == "" && !trackedOutcome.ownsNativeLease {
 				return
 			}
-			emitMCPOutcomeReceipt(receiptEmitter, v2ReceiptEmitter, opts.ReceiptGroup, logW, trackedOutcome.Receipt, status, int64(len(outbound)), reason, opts.requireReceipts())
+			if opts.bufferedResponseOutcome != nil || opts.listenerOwnsResponseOutcome {
+				trackedOutcome.recordResponseOutcome(logW, opts, status, int64(len(outbound)), reason)
+				return
+			}
+			outcomeStatus, outcomeReason, outcomeSize = status, reason, int64(len(outbound))
 		}
 
-		blockScanError := func(scanError string) error {
+		var toolRecovery tools.DefinitionRecovery
+		trackedToolList := correlated && trackedMethod == methodToolsList
+		if trackedToolList {
+			toolRecovery = toolCfg.BeginDefinitionRecovery()
+		}
+		toolListing := toolRecovery.InspectListing(line)
+		refuseToolList := toolListing.Refuse
+
+		blockScanError := func(scanError string, incomplete bool) error {
+			// An interrupted assessment can deny delivery but provides no
+			// evidence for a hold. Completed findings are recorded at their
+			// enforcement sites, regardless of the request context.
+			if !incomplete {
+				refuseToolList(nil, nil)
+			}
 			_, _ = fmt.Fprintf(logW, "pipelock: line %d: %s\n", lineNum, scanError)
 			denialAudit = mcpResponseInspectionBlockAudit("MCP response scan failed")
 			if frame.ID == nil && frame.Method != "" {
@@ -421,11 +967,16 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 			emitTrackedOutcome("error", "response_scan_error", resp)
 			return nil
 		}
-		if err := opts.warnContext().Err(); err != nil {
-			if writeErr := blockScanError("response scan failed: " + err.Error()); writeErr != nil {
-				return foundInjection, writeErr
+
+		// A complete, correlated inventory can still supply definitive
+		// findings after the transport cancels. Other replies can stop here.
+		if !trackedToolList {
+			if err := opts.warnContext().Err(); err != nil {
+				if writeErr := blockScanError("response scan failed: "+err.Error(), true); writeErr != nil {
+					return foundInjection, writeErr
+				}
+				continue
 			}
-			continue
 		}
 
 		mediaResult := applyMCPResponseMediaPolicy(line, mediaPolicy, opts.Transport)
@@ -441,6 +992,7 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 			}
 		}
 		if mediaResult.Blocked {
+			refuseToolList(nil, nil)
 			rpcID := frame.ID
 			requestID := canonicalID(rpcID)
 			target := mcpServerResponse
@@ -466,13 +1018,12 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 						Severity:  config.SeverityHigh,
 					}),
 				}); emitErr != nil {
-					logReceiptEmitFailure(logW, emitErr, opts.requireReceipts(), config.ActionBlock)
+					logReceiptEmitFailure(logW, emitErr, opts.legacyReceiptsRequired(), config.ActionBlock)
 				}
 			}
-			// The refused media is content the server sent. Keep the block
-			// and record only the zero-point observation.
+			// Refused server media interrupts recovery without adding points.
 			if adaptiveCfg != nil && adaptiveCfg.Enabled {
-				recordMCPAdaptiveSignal(opts, rec, upstreamContentSignal(), decide.EscalationParams{
+				recordMCPAdaptiveSignal(opts, rec, session.SignalZeroPointEnforcement, decide.EscalationParams{
 					Threshold:     adaptiveCfg.EscalationThreshold,
 					Logger:        opts.AuditLogger,
 					Metrics:       m,
@@ -511,6 +1062,7 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 		// identifies a message as tools/list, skip the general scan entirely.
 		isToolsList := false
 		var toolResult tools.ToolScanResult
+		var recoverToolDefinitions, toolHeadersFiltered bool
 		toolInventoryResolved := false
 		resolveToolInventory := func(decision string) {
 			if decision == "" {
@@ -547,10 +1099,10 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 			return err
 		}
 		applyToolInventory := func() {
+			added := toolInventoryReservation.Commit(toolResult.Clean)
 			if toolInventoryReservation == nil {
 				return
 			}
-			added := toolInventoryReservation.Commit(toolResult.Clean)
 			decision := ""
 			for _, name := range added {
 				_, _ = fmt.Fprintf(logW, "pipelock: tool %q added post-baseline\n", name)
@@ -567,7 +1119,7 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 			}
 		}
 		commitToolInventory := func() {
-			if toolInventoryReservation == nil {
+			if toolInventoryReservation == nil && !recoverToolDefinitions {
 				return
 			}
 			if opts.toolInventoryDelivery != nil {
@@ -592,11 +1144,13 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 		toolAcknowledged := false
 		if toolCfg != nil {
 			toolResult = tools.ScanToolsForMethodContext(opts.warnContext(), line, sc, toolCfg.WithServerMode(opts.ServerName, opts.ServerBinding, opts.ServerBindingMode, opts.ServerRevision), trackedMethod)
-			if err := opts.warnContext().Err(); err != nil {
-				if writeErr := blockScanError("response scan failed: " + err.Error()); writeErr != nil {
-					return foundInjection, writeErr
+			if !trackedToolList {
+				if err := opts.warnContext().Err(); err != nil {
+					if writeErr := blockScanError("response scan failed: "+err.Error(), true); writeErr != nil {
+						return foundInjection, writeErr
+					}
+					continue
 				}
-				continue
 			}
 			isToolsList = toolResult.IsToolsList
 			toolAcknowledged = toolResult.IsToolsList && toolResult.CredentialAckApplied()
@@ -605,9 +1159,27 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 			if toolResult.IsToolsList && provenanceCfg != nil && provenanceCfg.Enabled {
 				pv := VerifyToolsListProvenance(line, provenanceCfg)
 				if pv.Block {
+					if !pv.configError {
+						refused := make(map[string]tools.DefinitionRefusal)
+						for i, result := range pv.Results {
+							if block, _ := provenance.ShouldBlock([]provenance.VerificationResult{result}, pv.Action); block {
+								name := result.ToolName
+								if len(pv.Results) == len(toolResult.ToolDefs) {
+									// Verification emits one result per definition, even
+									// when its typed provenance fields could not be read.
+									name = toolResult.ToolDefs[i].Name
+								}
+								refused[name] = tools.DefinitionInventoryRefused
+							}
+						}
+						refuseToolList(toolResult.Matches, refused)
+					}
 					resolveToolInventory(config.ActionBlock)
 					_, _ = fmt.Fprintf(logW, "pipelock: line %d: tools/list provenance verification failed: %s\n", lineNum, pv.Error)
 					denialAudit = mcpProvenanceDenialAudit()
+					if adaptiveCfg != nil && adaptiveCfg.Enabled {
+						recordMCPAdaptiveSignal(opts, rec, session.SignalZeroPointEnforcement, decide.EscalationParams{})
+					}
 					if m != nil {
 						m.RecordBlocked("mcp", "provenance", 0, "")
 					}
@@ -708,6 +1280,11 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 				}
 
 				if toolAction == config.ActionBlock {
+					if toolResult.ResourceLimit != "" || toolResult.CredentialAckRefused() {
+						refuseToolList(toolResult.Matches, nil)
+					} else {
+						toolListing.RefuseNamed(toolResult.Matches, nil)
+					}
 					_ = emitMCPToolScanReceipt(logW, opts, toolResult, config.ActionBlock, trackedOutcome.Receipt)
 					blockReason := "tool poisoning detected in tools/list"
 					if toolResult.ResourceLimit != "" {
@@ -717,17 +1294,24 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 						}
 					} else if toolResult.CredentialAckRefused() {
 						blockReason = "tools/list refused: a credential-request acknowledgment no longer matches its tool"
-					} else if toolScanHasDrift(toolResult) && toolCfg.DriftRemediation != "" {
-						blockReason = "tool definition drift detected; " + toolCfg.DriftRemediation
+					} else if reason := toolDefinitionReason(toolResult, toolCfg.DriftRemediation); reason != "" {
+						blockReason = reason
 					}
 					// Preserve the resolved enforcement cause before adaptive caller
 					// wording can replace the reply's explanation.
 					denialAudit = mcpToolResultDenialAudit(toolResult.ResourceLimit, blockReason)
 
-					// A blocked tool definition is content the server sent. Keep the
-					// block and record only the zero-point observation.
+					// Refused tool definitions interrupt recovery without adding
+					// points; a refusal caused only by phrase rules leaves
+					// recovery alone.
 					if adaptiveCfg != nil && adaptiveCfg.Enabled {
-						recordMCPAdaptiveSignal(opts, rec, upstreamContentSignal(), decide.EscalationParams{
+						toolSig := session.SignalZeroPointEnforcement
+						// The tool scanner reads only the tools; a listing that carries
+						// other result fields was not fully judged here, so it keeps the reset.
+						if toolResult.IsWordingOnlyRefusal() && toolsListResultHasOnlyTools(line) {
+							toolSig = session.WordingRefusalSignal()
+						}
+						recordMCPAdaptiveSignal(opts, rec, toolSig, decide.EscalationParams{
 							Threshold:     adaptiveCfg.EscalationThreshold,
 							Logger:        opts.AuditLogger,
 							Metrics:       m,
@@ -748,7 +1332,7 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 					emitTrackedOutcome("error", "tool_poisoning", resp)
 					continue
 				}
-				if emitErr := emitMCPToolScanReceipt(logW, opts, toolResult, config.ActionWarn, trackedOutcome.Receipt); emitErr != nil && opts.requireReceipts() {
+				if emitErr := emitMCPToolScanReceipt(logW, opts, toolResult, config.ActionWarn, trackedOutcome.Receipt); emitErr != nil && opts.legacyReceiptsRequired() {
 					denialAudit = mcpOperationalBlockAudit(scanner.AuditReceiptEmission, "mcp_response", mcpReceiptEmissionReason)
 					resp := blockResponseReason(toolResult.RPCID, "receipt emission failed")
 					if err := writeMCPDenial(opts, denialAudit, writer, resp); err != nil {
@@ -771,6 +1355,23 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 					})
 				}
 			}
+			// A delivered tools/list whose phrase-only match the wording switch
+			// downgraded to a warning preserves the clean-request streak and
+			// earns no clean credit. It adds no points or taint.
+			if toolResult.IsToolsList && toolResult.Clean && toolResult.HasWordingWarning() {
+				if adaptiveCfg != nil && adaptiveCfg.Enabled {
+					recordMCPAdaptiveSignal(opts, rec, session.SignalWarning, decide.EscalationParams{
+						Threshold:     adaptiveCfg.EscalationThreshold,
+						Logger:        opts.AuditLogger,
+						Metrics:       m,
+						ConsoleWriter: logW,
+						Session:       opts.adaptiveSessionKey(),
+						DenialScanner: "tool_scanning",
+						DenialReason:  "tool wording warned in tools/list",
+						PolicyHash:    opts.receiptPolicyHash(),
+					})
+				}
+			}
 			if toolAcknowledged && toolResult.Clean {
 				// The tool scanner allowed this list under a reviewed
 				// acknowledgment. The receipt and capture record that scanner
@@ -778,7 +1379,7 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 				// a clean event. Later gates (general response scanning,
 				// inventory reservation) can still refuse delivery, and record
 				// that themselves.
-				if emitErr := emitMCPToolScanReceipt(logW, opts, toolResult, config.ActionAllow, trackedOutcome.Receipt); emitErr != nil && opts.requireReceipts() {
+				if emitErr := emitMCPToolScanReceipt(logW, opts, toolResult, config.ActionAllow, trackedOutcome.Receipt); emitErr != nil && opts.legacyReceiptsRequired() {
 					denialAudit = mcpOperationalBlockAudit(scanner.AuditReceiptEmission, "mcp_response", mcpReceiptEmissionReason)
 					captureToolScan(config.ActionBlock)
 					resolveToolInventory(config.ActionBlock)
@@ -798,12 +1399,18 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 		if isToolsList && opts.validateToolHeaders && !opts.toolContractDiscovery {
 			filtered, names, rejected, err := tools.FilterInvalidHeaderTools(line, toolResult.ToolDefs)
 			if err != nil {
-				if writeErr := blockScanError("invalid tool header contract response"); writeErr != nil {
+				if writeErr := blockScanError("invalid tool header contract response", false); writeErr != nil {
 					return foundInjection, writeErr
 				}
 				continue
 			}
 			if len(rejected) > 0 {
+				toolHeadersFiltered = true
+				refused := make(map[string]tools.DefinitionRefusal, len(rejected))
+				for name := range rejected {
+					refused[name] = tools.DefinitionInventoryRefused
+				}
+				toolListing.RefuseNamed(nil, refused)
 				// A filtered inventory is not affirmative approval evidence for held
 				// actions, even when the remaining definitions scanned cleanly.
 				resolveToolInventory(config.ActionBlock)
@@ -828,26 +1435,26 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 		} else {
 			a2aOpts := opts.a2aResponseOpts(respScanOpts)
 			a2aOpts.Method = trackedMethod
-			if opts.requireReceipts() {
+			if opts.requireReceipts() || opts.receiptEffects.enabled {
 				a2aOpts.ConfirmCardAcceptance = func(candidate AgentCardScanResult) error {
 					selected := trackedOutcome.Receipt
+					if eventAdmission.NativeLease != nil {
+						selected = selected.InheritAdmission(eventAdmission)
+					}
 					if !selected.ShardSelected && opts.ReceiptGroup != nil && opts.ReceiptGroup.Shards != nil {
 						selected = opts.ReceiptGroup.Shards.Admit(selected)
 					}
-					if candidate.SignatureVerified {
-						baselineReceiptErr = confirmMCPResponseEffect(logW, opts, selected, receipt.EmitOpts{ActionID: receipt.NewActionID(), Verdict: config.ActionAllow, Layer: "a2a_card_signature", Pattern: "verified key_id=" + candidate.SignatureKeyID, Transport: opts.Transport, Target: "mcp://response", RequestID: canonicalID(frame.ID)})
-						if baselineReceiptErr != nil {
-							return baselineReceiptErr
-						}
-					}
-					if !candidate.FirstSeen && !candidate.DriftAdopted {
-						return nil
-					}
-					baselineReceiptErr = confirmMCPResponseEffect(logW, opts, selected, receipt.EmitOpts{ActionID: receipt.NewActionID(), Verdict: config.ActionAllow, Layer: "a2a_card_drift", Pattern: "Agent Card baseline accepted", Transport: opts.Transport, Target: "mcp://response", RequestID: canonicalID(frame.ID)})
+					cardDelivery, baselineReceiptErr = confirmMCPCardAcceptance(opts.warnContext(), logW, opts, selected, receipt.EmitOpts{
+						Verdict: config.ActionAllow, Transport: opts.Transport, Target: "mcp://response", RequestID: canonicalID(frame.ID),
+					}, candidate)
 					return baselineReceiptErr
 				}
 			}
 
+			a2aOpts.OnCardBaselineCommitted = func() {
+				logMCPV3Error(logW, confirmMCPV3Effect(opts.warnContext(), cardDelivery, true))
+				cardDelivery = nil
+			}
 			a2aOpts.OnCardDriftAdopted = func() {
 				const detail = "a2a: Agent Card descriptive drift adopted"
 				_, _ = fmt.Fprintf(logW, "pipelock: a2a response: %s\n", detail)
@@ -880,10 +1487,13 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 		// The transport context owns cancellation even for legacy scanners that
 		// do not accept it. Never forward a result after its request was canceled.
 		if err := opts.warnContext().Err(); err != nil {
-			verdict = jsonrpc.ScanVerdict{ID: extractRPCID(line), Action: config.ActionBlock, Error: "response scan failed: " + err.Error()}
+			if writeErr := blockScanError("response scan failed: "+err.Error(), true); writeErr != nil {
+				return foundInjection, writeErr
+			}
+			continue
 		}
 		if verdict.Error != "" && verdict.Action == config.ActionBlock {
-			if err := blockScanError(verdict.Error); err != nil {
+			if err := blockScanError(verdict.Error, false); err != nil {
 				return foundInjection, err
 			}
 			continue
@@ -894,8 +1504,17 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 			// was detected for this message - a near-miss signal and a clean
 			// decay on the same message would incorrectly counteract each other.
 			if !opts.toolContractDiscovery && !toolPoisonDetected && !toolAcknowledged {
+				recoveryAssessment := verdict.Assessment
+				if isToolsList {
+					recoveryAssessment = toolsListRecoveryAssessment(recoveryAssessment, toolResult)
+				}
+				// A tool list, or any other answer to a request for one, earns
+				// credit only when wording rules read all of it.
+				if !recoveryAssessment.IsBenign() && (isToolsList || trackedToolList || isToolsListResponse(line)) {
+					recoveryAssessment = scanner.InjectionAssessment{Checker: recoveryAssessment.Checker, Status: scanner.AssessmentNotAssessed}
+				}
 				recordCleanSession(rec, adaptiveCfg, true, adaptiveRecoveryContextWithWarnContext(adaptiveRecoveryContext{
-					assessment: verdict.Assessment,
+					assessment: recoveryAssessment,
 					sessionKey: opts.adaptiveSessionKey(),
 					reason:     adaptiveRecoveryClean,
 					requestID:  canonicalID(verdict.ID),
@@ -904,6 +1523,7 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 				}, opts.warnContext()))
 			}
 			if err := reserveToolInventory(); err != nil {
+				refuseToolList(toolResult.Matches, nil)
 				resolveToolInventory(config.ActionBlock)
 				foundInjection = true
 				if writeErr := blockToolInventoryCapacity(writer, logW, opts, lineNum, toolResult.RPCID, emitTrackedOutcome); writeErr != nil {
@@ -911,19 +1531,54 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 				}
 				continue
 			}
-			if err := writer.WriteMessage(line); err != nil {
+			// Record exposure before delivery, as the finding branches below
+			// do. Once the line is written, the client can send a dependent
+			// call on another goroutine, and that call's taint check must
+			// already see this response. A failed write leaves the session
+			// marked as exposed, which errs toward asking.
+			observeMCPResponseFindings(taintOpts, toolTaintFindingKinds(toolResult, toolPoisonDetected, toolAcknowledged))
+			if reply, ok := writer.(*mcpV3ReplyWriter); ok && cardDelivery != nil {
+				reply.card, cardDelivery = cardDelivery, nil
+			}
+			var confirmDefinitions func()
+			recoverToolDefinitions = toolRecovery.HasRefusals && toolListing.CanRecover() && isToolsList &&
+				toolResult.Clean && !toolAcknowledged && !isWithheldV3Reply(writer)
+			if recoverToolDefinitions {
+				complete := trackedOutcome.firstToolListPage && toolListing.CompletePage && !toolHeadersFiltered
+				confirmDefinitions = func() { toolRecovery.Confirm(toolResult.ToolDefs, toolResult.ToolNames, complete) }
+				if opts.bufferedDefinitionRecovery != nil {
+					opts.bufferedDefinitionRecovery(confirmDefinitions)
+					confirmDefinitions = nil
+				}
+			}
+			writeErr := writeMCPMessageBefore(writer, line, confirmDefinitions)
+			if cardDelivery != nil {
+				ctx := opts.warnContext()
+				switch {
+				case writeErr == nil && opts.bufferedCardDelivery != nil:
+					opts.bufferedCardDelivery(cardDelivery)
+				case opts.listenerOwnsResponseOutcome:
+					logMCPV3Error(logW, cardDelivery.SettleOnExit(ctx))
+				case isWithheldV3Reply(writer):
+					logMCPV3Error(logW, cardDelivery.Refuse(ctx))
+				default:
+					logMCPV3Error(logW, confirmMCPV3Effect(ctx, cardDelivery, writeErr == nil))
+				}
+				cardDelivery = nil
+			}
+			if writeErr != nil {
 				releaseToolInventory()
-				return foundInjection, fmt.Errorf("writing line: %w", err)
+				return foundInjection, fmt.Errorf("writing line: %w", writeErr)
 			}
 			commitToolInventory()
 			emitTrackedOutcome(mcpResponseStatus(line), "complete", line)
-			observeMCPResponseFindings(taintOpts, toolTaintFindingKinds(toolResult, toolPoisonDetected, toolAcknowledged))
 			continue
 		}
 
 		// Parse error: always fail-closed regardless of action setting.
 		// Unparseable responses could hide injection in malformed content.
 		if verdict.Error != "" {
+			refuseToolList(nil, nil)
 			detected, resp, err := writeUnparseableResponse(unparseableResponseOptions{frame: frame, detail: verdict.Error, lineNum: lineNum, sc: sc, writer: writer, logW: logW, opts: opts})
 			foundInjection = foundInjection || detected
 			if err != nil {
@@ -947,7 +1602,13 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 		for _, match := range verdict.DLPMatches {
 			names = append(names, match.PatternName)
 		}
-		patterns := strings.Join(names, ", ")
+		patterns := responseLogPatternNames(names)
+		views := strings.Join(scanner.TextDLPMatchViews(verdict.DLPMatches), ",")
+		kinds := ResponseTaintFindingKinds(verdict)
+		if scanner.HasInspectionLimit(verdict.DLPMatches) {
+			kinds = session.MergeFindingKinds(kinds, []session.HostileFindingKind{session.FindingInspectionIncomplete})
+		}
+		label := responseFindingLabel(verdict)
 		trustClass := responseScanTrustClass(respScanOpts)
 		serverName := opts.ServerName
 		if serverName == "" {
@@ -961,8 +1622,8 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 		}
 		escalationDriven := action != originalAction
 
-		_, _ = fmt.Fprintf(logW, "pipelock: line %d: %s (%s), server=%s trust=%s action=%s\n",
-			lineNum, responseFindingLabel(verdict), patterns, serverName, trustClass, action)
+		_, _ = fmt.Fprintf(logW, "pipelock: line %d: %s (server=%s kinds=%s patterns=%q views=%s trust=%s action=%s)\n",
+			lineNum, label, serverName, strings.Join(taintFindingLabels(kinds), ","), patterns, firstNonEmpty(views, "none"), trustClass, action)
 
 		effectiveAction := action
 		var outbound []byte
@@ -975,62 +1636,19 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 			if escalationDriven {
 				outbound = blockSessionDenyResponse(verdict.ID, mcpAdaptiveBlockMessage(rec, adaptiveCfg, "mcp_response_scan", logW))
 			} else {
-				outbound = blockResponseReason(verdict.ID, responseFindingBlockReason(verdict, serverName, firstNonEmptyPattern(names), trustClass))
+				outbound = blockResponseForFinding(verdict)
 			}
 		case config.ActionAsk:
-			if approver == nil {
-				_, _ = fmt.Fprintf(logW, "pipelock: line %d: no HITL approver configured, blocking\n", lineNum)
-				effectiveAction = config.ActionBlock
-				outbound = blockResponseForFinding(verdict)
-				writeContext = "writing block response"
-			} else {
-				preview := ""
-				if len(verdict.Matches) > 0 {
-					preview = verdict.Matches[0].MatchText
-				}
-				d := approver.Ask(&hitl.Request{
-					URL:      "mcp-response",
-					Reason:   fmt.Sprintf("%s: %s", responseFindingLabel(verdict), strings.Join(names, ", ")),
-					Patterns: names,
-					Preview:  preview,
-				})
-				switch d {
-				case hitl.DecisionAllow:
-					_, _ = fmt.Fprintf(logW, "pipelock: line %d: operator allowed\n", lineNum)
-					effectiveAction = config.ActionAllow
-					outbound = line
-					writeContext = "writing line"
-					observeMCPResponseFindings(taintOpts, session.MergeFindingKinds(ResponseTaintFindingKinds(verdict), toolTaintFindingKinds(toolResult, toolPoisonDetected, toolAcknowledged)))
-				case hitl.DecisionStrip:
-					_, _ = fmt.Fprintf(logW, "pipelock: line %d: operator chose strip\n", lineNum)
-					if len(verdict.DLPMatches) > 0 && !scanner.OnlyInformational(verdict.DLPMatches) {
-						// The injection stripper has no lossless DLP rewrite for arbitrary
-						// JSON-RPC result shapes. Never forward an unredacted credential.
-						effectiveAction = config.ActionBlock
-						outbound = blockResponseReason(verdict.ID, "inbound DLP finding cannot be safely stripped")
-						writeContext = "writing block response"
-					} else {
-						actualAction, msg := stripOrBlockMessageWithOptions(line, sc, logW, verdict.ID, opts.warnContext(), respScanOpts)
-						effectiveAction = actualAction
-						outbound = msg
-						writeContext = "writing strip/block response"
-						if actualAction == config.ActionStrip {
-							observeMCPResponseFindings(taintOpts, session.MergeFindingKinds(ResponseTaintFindingKinds(verdict), toolTaintFindingKinds(toolResult, toolPoisonDetected, toolAcknowledged)))
-						}
-					}
-				default: // DecisionBlock
-					_, _ = fmt.Fprintf(logW, "pipelock: line %d: operator blocked\n", lineNum)
-					effectiveAction = config.ActionBlock
-					outbound = blockResponseForFinding(verdict)
-					writeContext = "writing block response"
-				}
-			}
+			_, _ = fmt.Fprintf(logW, "pipelock: line %d: legacy ask action retired, blocking\n", lineNum)
+			effectiveAction = config.ActionBlock
+			outbound = blockResponseForFinding(verdict)
+			writeContext = "writing block response"
 		case config.ActionStrip:
 			if len(verdict.DLPMatches) > 0 && !scanner.OnlyInformational(verdict.DLPMatches) {
 				// The injection stripper has no lossless DLP rewrite for arbitrary
 				// JSON-RPC result shapes. Never forward an unredacted credential.
 				effectiveAction = config.ActionBlock
-				outbound = blockResponseReason(verdict.ID, "inbound DLP finding cannot be safely stripped")
+				outbound = blockResponseReason(verdict.ID, "inbound DLP finding cannot be safely stripped"+refusedRuleNames(verdict.DLPMatches))
 				writeContext = "writing block response"
 			} else {
 				actualAction, msg := stripOrBlockMessageWithOptions(line, sc, logW, verdict.ID, opts.warnContext(), respScanOpts)
@@ -1071,15 +1689,18 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 		if !originalReceiptOpts.ShardSelected && opts.ReceiptGroup != nil && opts.ReceiptGroup.Shards != nil {
 			originalReceiptOpts = opts.ReceiptGroup.Shards.Admit(originalReceiptOpts)
 		}
+		if effectiveAction == config.ActionBlock {
+			refuseToolList(toolResult.Matches, nil)
+		}
 		_, emitErr := opts.emitReceiptDecision(MCPDecision{
 			Receipt:        originalReceiptOpts,
-			RequireReceipt: opts.requireReceipts() && effectiveAction != config.ActionBlock,
+			RequireReceipt: opts.legacyReceiptsRequired() && effectiveAction != config.ActionBlock,
 		})
 		receiptFailureBlock := false
 		originalReceiptPersisted := emitErr != nil && errors.Is(emitErr, errMCPV2ReceiptEmit)
 		if emitErr != nil {
-			logReceiptEmitFailure(logW, emitErr, opts.requireReceipts(), effectiveAction)
-			if opts.requireReceipts() {
+			logReceiptEmitFailure(logW, emitErr, opts.legacyReceiptsRequired(), effectiveAction)
+			if opts.legacyReceiptsRequired() {
 				if effectiveAction != config.ActionBlock {
 					outbound = blockResponseReason(verdict.ID, "receipt emission failed")
 					effectiveAction = config.ActionBlock
@@ -1096,8 +1717,7 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 					Pattern:   "mcp_response_scan receipt emission failed",
 					Severity:  config.SeverityHigh,
 				})
-				replacementOpts.ShardIndex = originalReceiptOpts.ShardIndex
-				replacementOpts.ShardSelected = originalReceiptOpts.ShardSelected
+				replacementOpts = replacementOpts.InheritAdmission(originalReceiptOpts)
 				if originalReceiptPersisted {
 					replacementOpts.ParentActionID = originalActionID
 				}
@@ -1114,6 +1734,7 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 		}
 		if effectiveAction == config.ActionWarn || effectiveAction == config.ActionAllow {
 			if err := reserveToolInventory(); err != nil {
+				refuseToolList(toolResult.Matches, nil)
 				resolveToolInventory(config.ActionBlock)
 				if writeErr := blockToolInventoryCapacity(writer, logW, opts, lineNum, toolResult.RPCID, emitTrackedOutcome); writeErr != nil {
 					return foundInjection, writeErr
@@ -1128,10 +1749,25 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 				if receiptFailureBlock {
 					denialAudit = mcpOperationalBlockAudit(scanner.AuditReceiptEmission, "mcp_response", mcpReceiptEmissionReason)
 				} else {
-					denialAudit = mcpResponseContentDenialAudit(pattern)
+					reason := label
+					hint := responseFindingRemediation(verdict)
+					if escalationDriven {
+						reason = "adaptive enforcement blocked the MCP response after " + label
+						hint = "Inspect the session's adaptive enforcement state and the MCP response findings."
+					}
+					denialAudit = mcpResponseContentDenialAudit(reason)
+					denialAudit.detail = audit.BlockDetail{Patterns: patterns, MatchView: views, RemediationHint: hint}
 				}
 			case config.ActionStrip, config.ActionWarn:
-				opts.AuditLogger.LogResponseScan(ctx, effectiveAction, len(names), names, nil)
+				opts.AuditLogger.LogMCPResponseScan(
+					ctx.WithScanRoute(opts.Transport, opts.ServerName, ""), effectiveAction, audit.MCPResponseScanDetail{
+						MatchCount: len(names),
+						Wording:    slices.Contains(ResponseTaintFindingKinds(verdict), session.FindingWording),
+						Patterns:   patterns,
+						Reason:     label,
+						MatchView:  views,
+					},
+				)
 			}
 		}
 		if err := writeMCPResponseDisposition(opts, denialAudit, writer, outbound, effectiveAction == config.ActionBlock); err != nil {
@@ -1144,11 +1780,10 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 		}
 		emitTrackedOutcome(mcpResponseStatus(outbound), "mcp_response_scan", outbound)
 
-		// Signal recording: informational card warnings do not affect the score.
-		// Injection, inbound DLP, and strip findings in this response are
-		// upstream content. They keep the verdict above and record only the
-		// zero-point observation, on every transport that shares this scorer.
-		if adaptiveCfg != nil && adaptiveCfg.Enabled && !numberOnlyDecision {
+		// Upstream findings add no points. Use the final delivery verdict to
+		// distinguish a warning from a refusal or mitigation. Informational
+		// warnings need no signal, unless a failed receipt refused the response.
+		if adaptiveCfg != nil && adaptiveCfg.Enabled && (!numberOnlyDecision || receiptFailureBlock) {
 			ep := decide.EscalationParams{
 				Threshold:     adaptiveCfg.EscalationThreshold,
 				Logger:        opts.AuditLogger,
@@ -1159,7 +1794,14 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 				DenialReason:  firstNonEmpty(pattern, "mcp_response_scan"),
 				PolicyHash:    opts.receiptPolicyHash(),
 			}
-			recordMCPAdaptiveSignal(opts, rec, upstreamContentSignal(), ep)
+			sig := session.SignalZeroPointEnforcement
+			switch {
+			case effectiveAction == config.ActionWarn || effectiveAction == config.ActionAllow:
+				sig = session.SignalWarning
+			case !receiptFailureBlock && mcpResponseIsWordingOnly(verdict) && !toolResult.HasNonWordingFinding():
+				sig = session.WordingRefusalSignal()
+			}
+			recordMCPAdaptiveSignal(opts, rec, sig, ep)
 		}
 
 		// Capture: record response injection verdict.
@@ -1199,8 +1841,10 @@ func writeUnparseableResponse(o unparseableResponseOptions) (bool, []byte, error
 	frame, detail, lineNum, sc, writer, logW, opts := o.frame, o.detail, o.lineNum, o.sc, o.writer, o.logW, o.opts
 	denialAudit := mcpResponseInspectionBlockAudit("MCP response is unparseable")
 	_, _ = fmt.Fprintf(logW, "pipelock: line %d: %s\n", lineNum, detail)
-	rawResult := sc.ScanResponse(opts.warnContext(), string(frame.Raw))
-	if !rawResult.Clean {
+	scanCtx := opts.warnContext()
+	rawResult := sc.ScanResponse(scanCtx, string(frame.Raw))
+	foundInjection := !rawResult.Clean
+	if foundInjection {
 		_, _ = fmt.Fprintf(logW, "pipelock: line %d: injection in non-JSON content (%s)\n", lineNum, strings.Join(matchNames(rawResult.Matches), ", "))
 	}
 	_, _ = fmt.Fprintf(logW, "pipelock: line %d: blocking unparseable response\n", lineNum)
@@ -1213,9 +1857,9 @@ func writeUnparseableResponse(o unparseableResponseOptions) (bool, []byte, error
 	}
 	resp := blockResponseReason(id, "upstream response is not parseable JSON-RPC")
 	if err := writeMCPDenial(opts, denialAudit, writer, resp); err != nil {
-		return !rawResult.Clean, resp, fmt.Errorf("writing block response: %w", err)
+		return foundInjection, resp, fmt.Errorf("writing block response: %w", err)
 	}
-	return !rawResult.Clean, resp, nil
+	return foundInjection, resp, nil
 }
 
 // rejectResponseKeys writes diagnostics without consuming correlation or running
@@ -1236,7 +1880,7 @@ func rejectResponseKeys(frame MCPFrame, lineNum int, sc *scanner.Scanner, writer
 		verdict := responseKeyErrorVerdict(frame.Raw, frame.KeyValidationErr)
 		return writeUnparseableResponse(unparseableResponseOptions{frame: frame, detail: verdict.Error, lineNum: lineNum, sc: sc, writer: writer, logW: logW, opts: opts})
 	}
-	_, _ = fmt.Fprintf(logW, "pipelock: line %d: invalid or ambiguous JSON before tool processing: %v\n", lineNum, frame.KeyValidationErr)
+	_, _ = fmt.Fprintf(logW, "pipelock: line %d: invalid or ambiguous JSON before tool processing: %s\n", lineNum, messageParseRefusalReason(frame.KeyValidationErr))
 	denialAudit = mcpResponseInspectionBlockAudit("MCP response has ambiguous protocol keys")
 	id := recoverTopLevelJSONRPCID(frame.Raw)
 	reason := "upstream response is not unambiguous JSON"
@@ -1250,25 +1894,66 @@ func rejectResponseKeys(frame MCPFrame, lineNum int, sc *scanner.Scanner, writer
 	return true, resp, nil
 }
 
-// emitRejectedResponseOutcome preserves receipt evidence using only metadata
-// from an admitted request. Ambiguous IDs cannot attribute an outcome, and the
-// rejected response never consumes the outstanding request or admits its state.
-// A tracker reservation bounds rejection receipts to one per pending request.
-func emitRejectedResponseOutcome(raw, outbound []byte, logW io.Writer, tracker *RequestTracker, opts MCPProxyOpts) {
+// A recoverable ID can address a key-validation diagnostic without
+// correlating the rejected envelope to a request or consuming its send.
+func postResponseDiagnosticID(frame MCPFrame) json.RawMessage {
+	if frame.KeyValidationErr != nil {
+		return recoverTopLevelJSONRPCID(frame.Raw)
+	}
+	return frame.ID
+}
+
+// attributableMCPResponseID accepts only unambiguous reply IDs. Neither
+// a server request nor a reply with duplicate or aliased IDs owns a receipt.
+func attributableMCPResponseID(raw []byte) json.RawMessage {
 	if !isResponse(raw) {
-		return
+		return nil
 	}
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &fields); err != nil || fields == nil {
-		return
+		return nil
 	}
 	if _, duplicate := jsonscan.TopLevelDuplicateKeys(raw)["id"]; duplicate || jsonscan.HasKeyAlias(fields, "id") {
-		return
+		return nil
 	}
 	if _, request := fields["method"]; request || jsonscan.HasKeyAlias(fields, "method") {
-		return
+		return nil
 	}
-	outcome, ok := tracker.claimRejectedOutcome(fields["id"])
+	return fields["id"]
+}
+
+func dropEarlyMCPResponse(opts MCPProxyOpts, descriptor mcpDenialAudit, base transport.MessageWriter, frame MCPFrame, logW io.Writer) {
+	dropMCPDenial(opts, descriptor, "response")
+	// The buffered listener records its refusal when it commits the HTTP response.
+	if opts.receiptEffects.enabled && opts.responseDropped == nil {
+		reply := earlyMCPV3ResponseWriter(opts, base, frame, logW, false)
+		logMCPV3Error(logW, reply.writeDeniedMessage(nil))
+	}
+}
+
+func earlyMCPV3ResponseWriter(opts MCPProxyOpts, base transport.MessageWriter, frame MCPFrame, logW io.Writer, correlated bool) *mcpV3ReplyWriter {
+	if stream, ok := base.(*mcpV3NetworkStreamWriter); ok {
+		return stream.messageWriter(frame.Raw, frame, correlated)
+	}
+	if correlated {
+		if x := opts.takeV3Send(frame.ID); x != nil {
+			logMCPV3Error(logW, confirmMCPV3Effect(opts.warnContext(), x.token, true))
+			return &mcpV3ReplyWriter{base: base, opts: opts, log: logW, request: x.request}
+		}
+	}
+	request := receipt.EmitOpts{
+		RequestID: canonicalID(frame.ID), Method: frame.Method,
+		Target: firstNonEmpty(frame.Method, "mcp://event"), Transport: opts.Transport,
+	}
+	return &mcpV3ReplyWriter{base: base, opts: opts, log: logW, request: request}
+}
+
+func emitRejectedResponseOutcome(raw, outbound []byte, logW io.Writer, tracker *RequestTracker, opts MCPProxyOpts) {
+	var expected *requestRegistration
+	if opts.v3POST != nil {
+		expected = opts.v3POST.registration
+	}
+	outcome, ok := tracker.claimRejectedOutcome(attributableMCPResponseID(raw), expected)
 	if !ok {
 		return
 	}
@@ -1276,16 +1961,85 @@ func emitRejectedResponseOutcome(raw, outbound []byte, logW io.Writer, tracker *
 	if opts.warnContext().Err() != nil {
 		reason = "response_scan_error"
 	}
-	emitMCPOutcomeReceipt(opts.receiptEmitter(), opts.v2ReceiptEmitter(), opts.ReceiptGroup, logW, outcome.Receipt, "error", int64(len(outbound)), reason, opts.requireReceipts())
+	outcome.recordResponseOutcome(logW, opts, "error", int64(len(outbound)), reason)
 }
 
-func toolScanHasDrift(result tools.ToolScanResult) bool {
-	for _, match := range result.Matches {
-		if match.DriftDetected {
-			return true
+// toolListDiagnostic selects the same primary cause for the denial and
+// receipt. A reset cannot resolve a separate scan rejection in the list.
+func toolListDiagnostic(matches []tools.ToolScanMatch) (reason, pattern string, reset bool) {
+	var drift, added, repeat, fresh, independent bool
+	var freshPattern, addedPattern, repeatPattern string
+	for _, m := range matches {
+		signal := ""
+		if len(m.ToolPoison) != 0 {
+			signal = m.ToolPoison[0]
+		} else if len(m.Injection) != 0 {
+			signal = m.Injection[0].PatternName
+		}
+		independent = independent || len(m.ToolPoison) > 0 || len(m.Injection) > 0
+		switch m.DefinitionReason() {
+		case tools.ReasonRepeatRejection:
+			repeat = true
+			if repeatPattern == "" {
+				repeatPattern = signal
+			}
+		case tools.ReasonDefinitionDrift:
+			drift = true
+		case tools.ReasonNewTool:
+			added = true
+			if addedPattern == "" {
+				addedPattern = signal
+			}
+		default:
+			fresh = true
+			if freshPattern == "" {
+				freshPattern = signal
+			}
 		}
 	}
-	return false
+	switch {
+	case fresh:
+		return "", freshPattern, false
+	case drift:
+		return tools.ReasonDefinitionDrift, "tool_definition_drift", !repeat && !independent
+	case added:
+		if addedPattern != "" {
+			return tools.ReasonNewTool, addedPattern, false
+		}
+		return tools.ReasonNewTool, "tool_new_withheld", !repeat && !independent
+	case repeat:
+		if repeatPattern == "" {
+			repeatPattern = "tool_repeat_rejection"
+		}
+		return tools.ReasonRepeatRejection, repeatPattern, false
+	default:
+		return "", "", false
+	}
+}
+
+func toolDefinitionReason(result tools.ToolScanResult, remediation string) string {
+	reason, _, reset := toolListDiagnostic(result.Matches)
+	if reset && remediation != "" {
+		return reason + "; " + remediation
+	}
+	return reason
+}
+
+func toolReceiptPattern(result tools.ToolScanResult) string {
+	if result.ResourceLimit != "" {
+		return result.ResourceLimit
+	}
+	_, pattern, _ := toolListDiagnostic(result.Matches)
+	if pattern != "" {
+		return pattern
+	}
+	pattern = "tool_poisoning"
+	for _, o := range result.Observations {
+		if o.CredentialAck == tools.CredentialAckAcknowledged && len(o.ToolPoison) > 0 {
+			pattern = o.ToolPoison[0]
+		}
+	}
+	return pattern
 }
 
 func emitMCPToolScanReceipt(
@@ -1300,30 +2054,7 @@ func emitMCPToolScanReceipt(
 		serverName = "unknown.invalid"
 	}
 	requestID := canonicalID(result.RPCID)
-	pattern := "tool_poisoning"
-	if result.ResourceLimit != "" {
-		pattern = result.ResourceLimit
-	} else {
-		for _, o := range result.Observations {
-			if o.CredentialAck == tools.CredentialAckAcknowledged && len(o.ToolPoison) > 0 {
-				pattern = o.ToolPoison[0]
-			}
-		}
-		for _, match := range result.Matches {
-			if len(match.ToolPoison) > 0 {
-				pattern = match.ToolPoison[0]
-				break
-			}
-			if match.DriftDetected {
-				pattern = "tool_definition_drift"
-				break
-			}
-			if len(match.Injection) > 0 {
-				pattern = match.Injection[0].PatternName
-				break
-			}
-		}
-	}
+	pattern := toolReceiptPattern(result)
 	_, err := opts.emitReceiptDecision(MCPDecision{
 		Receipt: opts.withReceiptPolicyHash(withMCPResponseShard(selected, receipt.EmitOpts{
 			ActionID:  receipt.NewActionID(),
@@ -1336,10 +2067,10 @@ func emitMCPToolScanReceipt(
 			Pattern:   pattern,
 			Severity:  config.SeverityHigh,
 		})),
-		RequireReceipt: opts.requireReceipts() && verdict != config.ActionBlock,
+		RequireReceipt: opts.legacyReceiptsRequired() && verdict != config.ActionBlock,
 	})
 	if err != nil {
-		logReceiptEmitFailure(logW, err, opts.requireReceipts(), verdict)
+		logReceiptEmitFailure(logW, err, opts.legacyReceiptsRequired(), verdict)
 	}
 	return err
 }
@@ -1425,36 +2156,102 @@ func blockResponse(id json.RawMessage) []byte {
 }
 
 func responseFindingLabel(verdict jsonrpc.ScanVerdict) string {
-	if len(verdict.DLPMatches) == 0 {
-		return "prompt injection detected"
-	}
-	if len(verdict.Matches) == 0 {
+	switch {
+	case scanner.HasInspectionLimit(verdict.DLPMatches):
+		return "MCP response inspection incomplete"
+	case scanner.HasEnforcingMatch(verdict.DLPMatches) && len(verdict.Matches) > 0:
+		if len(verdict.TaintFindingKinds) == 0 {
+			return "prompt injection and inbound DLP detected"
+		}
+		return "inbound DLP and other MCP response findings detected"
+	case scanner.HasEnforcingMatch(verdict.DLPMatches) || len(verdict.Matches) == 0 && len(verdict.DLPMatches) > 0:
 		return "inbound DLP detected"
+	case len(verdict.TaintFindingKinds) == 0 || session.OnlyWordingFindings(ResponseTaintFindingKinds(verdict)):
+		return "prompt injection detected"
+	default:
+		return "MCP response security finding"
 	}
-	return "prompt injection and inbound DLP detected"
-}
-
-func responseFindingBlockReason(verdict jsonrpc.ScanVerdict, serverName, pattern, trustClass string) string {
-	if len(verdict.DLPMatches) > 0 {
-		return fmt.Sprintf("MCP response security finding (server=%s pattern=%s trust=%s)", serverName, pattern, trustClass)
-	}
-	return fmt.Sprintf("prompt injection detected in MCP response (server=%s pattern=%s trust=%s)", serverName, pattern, trustClass)
 }
 
 func blockResponseForFinding(verdict jsonrpc.ScanVerdict) []byte {
-	if len(verdict.DLPMatches) > 0 {
+	switch {
+	case scanner.HasInspectionLimit(verdict.DLPMatches):
+		return blockResponseReason(verdict.ID, "MCP response inspection incomplete")
+	case scanner.HasEnforcingMatch(verdict.DLPMatches):
+		return blockResponseReason(verdict.ID, "inbound DLP detected in MCP response"+refusedRuleNames(verdict.DLPMatches))
+	case len(verdict.TaintFindingKinds) == 0 || session.OnlyWordingFindings(ResponseTaintFindingKinds(verdict)):
+		return blockResponse(verdict.ID)
+	default:
 		return blockResponseReason(verdict.ID, "MCP response security finding")
 	}
-	return blockResponse(verdict.ID)
 }
 
-func firstNonEmptyPattern(names []string) string {
-	for _, name := range names {
-		if name != "" {
-			return name
+// refusedRuleNames tells the agent which rules refused a result and what it can
+// do about it, never what matched. Only names Pipelock ships are shown: a rule
+// from a config or bundle can hold any text, and a canary's label is private.
+func refusedRuleNames(matches []scanner.TextDLPMatch) string {
+	const maxNames = 3
+	var names []string
+	for _, m := range matches {
+		name := m.PatternName
+		if !config.IsShippedDLPPatternName(name) {
+			name = "a rule named in Pipelock's log"
+		}
+		if !m.IsInformational() && !slices.Contains(names, name) {
+			names = append(names, name)
 		}
 	}
-	return "unknown"
+	if len(names) == 0 {
+		return ""
+	}
+	more := ""
+	if n := len(names) - maxNames; n > 0 {
+		more, names = fmt.Sprintf(" and %d more", n), names[:maxNames]
+	}
+	return fmt.Sprintf(": matched %s%s. The whole result was withheld. If you don't need that value, ask the tool for a smaller part or a filtered list", strings.Join(names, ", "), more)
+}
+
+func responseFindingRemediation(verdict jsonrpc.ScanVerdict) string {
+	switch {
+	case scanner.HasInspectionLimit(verdict.DLPMatches):
+		return "MCP response inspection did not complete. Simplify the upstream response and use pipelock explain mcp-response to inspect it."
+	case scanner.HasEnforcingMatch(verdict.DLPMatches):
+		return "Inbound MCP DLP has no operator suppression. Remove sensitive data at the source or use pipelock explain mcp-response to diagnose the match."
+	case len(verdict.TaintFindingKinds) > 0 && !session.OnlyWordingFindings(ResponseTaintFindingKinds(verdict)):
+		return "Use pipelock explain mcp-response with the matching request context to inspect this finding."
+	default:
+		return "For wording findings, use prompt_injection_detection (action: warn or enabled: false). Run pipelock explain mcp-response for the matched patterns and any per-server controls."
+	}
+}
+
+// responseLogPatternNames deduplicates labels and caps their total size for
+// logs and audit events. Receipts and the approval request use the full list.
+func responseLogPatternNames(names []string) []string {
+	const maxPatternLogBytes = 4096
+	var labels []string
+	seen := make(map[string]struct{})
+	remaining := maxPatternLogBytes
+	omitted := false
+	for _, name := range names {
+		if name == "" {
+			continue
+		}
+		if _, ok := seen[name]; ok {
+			continue
+		}
+		if len(name)+1 > remaining {
+			omitted = true
+			continue
+		}
+		remaining -= len(name) + 1
+		seen[name] = struct{}{}
+		labels = append(labels, name)
+	}
+	sort.Strings(labels)
+	if omitted {
+		labels = append(labels, "…")
+	}
+	return labels
 }
 
 func mcpResponseStatus(line []byte) string {
@@ -1808,28 +2605,32 @@ func RunProxy(ctx context.Context, clientIn io.Reader, clientOut io.Writer, logW
 
 	// Per-invocation adaptive enforcement recorder. Nil when Store is nil
 	// (adaptive enforcement disabled), so all downstream callers are nil-safe.
-	var rec session.Recorder
-	if opts.Store != nil {
-		invocationKey := session.NextInvocationKey("mcp-stdio")
-		rec = opts.Store.GetOrCreate(invocationKey)
-		if rec == nil {
-			dropMCPDenial(opts, mcpStartupDenialAudit(mcpListenerCapacityDenialAudit()), "startup")
-			return session.ErrCapacity
-		}
-		defer opts.Store.Delete(invocationKey)
+	opts, releaseRecorder, acquireErr := AcquireSandboxRecorder(opts)
+	if acquireErr != nil {
+		return acquireErr
 	}
+	defer releaseRecorder()
+	rec := opts.Rec
 	defer recordMCPBaselineSample(opts, rec)
 
 	// Wrap shared writers in mutex adapters. Multiple goroutines write to
 	// clientOut (blocked request drainer + response scanner) and logW
 	// (input scanner + response scanner + child stderr).
-	safeClientOut := &syncWriter{w: clientOut}
-	safeLogW := &syncWriter{w: logW}
+	safeClientOut := newMCPClientWriter(clientOut, opts)
+	safeLogW := &syncWriter{w: logW, receiptMetrics: opts.Metrics}
+	// The intake gate is armed after session settlement and the other
+	// shutdown defers, immediately before the writers are retired. Arming it
+	// earlier drops refusals and receipt settlement for requests that were
+	// already blocked while this call is still on the stack.
+	inputGate := &retirableReader{r: clientIn}
+	defer retireMCPWriters(safeClientOut, safeLogW)
+	defer safeLogW.flushReceiptFailures()
+	defer func() { inputGate.retire() }()
 
 	// Restrict child process environment to safe variables only.
 	// Prevents leaking secrets from the proxy's environment to the MCP server.
 	// Extra env vars from --env flags are appended (user explicitly opted in).
-	cmd.Env = mergeChildEnv(safeEnv(), extraEnv)
+	cmd.Env = buildChildEnv(safeEnv(), extraEnv, opts.LaunchEnvironment)
 
 	serverIn, err := cmd.StdinPipe()
 	if err != nil {
@@ -2010,6 +2811,17 @@ func RunProxy(ctx context.Context, clientIn io.Reader, clientOut io.Writer, logW
 	sessionExit := &sessionExitState{}
 	sessionCtx, sessionStop := context.WithCancel(ctx)
 	defer sessionStop()
+	defer opts.closeNativeInputOnStop(clientIn)()
+	defer opts.nativeCapacity().OnStopAfter(opts.shutdownGrace(), func() {
+		interruptNativeOutput(clientOut)
+		_ = serverIn.Close()
+		processExit.terminate(func() {
+			terminateProcessGroup(childPgid)
+			_ = killDirectChild()
+		}, killDirectChild)
+		_ = serverOut.Close()
+		_ = serverErr.Close()
+	})()
 	// The parent PID is captured at function entry to narrow the startup
 	// window, but a launcher that dies before that first syscall remains an
 	// inherent PPID-watch limitation. A harness-owned owner pipe or cgroup is
@@ -2112,28 +2924,43 @@ func RunProxy(ctx context.Context, clientIn io.Reader, clientOut io.Writer, logW
 	// response ID validation is active regardless of which input scanning
 	// features are enabled.
 	tracker := NewRequestTracker()
+	opts = opts.withV3Session()
+	defer opts.settleV3Session(ctx, safeLogW)
 
 	// Build per-invocation opts with session-specific recorder and tool baseline.
 	inputOpts := opts
+	inputOpts.ToolCfg = fwdToolCfg
+	inputOpts.ToolCfgFn = nil
 	inputOpts.Rec = rec
 	inputOpts.WarnContext = ctx
+	inputOpts.closeStdioInput = sync.OnceFunc(func() { _ = serverIn.Close() })
 	inputOpts.sessionExit = sessionExit
+	reportReplyFailure, replyFailed := stdioLocalReplyFailure(clientIn, serverIn, serverOut, sessionExit, killDirectChild)
+	inputOpts.onLocalV3ReplyFailure = reportReplyFailure
 
 	// Forward client input to server stdin (with optional input scanning).
+	//
+	// A goroutine blocked reading clientIn cannot be stopped from here unless
+	// clientIn is an io.Closer. When the drain gives up, that goroutine can
+	// outlive this call. The gate closes as this call leaves: a Read still
+	// blocked underneath the framer comes back as EOF, and any line the framer
+	// already buffered is dropped before it is scanned or answered. Writers
+	// are retired immediately after that, so an in-flight write that already
+	// passed the retirement check is the last one that can reach the caller.
 	inputDone := make(chan struct{})
 	go func() {
 		defer close(inputDone)
-		defer serverIn.Close() //nolint:errcheck // best-effort close on stdin forward
+		defer inputOpts.closeStdioInput()
 		inputCfg := opts.inputCfg()
 		if inputCfg != nil && inputCfg.Enabled {
-			clientReader := transport.NewStdioReader(clientIn)
+			clientReader := newRetirableStdioReader(inputGate)
 			serverWriter := transport.NewStdioWriter(serverIn)
 			ForwardScannedInput(clientReader, serverWriter, safeLogW, inputCfg.Action, inputCfg.OnParseError, blockedCh, bindingCfg, tracker, inputOpts)
 		} else if opts.policyCfg() != nil || bindingCfg != nil || opts.chainMatcher() != nil {
 			// Policy checking, session binding, or chain detection enabled but content scanning disabled.
 			// Route through ForwardScannedInput with pass-through content scanning.
 			// Use onParseError="block" (fail-closed) so malformed JSON can't bypass policy.
-			clientReader := transport.NewStdioReader(clientIn)
+			clientReader := newRetirableStdioReader(inputGate)
 			serverWriter := transport.NewStdioWriter(serverIn)
 			disabledInputOpts := inputOpts
 			disabledInputOpts.stdioInputScanDisabled = true
@@ -2142,7 +2969,7 @@ func RunProxy(ctx context.Context, clientIn io.Reader, clientOut io.Writer, logW
 			// No content scanning, but still route through ForwardScannedInput
 			// so request IDs are tracked for confused deputy protection.
 			// ActionWarn = pass-through, ActionBlock on parse error = fail-closed.
-			clientReader := transport.NewStdioReader(clientIn)
+			clientReader := newRetirableStdioReader(inputGate)
 			serverWriter := transport.NewStdioWriter(serverIn)
 			noScanOpts := inputOpts
 			noScanOpts.PolicyCfg = nil
@@ -2160,13 +2987,19 @@ func RunProxy(ctx context.Context, clientIn io.Reader, clientOut io.Writer, logW
 	go func() {
 		defer close(blockedDone)
 		for blocked := range blockedCh {
+			if inputGate.closed() {
+				// The call is leaving. Keep pulling so the input goroutine
+				// cannot block on this channel, and do not answer: settlement
+				// has already run.
+				continue
+			}
 			if blocked.IsNotification {
 				// Notifications have no ID - silently drop (no error response per JSON-RPC spec).
 				// Log the block for audit trail - silent drops with zero logging aid attacker reconnaissance.
 				_, _ = fmt.Fprintf(safeLogW, "pipelock: blocked notification (no response sent): %s\n", blocked.LogMessage)
-				continue
 			}
-			if wErr := deliverMCPInputResult(opts, blocked, safeClientOut); wErr != nil {
+			writer := inputOpts.v3SendDenialWriter(safeClientOut, safeLogW, blocked)
+			if wErr := deliverMCPInputResult(opts, blocked, writer); wErr != nil {
 				_, _ = fmt.Fprintf(safeLogW, "pipelock: failed to send block response: %v\n", wErr)
 			}
 		}
@@ -2180,6 +3013,7 @@ func RunProxy(ctx context.Context, clientIn io.Reader, clientOut io.Writer, logW
 	fwdOpts := opts
 	fwdOpts.Rec = rec
 	fwdOpts.WarnContext = ctx
+	fwdOpts.nativeStdio = true
 	// Session teardown closes serverOut to release a descendant holding the
 	// pipe. ForwardScanned must see that ownership marker so os.ErrClosed is a
 	// clean shutdown instead of an upstream scanner error.
@@ -2190,15 +3024,25 @@ func RunProxy(ctx context.Context, clientIn io.Reader, clientOut io.Writer, logW
 		opts.outputForwardStartedForTest()
 	}
 	_, scanErr := ForwardScanned(serverReader, safeClientOut, safeLogW, tracker, fwdOpts)
+	scanErr = stdioReplyFailure(scanErr, replyFailed)
+	if opts.outputForwardDoneForTest != nil {
+		opts.outputForwardDoneForTest()
+	}
 	timedOut := errors.Is(scanErr, transport.ErrResponseTimeout)
+	replyAdmissionFailed := errors.Is(scanErr, errMCPV3ReplyAdmission)
+	downstreamWriteFailed := errors.Is(scanErr, errMCPDownstreamFrameWrite) || errors.Is(scanErr, io.ErrShortWrite)
 
-	// On an upstream response timeout the child is still alive (it accepted a
-	// request and never replied). Stop request intake before emitting pending
-	// timeout responses below, then terminate the child so cmd.Wait() returns
-	// instead of blocking forever on the hung process. The pgid teardown after
-	// Wait() then reaps any descendants.
-	if timedOut && cmd.Process != nil {
-		_, _ = fmt.Fprintf(safeLogW, "pipelock: terminating MCP subprocess after upstream response timeout\n")
+	// The child may still be waiting for input when forwarding stops after a
+	// response timeout, a reply receipt failure, or a short frame write. Close input and terminate
+	// the child before waiting. The post-Wait teardown reaps descendants.
+	if (timedOut || replyAdmissionFailed || downstreamWriteFailed) && cmd.Process != nil {
+		reason := "upstream response timeout"
+		if replyAdmissionFailed {
+			reason = "reply receipt admission failure"
+		} else if downstreamWriteFailed {
+			reason = "downstream frame write failure"
+		}
+		logAsync(safeLogW, "pipelock: terminating MCP subprocess after %s\n", reason)
 		if c, ok := clientIn.(io.Closer); ok {
 			_ = c.Close()
 		}
@@ -2258,47 +3102,77 @@ func RunProxy(ctx context.Context, clientIn io.Reader, clientOut io.Writer, logW
 		logAsync(safeLogW, "pipelock: timed out draining MCP subprocess stderr after child exit\n")
 	}
 
-	if timedOut {
-		// Closing a closable clientIn above wakes the usual CLI/pipe readers.
-		// If a custom Reader cannot be interrupted, do not let a request that
-		// already failed closed wedge shutdown forever.
-		drainCtx, drainCancel := context.WithTimeout(ctx, 5*time.Second)
+	reason := "upstream_closed"
+	// timeoutDrainFailed marks a response timeout whose input drain gave up.
+	// The pending timeout replies are written after the drain, so the client
+	// output cannot be interrupted until they are out.
+	timeoutDrainFailed := false
+	switch {
+	case timedOut:
+		reason = "response_timeout"
+		// A closable clientIn was closed above, which wakes the usual CLI and
+		// pipe readers. If a custom Reader cannot be interrupted, do not let a
+		// request that already failed closed wedge shutdown forever.
+		drainCtx, drainCancel := context.WithTimeout(ctx, opts.inputDrainGrace())
 		defer drainCancel()
-		done := make(chan struct{})
-		go func() {
-			<-inputDone
-			<-blockedDone
-			close(done)
-		}()
-		select {
-		case <-done:
-		case <-drainCtx.Done():
-			_, _ = fmt.Fprintf(safeLogW, "pipelock: timed out waiting for MCP input drain after upstream response timeout\n")
+		if !waitMCPInputDrain(drainCtx, inputDone, blockedDone) {
+			timeoutDrainFailed = true
+			logAsync(safeLogW, "pipelock: timed out waiting for MCP input drain after upstream response timeout\n")
 		}
-		emitPendingTimeoutResponses(safeClientOut, safeLogW, tracker, fwdOpts)
-	} else if sessionExit.inProgress() {
+	case sessionExit.inProgress() || replyAdmissionFailed || downstreamWriteFailed:
+		reason = "session_exit"
+		if downstreamWriteFailed {
+			reason = "downstream_write_failed"
+		}
 		// An arbitrary io.Reader cannot be interrupted by closing the client
 		// side. Once session teardown has killed the server, do not let one
 		// such reader keep the proxy alive indefinitely.
-		select {
-		case <-inputDone:
-			<-blockedDone
-		case <-time.After(sessionGrace):
-			_, _ = fmt.Fprintf(safeLogW, "pipelock: timed out waiting for MCP input drain after session teardown\n")
+		drainCtx, drainCancel := context.WithTimeout(context.WithoutCancel(ctx), sessionGrace)
+		defer drainCancel()
+		if !waitMCPInputDrain(drainCtx, inputDone, blockedDone) {
+			interruptNativeOutput(clientOut)
+			logAsync(safeLogW, "pipelock: timed out waiting for MCP input drain after session teardown\n")
 		}
-		// Name the actual cause. Reusing "upstream_closed" here would attribute
-		// a session teardown to the server having closed the connection, so the
-		// receipt would record the wrong reason for an aborted request.
-		emitPendingIncompleteOutcomes(safeLogW, tracker, fwdOpts, "session_exit")
-	} else {
-		// Wait for stdin goroutine to finish (server exit closes pipe, unblocking scanner).
-		<-inputDone
-
-		// Wait for blocked channel drain to complete.
-		<-blockedDone
-		emitPendingIncompleteOutcomes(safeLogW, tracker, fwdOpts, "upstream_closed")
+	default:
+		// The server exited on its own. Its exit does not end the input
+		// goroutine, which is blocked reading the CLIENT's stdin; a client still
+		// waiting for a reply keeps that open, so an unbounded wait here never
+		// returns. Bound the drain exactly as the sandboxed path does, then
+		// return so the client sees stdout close instead of hanging.
+		drainParent, drainGrace := ctx, opts.inputDrainGrace()
+		if opts.receiptEffects.enabled {
+			drainParent, drainGrace = context.WithoutCancel(ctx), sessionGrace
+		}
+		drainCtx, drainCancel := context.WithTimeout(drainParent, drainGrace)
+		defer drainCancel()
+		if !waitMCPInputDrain(drainCtx, inputDone, blockedDone) {
+			if c, ok := clientIn.(io.Closer); ok {
+				_ = c.Close()
+			}
+			// Release a refusal write still blocked on the client, as the
+			// session-exit branch does, so it cannot outlive RunProxy.
+			interruptNativeOutput(clientOut)
+			logAsync(safeLogW, "pipelock: timed out waiting for MCP input drain after the MCP server exited\n")
+		}
+	}
+	scanErr = stdioReplyFailure(scanErr, replyFailed)
+	switch {
+	case errors.Is(scanErr, transport.ErrResponseTimeout) && timeoutDrainFailed:
+		emitPendingTimeoutResponsesReleasing(clientOut, safeClientOut, safeLogW, tracker, fwdOpts)
+	case errors.Is(scanErr, transport.ErrResponseTimeout):
+		emitPendingTimeoutResponses(safeClientOut, safeLogW, tracker, fwdOpts)
+	default:
+		emitPendingIncompleteOutcomes(safeLogW, tracker, fwdOpts, stdioIncompleteReason(scanErr, reason))
+		if timeoutDrainFailed {
+			// No timeout reply is owed (a local reply failure replaced the
+			// timeout), so release the client output now.
+			interruptNativeOutput(clientOut)
+		}
 	}
 
+	if err := opts.nativeCapacityStopError(); err != nil {
+		return err
+	}
 	if scanErr != nil {
 		return fmt.Errorf("scanning: %w", scanErr)
 	}
@@ -2411,6 +3285,18 @@ func safeEnv() []string {
 		if val, ok := os.LookupEnv(key); ok {
 			env = append(env, key+"="+val)
 		}
+	}
+	return env
+}
+
+// buildChildEnv applies operator --env entries to the safe base, then the
+// Pipelock-owned launch contract. The contract replaces only the keys it sets
+// (and every *_PROXY), so an operator's own CA file survives when Pipelock
+// supplies no interception bundle.
+func buildChildEnv(base, extraEnv []string, launch []launchcontract.Variable) []string {
+	env := mergeChildEnv(base, extraEnv)
+	if len(launch) != 0 {
+		env = launchcontract.Overlay(env, launch)
 	}
 	return env
 }

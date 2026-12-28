@@ -5,11 +5,17 @@ package runtime
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
+	"os"
+	"os/exec"
 	"runtime"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/luckyPipewrench/pipelock/internal/testwait"
 
 	anchorpkg "github.com/luckyPipewrench/pipelock/internal/anchor"
 	"github.com/luckyPipewrench/pipelock/internal/config"
@@ -121,7 +127,24 @@ func TestAutoAnchorStreamingTamperedMiddle(t *testing.T) {
 }
 
 func TestAutoAnchorStreamingMemoryBound(t *testing.T) {
-	// Do not parallelize: GC and heap accounting are process-wide. Measure live
+	// Heap accounting is process-wide, so work left by earlier tests moves the
+	// numbers. Measure in a fresh process that runs only this test.
+	const helperEnv = "PIPELOCK_TEST_AUTO_ANCHOR_MEMORY"
+	if os.Getenv(helperEnv) != "1" {
+		ctx, cancel := context.WithTimeout(t.Context(), testwait.Deadline(2*time.Minute))
+		defer cancel()
+		child := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestAutoAnchorStreamingMemoryBound$", "-test.v") // #nosec G204 G702 -- test re-execs its own binary with fixed arguments
+		child.Env = append(os.Environ(), helperEnv+"=1")
+		output, err := child.CombinedOutput()
+		if err != nil {
+			t.Fatalf("memory measurement: %v\n%s", err, output)
+		}
+		if !bytes.Contains(output, []byte("materialized_peak=")) {
+			t.Fatalf("child process did not measure anything:\n%s", output)
+		}
+		return
+	}
+	// Measure live
 	// heap after GC at fixed intervals, not TotalAlloc (streaming still allocates
 	// transient parsing/signature buffers per receipt). Larger receipt payloads
 	// keep the retained chain above 4 MiB without thousands of signatures. The
@@ -136,11 +159,15 @@ func TestAutoAnchorStreamingMemoryBound(t *testing.T) {
 		emitAutoAnchorReceipt(t, rig.emitter, target)
 	}
 	productionWalk := rig.monitor.walkFn
-	measure := func(walk func(string, string, recorder.SessionHistoryPrefix, func(receipt.Receipt) error) error, prefix uint64) uint64 {
+	measure := func(walk func(string, string, recorder.SessionHistoryPrefix, func(receipt.Receipt) error) error, prefix uint64) (overBefore, overAfter uint64) {
+		// The first GC moves pooled buffers into the sync.Pool victim cache.
+		// Drop them before the baseline so their later release cannot offset
+		// the live bytes retained by the walk.
+		runtime.GC()
 		runtime.GC()
 		var base runtime.MemStats
 		runtime.ReadMemStats(&base)
-		var peak uint64
+		var top uint64
 		count := 0
 		rig.monitor.walkFn = func(dir, sessionID string, bound recorder.SessionHistoryPrefix, consume func(receipt.Receipt) error) error {
 			return walk(dir, sessionID, bound, func(r receipt.Receipt) error {
@@ -149,9 +176,7 @@ func TestAutoAnchorStreamingMemoryBound(t *testing.T) {
 					runtime.GC()
 					var sample runtime.MemStats
 					runtime.ReadMemStats(&sample)
-					if sample.HeapAlloc > base.HeapAlloc {
-						peak = max(peak, sample.HeapAlloc-base.HeapAlloc)
-					}
+					top = max(top, sample.HeapAlloc)
 				}
 				return consume(r)
 			})
@@ -163,11 +188,25 @@ func TestAutoAnchorStreamingMemoryBound(t *testing.T) {
 		if count != size+1 || checkpoint.ReceiptCount != size+1 {
 			t.Fatalf("walked %d receipts, checkpoint count %d", count, checkpoint.ReceiptCount)
 		}
-		return peak
+		runtime.GC()
+		var after runtime.MemStats
+		runtime.ReadMemStats(&after)
+		over := func(baseline uint64) uint64 { return max(top, baseline) - baseline }
+		return over(base.HeapAlloc), over(after.HeapAlloc)
 	}
-	oldPeak := measure(materializedAutoAnchorTestWalk, 0)
-	newPeak := measure(productionWalk, 0)
-	seedPeak := measure(productionWalk, size/2)
+	// Work left by earlier tests can free its memory during a walk and hide
+	// growth against the baseline. Compare the sample with the heap after the
+	// walk as well, for the control and for both streaming walks. The sample
+	// is taken while the walk still holds its receipts, and the later read is
+	// after that walk has returned. Using the later read only on the control
+	// lets a streaming walk that holds the chain until it returns report a
+	// peak of 0 while the control still passes.
+	oldPeak, oldRetained := measure(materializedAutoAnchorTestWalk, 0)
+	oldPeak = max(oldPeak, oldRetained)
+	newPeak, newRetained := measure(productionWalk, 0)
+	newPeak = max(newPeak, newRetained)
+	seedPeak, seedRetained := measure(productionWalk, size/2)
+	seedPeak = max(seedPeak, seedRetained)
 	t.Logf("receipts=%d materialized_peak=%d streaming_peak=%d seed_peak=%d limit=%d bytes", size+1, oldPeak, newPeak, seedPeak, liveHeapLimit)
 	if oldPeak <= liveHeapLimit {
 		t.Fatal("measurement failed to detect materialized chain")

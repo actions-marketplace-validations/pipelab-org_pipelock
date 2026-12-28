@@ -22,6 +22,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/cli/runtimeconfig"
 	"github.com/luckyPipewrench/pipelock/internal/cliutil"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/evidence/receiptinput"
 	"github.com/luckyPipewrench/pipelock/internal/filesentry"
 	"github.com/luckyPipewrench/pipelock/internal/license"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/policy"
@@ -58,6 +59,10 @@ type doctorSummary struct {
 	Info     int `json:"info"`
 }
 
+// resolveInspectionConfig is a seam so tests never read the developer's own
+// saved config.
+var resolveInspectionConfig = cliutil.ResolveConfigForInspection
+
 type doctorReportCheck struct {
 	Name       string `json:"name"`
 	Surface    string `json:"surface"`
@@ -93,9 +98,13 @@ this" report.`,
 		SilenceErrors: true,
 		Args:          cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			cfg, cfgLabel, err := loadTestConfig(configFile)
+			resolved, err := resolveInspectionConfig(configFile)
 			if err != nil {
 				return cliutil.ExitCodeError(2, err)
+			}
+			cfg, cfgLabel, err := loadTestConfig(resolved)
+			if err != nil {
+				return cliutil.ExitCodeError(2, cliutil.DiscoveredConfigError(configFile, resolved, err))
 			}
 			report := buildDoctorReport(cfg, cfgLabel)
 			if startup {
@@ -130,7 +139,7 @@ this" report.`,
 		},
 	}
 
-	cmd.Flags().StringVarP(&configFile, "config", "c", "", "config file (default: built-in defaults)")
+	cmd.Flags().StringVarP(&configFile, "config", "c", "", "config file (default: the saved config, else built-in defaults)")
 	cmd.Flags().BoolVar(&jsonOutput, "json", false, "output report as JSON")
 	cmd.Flags().BoolVar(&noColor, "no-color", false, "disable color output")
 	cmd.Flags().BoolVar(&checkPorts, "check-ports", false, "report which process holds each configured listener port (Linux /proc; run as root for cross-user visibility)")
@@ -151,6 +160,7 @@ func buildDoctorReport(cfg *config.Config, cfgLabel string) doctorReport {
 		checkDoctorMetrics(cfg),
 		checkDoctorTLSInterception(cfg),
 		checkDoctorTLSInterceptionCoverage(cfg),
+		checkDoctorRequestLimits(cfg),
 		checkDoctorRequestBodyScanning(cfg),
 		checkDoctorBrowserShield(cfg),
 		checkDoctorMCPWrapperFeatures(cfg),
@@ -181,6 +191,14 @@ func buildDoctorReport(cfg *config.Config, cfgLabel string) doctorReport {
 			Detail:  warning.Message,
 		})
 	}
+	for _, warning := range cfg.LegacyAskWarnings() {
+		report.Checks = append(report.Checks, doctorReportCheck{
+			Name:    warning.Field + "_deprecated",
+			Surface: doctorSurfaceConfig,
+			Status:  doctorStatusWarn,
+			Detail:  cfgLabel + ": " + warning.Message,
+		})
+	}
 	// Informational: this config blocks more than its mode name suggests, which
 	// is the fail-closed direction, so it does not raise doctor's warning exit.
 	for _, warning := range cfg.ModeAuditEnforcedWarnings() {
@@ -200,6 +218,7 @@ func buildDoctorReport(cfg *config.Config, cfgLabel string) doctorReport {
 		})
 	}
 	report.Checks = append(report.Checks, checkDoctorConfigSemantics(cfg)...)
+	report.Checks = append(report.Checks, checkDoctorClaudeHook()...)
 	for _, diagnostic := range cfg.MCPTaintDiagnostics() {
 		surface := doctorSurfaceMCP
 		if diagnostic.Field == "taint.mcp_recorder" {
@@ -210,6 +229,7 @@ func buildDoctorReport(cfg *config.Config, cfgLabel string) doctorReport {
 			Configured: cfg.Taint.Enabled, Detail: diagnostic.Message,
 		})
 	}
+	report.Checks = append(report.Checks, checkDoctorApprovalReachability(cfg)...)
 	report.Checks = append(report.Checks, checkDoctorAvailableKnobs(cfg)...)
 	report.Summary = retallyDoctorSummary(report.Checks)
 	return report
@@ -598,12 +618,24 @@ func checkDoctorMCPWrapperFeatures(cfg *config.Config) doctorReportCheck {
 	if configured {
 		status = doctorStatusWarn
 	}
+	detail := "effective configuration by mode: " + strings.Join(modes, "; ") + "; topology, reachability, and enforcement are unproven"
+	if cfg.MCPToolPolicy.Enabled {
+		var selectors []string
+		for _, rule := range cfg.MCPToolPolicy.Rules {
+			if selector := rule.CallerSelectorDescription(); selector != "" {
+				selectors = append(selectors, selector)
+			}
+		}
+		if len(selectors) > 0 {
+			detail += ". " + strings.Join(selectors, " ")
+		}
+	}
 	return doctorReportCheck{
 		Name:       "mcp_wrapper_scanning",
 		Surface:    doctorSurfaceMCP,
 		Status:     status,
 		Configured: configured,
-		Detail:     "effective configuration by mode: " + strings.Join(modes, "; ") + "; topology, reachability, and enforcement are unproven",
+		Detail:     detail,
 		Next:       "prove the agent uses the intended MCP proxy or listener; scan mode only inspects supplied input",
 	}
 }
@@ -790,6 +822,13 @@ func formatFileSentryCoverageFailures(coverage filesentry.CoverageReport) string
 }
 
 func checkDoctorFlightRecorder(cfg *config.Config) doctorReportCheck {
+	fr := cfg.FlightRecorder
+	explicitV3 := fr.EffectiveReceiptFormat() == config.ReceiptFormatV3
+	if explicitV3 {
+		if err := cfg.ValidateReceiptV3(); err != nil {
+			return doctorV3ConfigFailure(err, false)
+		}
+	}
 	if !cfg.FlightRecorder.Enabled {
 		return doctorReportCheck{
 			Name:    "flight_recorder",
@@ -799,7 +838,7 @@ func checkDoctorFlightRecorder(cfg *config.Config) doctorReportCheck {
 			Next:    "enable flight_recorder to emit signed decision receipts",
 		}
 	}
-	if cfg.FlightRecorder.Dir == "" {
+	if fr.Dir == "" {
 		return doctorReportCheck{
 			Name:       "flight_recorder",
 			Surface:    doctorSurfaceConfig,
@@ -809,7 +848,11 @@ func checkDoctorFlightRecorder(cfg *config.Config) doctorReportCheck {
 			Next:       "set flight_recorder.dir to a writable directory so receipts are persisted",
 		}
 	}
-	if _, err := os.Stat(filepath.Clean(cfg.FlightRecorder.Dir)); errors.Is(err, os.ErrNotExist) && pathProbablyCreatableDir(cfg.FlightRecorder.Dir) {
+	info, statErr := os.Stat(filepath.Clean(fr.Dir))
+	if errors.Is(statErr, os.ErrNotExist) && pathProbablyCreatableDir(fr.Dir) {
+		if explicitV3 {
+			return doctorV3EvidenceCheck(fr, false)
+		}
 		return doctorReportCheck{
 			Name:       "flight_recorder",
 			Surface:    doctorSurfaceConfig,
@@ -819,8 +862,20 @@ func checkDoctorFlightRecorder(cfg *config.Config) doctorReportCheck {
 			Next:       "create the directory as the service user, then rerun doctor to verify receipt persistence",
 		}
 	}
-	readable := pathReadable(cfg.FlightRecorder.Dir)
-	writable := pathWritableDir(cfg.FlightRecorder.Dir)
+	if statErr == nil && !info.IsDir() {
+		return doctorReportCheck{
+			Name:       "flight_recorder",
+			Surface:    doctorSurfaceConfig,
+			Status:     doctorStatusFail,
+			Configured: true,
+			Reachable:  false,
+			Enforcing:  false,
+			Detail:     "flight_recorder.dir is not a directory",
+			Next:       "configure flight_recorder.dir to point at a writable directory",
+		}
+	}
+	readable := pathReadable(fr.Dir)
+	writable := pathWritableDir(fr.Dir)
 	if !readable || !writable {
 		detail, next := flightRecorderAccessDetail(readable, writable)
 		return doctorReportCheck{
@@ -834,7 +889,33 @@ func checkDoctorFlightRecorder(cfg *config.Config) doctorReportCheck {
 			Next:       next,
 		}
 	}
-	health, err := recorder.EvidenceDirectoryHealthForDir(cfg.FlightRecorder.Dir, cfg.FlightRecorder.RetentionDays)
+	err := receiptinput.RefuseTree(fr.Dir, "doctor", "flight recorder evidence health", func(name string) bool {
+		return strings.HasPrefix(name, "evidence-") && strings.HasSuffix(name, ".jsonl")
+	})
+	claimed := errors.Is(err, receiptinput.ErrUnsupported)
+	if err != nil && !claimed {
+		return doctorReportCheck{
+			Name: "flight_recorder", Surface: doctorSurfaceConfig, Status: doctorStatusFail,
+			Configured: true, Reachable: true, Detail: err.Error(),
+		}
+	}
+	if claimed && fr.ReceiptFormat == config.ReceiptFormatLegacy {
+		return doctorReportCheck{
+			Name: "flight_recorder", Surface: doctorSurfaceConfig, Status: doctorStatusFail,
+			Configured: true, Reachable: true,
+			Detail: "flight_recorder.receipt_format legacy requires a new evidence directory after a v3 switch",
+			Next:   "configure a new flight_recorder.dir or switch flight_recorder.receipt_format to v3, and " + doctorV3VerifyNext,
+		}
+	}
+	if explicitV3 || claimed {
+		if !explicitV3 {
+			if err := cfg.ValidateReceiptV3(); err != nil {
+				return doctorV3ConfigFailure(err, true)
+			}
+		}
+		return doctorV3EvidenceCheck(fr, true)
+	}
+	health, err := recorder.EvidenceDirectoryHealthForDir(fr.Dir, fr.RetentionDays)
 	if err != nil {
 		return doctorReportCheck{
 			Name:       "flight_recorder",
@@ -878,6 +959,28 @@ func checkDoctorFlightRecorder(cfg *config.Config) doctorReportCheck {
 		Reachable:  true,
 		Enforcing:  true,
 		Detail:     "flight_recorder is enabled with a configured directory",
+	}
+}
+
+const doctorV3VerifyNext = "run 'pipelock verify-receipt --chain <path>' with the trusted receipt signer key"
+
+func doctorV3ConfigFailure(err error, reachable bool) doctorReportCheck {
+	return doctorReportCheck{
+		Name: "flight_recorder", Surface: doctorSurfaceConfig, Status: doctorStatusFail,
+		Configured: true, Reachable: reachable,
+		Detail: "runtime config invalid for receipt v3: " + err.Error(),
+		Next:   "fix flight_recorder v3 configuration before starting pipelock",
+	}
+}
+
+func doctorV3EvidenceCheck(fr config.FlightRecorder, reachable bool) doctorReportCheck {
+	if !pathReadableFile(fr.SigningKeyPath) {
+		return doctorV3ConfigFailure(errors.New("flight_recorder.signing_key_path is not a readable file"), reachable)
+	}
+	return doctorReportCheck{
+		Name: "flight_recorder", Surface: doctorSurfaceConfig, Status: doctorStatusWarn,
+		Configured: true, Reachable: reachable,
+		Detail: fmt.Sprintf("receipt v3 evidence is not verified by doctor; run 'pipelock verify-receipt --chain %s'", fr.Dir),
 	}
 }
 
@@ -1008,10 +1111,6 @@ func checkDoctorDeploymentBoundary(_ *config.Config) doctorReportCheck {
 		Detail:  "proxy env vars only steer cooperative clients; launch agents through plk/containment or cluster network policy so raw egress is blocked",
 		Next:    "run contain verify or cluster topology smoke tests; agents launched outside that boundary can still use the operator's normal network",
 	}
-}
-
-func missingReadablePaths(paths ...string) []string {
-	return missingByPredicate(pathReadable, paths...)
 }
 
 func missingReadableFiles(paths ...string) []string {

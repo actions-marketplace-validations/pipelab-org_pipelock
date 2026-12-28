@@ -187,13 +187,111 @@ metadata-only summaries and deliberately does **not** export raw stored payload
 bytes. The local SQLite store is the raw-evidence escrow boundary; treat
 `--storage-dir` as sensitive operator-controlled evidence storage.
 
+### Confirming delivery
+
+The follower removes a queued batch after the receiver returns HTTP 202
+with a matching batch ID and envelope digest. Both receivers can report
+`accepted` or `duplicate`. Conductor returns `envelope_hash`, the sequence
+range and the original acceptance time. The standalone sink returns the
+same digest as `canonical_hash`. Conductor 2.6 sent no status, so the
+follower accepts that older response when every other field matches.
+
+Keep the receiver's JSON response intact. A different success code, a body
+over 1 KiB, or a missing, malformed or mismatched acknowledgment leaves
+delivery uncertain. The follower retries the original signed batch under
+the existing attempt and freshness limits. Check
+`pipelock_conductor_audit_deliveries_total{outcome="retry",reason="ack_unconfirmed"}`.
+A batch that ends up in the dead-letter directory may already be present
+at the receiver. For Conductor, use `pipelock conductor audit query`
+with `--org-id`, `--fleet-id`, `--instance-id` and `--batch-id`.
+Compare the returned `envelope_hash` with the expected envelope digest
+if you have it. An ID alone cannot confirm an exact match. The hash of
+an encrypted queue file is not the envelope digest. A missing result
+can also mean the receiver no longer retains that batch.
+
+To check which recorded actions and decisions a signed report covers,
+[compare a stopped recorder copy with the report](receipt-verification.md#comparing-one-recorder-run-with-a-fleet-report).
+Keep the original queue intact, including any unconfirmed batches.
+
+If the connection fails or the follower receives HTTP 502, 503 or 504,
+the running follower retries once after one second. It spreads the
+remaining attempts across the time left in the default 60-second
+freshness window. The scheduled wait between retries is at most
+7.5 seconds. The limit stays at ten attempts per batch. Slow uploads,
+restarts and clock differences can still leave gaps. If only one
+batch gets these errors, later batches can wait behind it for about
+a minute with fast failures or more than five minutes if each attempt
+times out. Once the worker saves the last failed attempt, it tries the
+next batch immediately. The receiver can still refuse late batches.
+Other retryable responses and unconfirmed acknowledgments keep their
+existing retry timing. The receiver checks freshness on every upload.
+
+If local storage fails after an upload, the running worker retries the
+unfinished file operation. It counts a delivery outcome only after the
+local operation succeeds. A file can remain in `inflight/` during recovery.
+Restore access to the original queue directory and its keys. Leave the
+files in place.
+
+Later batches wait until that operation succeeds, except when saving a
+retry or refusal fails before replacement with out-of-space (`ENOSPC` or
+`EDQUOT`) and no other retained settlement has a non-space error, a
+post-rename or post-install directory-sync error, or an unfinished
+acknowledgment. In that pre-install out-of-space state, the worker leaves
+the batch file in `inflight/` and holds the unsaved retry or drop decision
+in memory while claiming later pending batches so a confirmed upload can
+delete its file and free space. Restarting before those decisions are saved
+drops the unsaved in-memory retry or drop accounting and returns those
+`inflight/` files to `pending/` for another upload attempt. A read-only
+volume, a non-space queue error, a post-rename or post-install sync error,
+an unfinished acknowledgment, or a full volume whose remaining batches can't
+be confirmed still stops uploads. These storage errors alone leave the
+unresolved gauge at zero. It can stay at one if the worker already set
+aside a different record. Make the volume writable or add space.
+
+If the worker gets an I/O error while reading a record, it retries that
+record. Later batches can wait indefinitely if the error persists.
+Check `pipelock_conductor_audit_queue_errors_total` even if the worker is
+running and the directory counts are current. An I/O error reading a
+pending or in-flight record prevents the queue from opening on restart and
+stops the follower proxy from starting until storage recovers or you
+preserve and remove the unreadable file. A read-unavailable I/O error after
+`lstat` on a file already in `dead/` doesn't stop startup, though metadata
+(`lstat`), directory, missing-key, or authentication failures on `dead/`
+files still do.
+
+If the worker cannot read an unfinished record because it is damaged,
+fails authentication or is missing, it can set that record aside and
+continue with later batches. Check the
+[`pipelock_conductor_audit_queue_unresolved` gauge](../metrics.md).
+Leave any remaining file in place. During shutdown the worker continues
+with later batches until the deadline or another delivery error and reports
+the queue as incomplete. The next start checks the remaining files.
+It moves a damaged record to `dead/`, but refuses to open the
+queue if a record fails authentication or its key is unavailable.
+
+On restart, the follower moves records already marked for terminal refusal
+to `dead/`. It returns other interrupted uploads to `pending/` with their
+saved retry counts. A crash before the follower saves the outcome can
+cause another attempt, even if the receiver already accepted the batch.
+
+After a long outage, the follower still submits batches in queue order.
+If the receiver returns HTTP 400 or 422, the worker preserves the batch
+in the dead-letter directory. Once that write succeeds, the default
+worker moves to the next batch without a retry delay. The receiver
+still checks every batch. The status alone cannot establish why it
+refused one. Keep the clocks synchronized. A large clock difference
+can cause even new batches to fall outside the freshness window.
+Network errors and retryable responses still back off.
+
 ## Trying it locally (`pipelock conductor bootstrap`)
 
 `conductor bootstrap` stands up a complete local dev fleet end to end: it
 generates a CA, server and client certificates (with SPIFFE URI SANs), audit
 keys, a trust roster, a license, and operator tokens; runs one Conductor and one
 follower in-process; enrolls the follower over mTLS; has it sign one audit
-batch; ingests and queries it back; and verifies it offline.
+batch and checks the returned ID and envelope digest against that upload.
+It queries the stored digest for the same follower and batch, then verifies
+the local signature offline.
 
 ```bash
 pipelock conductor bootstrap --dir /var/lib/pipelock/dev-fleet
@@ -255,9 +353,16 @@ conductor:
 
 flight_recorder:
   enabled: true
+  dir: /var/lib/pipelock/recorder/evidence
   sign_checkpoints: true
   signing_key_path: /etc/pipelock/recorder.key
 ```
+
+Startup also needs a writable `flight_recorder.dir`. Give each follower
+its own recorder directory and queue. To retain local evidence across
+restarts and pod replacement, put both on persistent storage. Enroll the
+recorder's public key under the configured `audit_signing_key_id` (here
+`edge-01-audit`). Keep the private key on the follower.
 
 When `conductor.enabled: true`, validation requires:
 
@@ -286,7 +391,7 @@ followers accept a message.
 fleet-wide kill signal. `stale_policy.strict_deny_all` is the **enforced**
 fail-closed stale-bundle behavior: a follower re-evaluates its active bundle each
 poll interval and, once that bundle is missing, unreadable, or past its grace
-window, engages an independent `conductor_stale` kill-switch source that **denies
+window, engages an independent `conductor_stale` kill switch source that **denies
 all traffic across every transport** (forward, CONNECT, WebSocket, MCP) until a
 fresh in-grace bundle applies. The `conductor_stale` source is OR-composed and
 independent of the remote-kill source — clearing one does not clear the other.
@@ -297,6 +402,82 @@ validity window is checked at apply time). A few other fields
 `emergency_stream`) are validated but reserved. See the
 [configuration reference](../configuration.md#conductor-follower-v27-enterprise)
 for the full field list.
+
+### Audit batches and recorder sessions
+
+The follower builds batches from the signed checkpoints it observes.
+Each recorder session has its own checkpoint sequence. Keep all the
+chains and the signed group manifests together for offline verification.
+
+With Conductor audit delivery attached, the recorder can checkpoint before
+`flight_recorder.checkpoint_interval`. It targets 768 KiB of JSONL per
+batch, including the checkpoint. This leaves room for base64 encoding and
+the signed envelope under the standalone sink's 1,152 KiB request limit.
+
+The recorder never splits an entry. Each entry and its checkpoint must
+fit Conductor's 1 MiB raw payload limit. The standalone sink can
+reject that same batch with HTTP 413 if the encoded request is too large.
+Above the raw limit the span stays in the local recorder. The follower
+counts that failed export in
+`pipelock_conductor_audit_deliveries_total{outcome="drop",reason="payload_too_large"}`.
+The next queued batch reports dropped action receipts only. Check the local
+chain for other records, including decisions. An empty queue alone can't tell
+you which records the receiver has.
+
+With multiple receipt chains, two sessions can use the same sequence numbers.
+The receiver reads the session from the validated entries in each v2 batch.
+Run Conductor or the standalone sink at 3.8 or later before you set
+`flight_recorder.receipt_chains` above `1`. Earlier receivers treat the
+overlapping sequence numbers as a fork and reject the batch.
+
+The producer tracks up to 1,024 recorder namespaces at once. Each v2
+session uses one slot. After single-chain recovery switches to a fresh
+run, the producer releases the old slot before processing the next entry.
+A failed sync alone keeps the slot. At the limit, the producer keeps exporting
+known sessions and drops entries from new sessions. Check
+`pipelock_conductor_audit_deliveries_total{outcome="drop",reason="namespace_capacity"}`
+and inspect the local files for records missing from the export.
+
+A batch covers only the entries the follower observed. It can't prove a
+complete group or account for earlier records.
+
+### What the drop count covers
+
+The `drop` outcome of `pipelock_conductor_audit_deliveries_total` counts
+events. A full producer channel can drop a single entry. An oversized
+payload can prevent a whole span from entering the queue. Each counts
+as one event, even if the entry or span contains no action receipts.
+
+The producer counts action receipts it drops before enqueue across all
+sessions on the follower. It signs the count with the next batch and
+subtracts that count once the batch enters the queue. If the receiver
+never gets that batch, it misses the count too.
+
+The worker records a `drop` event after it moves a batch to `dead/` for a
+terminal refusal or exhausted retries. A stop between those steps can
+leave no event. Restarting doesn't reconstruct earlier events. Later
+batches don't count those actions as lost. Moving a truncated queue file
+to `dead/` changes neither the event count nor the signed count. Check
+the files and the last sample of `pipelock_conductor_audit_queue_dead`.
+
+If an encrypted record fails authentication when the worker claims it,
+it stays in `inflight/` without a `drop` event. A missing decryption key
+or failed authentication blocks startup even for a record already
+in `dead/`. Preserve `pending/`, `inflight/` and `dead/`. Check the
+[queue keyring](conductor-production-runbook.md#5-enroll-followers).
+Even with the correct key, a damaged file can fail authentication.
+
+When a storage sync fails or a reload retires a damaged run, the recorder
+tells the producer which session lost its open span. The next batch that
+follows that notice includes the buffered actions the producer saw in
+that span. It excludes the unconfirmed write. With multiple chains, a
+healthy chain can carry the count while the failed chain waits for restart.
+
+A queued batch doesn't prove the local files survived a machine failure.
+The recorder can flush buffered entries to a file before the operating
+system syncs them to storage. Pending counts can disappear on restart
+or when the producer stops. Compare the local records with the retained
+batches before attributing a gap to a particular session.
 
 ## PKI and trust model
 
@@ -347,16 +528,13 @@ artifact.
 
 ## Evidence and verification
 
-Every follower emits Ed25519-signed, hash-chained evidence (the
-[flight recorder](flight-recorder.md)) and ships it to the audit sink in signed
-batches. Because the batches are signed by the follower and verified against a
-pinned key, an operator with the raw evidence — the follower's own recorder
-output, or the sink's operator-controlled escrow at `--storage-dir` — can verify
-it **offline** with [`pipelock verify-receipt`](receipt-verification.md) or the
-standalone `pipelock-verifier`, without trusting Conductor, the follower, or the
-storage layer. The audit query API surfaces metadata only; the raw evidence
-stays in the escrow. Retention is bounded by `--audit-retention`; older batches
-are pruned at startup.
+The [flight recorder](flight-recorder.md) writes signed evidence locally.
+Keep the original recorder files and independently trusted public keys.
+Use [`pipelock verify-receipt`](receipt-verification.md) to check the local
+recording, including group openings and closes. The receiver database is
+not a recorder directory. The audit query returns metadata for retained
+batches. With a positive `conductor serve --audit-retention`, Conductor
+prunes older batches at startup. The default of zero disables that pruning.
 
 ## Deployment notes
 
@@ -371,7 +549,7 @@ are pruned at startup.
   is checked when the bundle is verified and applied, so an expired bundle never
   applies. Under `stale_policy.strict_deny_all` (the default), a follower that
   loses contact with Conductor past the grace window engages an independent
-  `conductor_stale` kill-switch source and **denies all traffic** until a fresh
+  `conductor_stale` kill switch source and **denies all traffic** until a fresh
   in-grace bundle applies; on proven license revocation or expiry, teardown under
   a strict policy engages that same fail-closed source before the enforcer stops,
   closing the teardown window. Under `continue_last_known_good` the follower keeps
@@ -406,3 +584,5 @@ are pruned at startup.
   entitlement map and deny cases.
 - [Receipt verification](receipt-verification.md) — verify follower evidence
   offline.
+- [Compare a recorder run with a signed fleet report](receipt-verification.md#comparing-one-recorder-run-with-a-fleet-report)
+  after an outage. Current delivery status can't account for earlier records.

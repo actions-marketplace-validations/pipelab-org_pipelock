@@ -4,6 +4,7 @@
 package config
 
 import (
+	"maps"
 	"os"
 	"slices"
 )
@@ -143,7 +144,11 @@ func (c *Config) ResolveRuntime(opts RuntimeResolveOpts) (*Config, ResolveRuntim
 		// would leave tool responses unscanned. Runs before MergeBundles
 		// because this replaces the entire struct, which would otherwise
 		// wipe bundle-appended patterns.
+		// An operator's own rules stay with the rest of their disabled section.
 		clone.ResponseScanning = Defaults().ResponseScanning
+		if clone.BuiltInLanguageRulesRequested() {
+			clone.ResponseScanning.Patterns = BuiltInLanguageRules()
+		}
 		info.ResponseScanningFallback = true
 	}
 
@@ -206,7 +211,9 @@ func (c *Config) EffectiveKillSwitchAPITokenConfigured() bool {
 // not explicitly configure them. A section counts as unconfigured when
 // Enabled is false AND Action is empty. YAML and programmatic
 // configs use the same convention: false plus
-// a nonempty action disables, while the zero value permits defaults.
+// a nonempty action disables, while the zero value permits defaults. The
+// loader has already turned on sections whose YAML names an action but omits
+// `enabled` (applyMCPOmittedEnabled).
 // Tool policy also requires len(Rules)==0. Each auto-enable branch
 // records its decision on info so callers can print operator-facing
 // log messages without replicating the predicate.
@@ -217,9 +224,13 @@ func applyMCPAutoEnable(c *Config, defaultToolPolicyRules func() []ToolPolicyRul
 		info.MCPInputScanningAutoEnabled = true
 	}
 	applyToolScanningAutoEnable(c, info)
-	if !c.MCPToolPolicy.Enabled && c.MCPToolPolicy.Action == "" && len(c.MCPToolPolicy.Rules) == 0 {
+	unconfigured := c.MCPToolPolicy.Action == "" || c.MCPToolPolicy.BuiltInRules
+	if !c.MCPToolPolicy.Enabled && unconfigured && len(c.MCPToolPolicy.Rules) == 0 {
 		c.MCPToolPolicy.Enabled = true
-		c.MCPToolPolicy.Action = ActionWarn
+		c.MCPToolPolicy.BuiltInRules = false
+		if c.MCPToolPolicy.Action == "" {
+			c.MCPToolPolicy.Action = ActionWarn
+		}
 		if defaultToolPolicyRules != nil {
 			c.MCPToolPolicy.Rules = defaultToolPolicyRules()
 		}
@@ -267,6 +278,7 @@ func (c *Config) Clone() *Config {
 		return nil
 	}
 	clone := *c
+	clone.Taint.MCPHTTPEndpoints = slices.Clone(c.Taint.MCPHTTPEndpoints)
 	clone.RequestPolicy.Rules = slices.Clone(c.RequestPolicy.Rules)
 	for i := range clone.RequestPolicy.Rules {
 		if previous := c.RequestPolicy.Rules[i].Except; previous != nil {
@@ -276,15 +288,10 @@ func (c *Config) Clone() *Config {
 			clone.RequestPolicy.Rules[i].Except = &except
 		}
 	}
-	if c.PromptInjectionDetection != nil {
-		p := *c.PromptInjectionDetection
-		if p.Enabled != nil {
-			enabled := *p.Enabled
-			p.Enabled = &enabled
-		}
-		clone.PromptInjectionDetection = &p
-	}
+	clone.PromptInjectionDetection = clonePromptInjectionDetection(c.PromptInjectionDetection)
+	clone.inactiveLanguageRules = cloneResponseScanPatterns(c.inactiveLanguageRules)
 	clone.lapsedScannerExceptions = slices.Clone(c.lapsedScannerExceptions)
+	clone.ForwardProxy.ConnectPorts = slices.Clone(c.ForwardProxy.ConnectPorts)
 	clone.FetchProxy.Monitoring.PathEntropyExclusions = slices.Clone(c.FetchProxy.Monitoring.PathEntropyExclusions)
 	clone.FetchProxy.Monitoring.QueryEntropyParamExclusions = slices.Clone(c.FetchProxy.Monitoring.QueryEntropyParamExclusions)
 	clone.FetchProxy.Monitoring.OAuthAuthorizationEndpoints = slices.Clone(c.FetchProxy.Monitoring.OAuthAuthorizationEndpoints)
@@ -292,6 +299,20 @@ func (c *Config) Clone() *Config {
 	clone.RequestBodyScanning.ContentEntropyExclusions = slices.Clone(c.RequestBodyScanning.ContentEntropyExclusions)
 	clone.WebSocketProxy.ContentEntropyExclusions = slices.Clone(c.WebSocketProxy.ContentEntropyExclusions)
 	clone.DestinationGrants = append([]DestinationGrant(nil), c.DestinationGrants...)
+	if len(c.Taint.TrustOverrides) > 0 {
+		clone.Taint.TrustOverrides = make([]TaintTrustOverride, len(c.Taint.TrustOverrides))
+		for i, override := range c.Taint.TrustOverrides {
+			copied := override
+			if override.GraphQL != nil {
+				gql := *override.GraphQL
+				gql.OperationTypes = slices.Clone(override.GraphQL.OperationTypes)
+				copied.GraphQL = &gql
+			}
+			copied.JSONFields = cloneTaintOverrideFields(override.JSONFields)
+			copied.FormFields = cloneTaintOverrideFields(override.FormFields)
+			clone.Taint.TrustOverrides[i] = copied
+		}
+	}
 
 	// The field is a *canonicalHashCacheHolder so the struct copy above
 	// duplicated the pointer, not the atomic.Value (atomic.Value forbids
@@ -377,10 +398,17 @@ func (c *Config) Clone() *Config {
 	if c.RequestBodyScanning.SigV4CredentialRoutes != nil {
 		clone.RequestBodyScanning.SigV4CredentialRoutes = cloneRequestBodySigV4CredentialRoutes(c.RequestBodyScanning.SigV4CredentialRoutes)
 	}
+	if c.Taint.ExternalMCPServers != nil {
+		clone.Taint.ExternalMCPServers = append([]string(nil), c.Taint.ExternalMCPServers...)
+	}
 	if c.Taint.TrustedMCPServers != nil {
 		clone.Taint.TrustedMCPServers = append([]string(nil), c.Taint.TrustedMCPServers...)
 	}
+	if c.Taint.MCPToolClasses != nil {
+		clone.Taint.MCPToolClasses = maps.Clone(c.Taint.MCPToolClasses)
+	}
 	clone.MCPIdentities = cloneMCPIdentities(c.MCPIdentities)
+	clone.MCPDoor = c.MCPDoor.Clone()
 	if c.Containment.MetricsExposure != nil {
 		exposure := *c.Containment.MetricsExposure
 		exposure.AllowedSourceCIDRs = append([]string(nil), c.Containment.MetricsExposure.AllowedSourceCIDRs...)
@@ -406,6 +434,17 @@ func (c *Config) Clone() *Config {
 	}
 
 	return &clone
+}
+
+func cloneTaintOverrideFields(fields map[string][]string) map[string][]string {
+	if fields == nil {
+		return nil
+	}
+	cloned := make(map[string][]string, len(fields))
+	for field, values := range fields {
+		cloned[field] = slices.Clone(values)
+	}
+	return cloned
 }
 
 func cloneRequestBodySigV4CredentialRoutes(entries []RequestBodySigV4CredentialRoute) []RequestBodySigV4CredentialRoute {
@@ -500,6 +539,8 @@ func cloneToolPolicyRules(src []ToolPolicyRule) []ToolPolicyRule {
 	dst := make([]ToolPolicyRule, len(src))
 	for i := range src {
 		dst[i] = src[i]
+		dst[i].Callers = slices.Clone(src[i].Callers)
+		dst[i].ExceptCallers = slices.Clone(src[i].ExceptCallers)
 		if src[i].ArgNumberGT != nil {
 			v := *src[i].ArgNumberGT
 			dst[i].ArgNumberGT = &v

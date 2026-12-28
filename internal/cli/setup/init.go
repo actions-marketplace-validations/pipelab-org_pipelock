@@ -10,12 +10,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 	"gopkg.in/yaml.v3"
@@ -24,7 +26,9 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/cliutil"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/discover"
+	"github.com/luckyPipewrench/pipelock/internal/evidence/receiptinput"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
+	"github.com/luckyPipewrench/pipelock/internal/secperm"
 	"github.com/luckyPipewrench/pipelock/internal/signing"
 )
 
@@ -36,6 +40,11 @@ const (
 )
 
 const flightRecorderPublicKeyMode os.FileMode = 0o640
+
+// initAuditLogFile is the audit log pipelock init writes beside the config.
+// A relative logging.file resolves from the config directory, so explain event
+// finds blocks from a fresh init without an extra path flag.
+const initAuditLogFile = "audit.jsonl"
 
 // defaultConfigSubdir is the subdirectory under os.UserConfigDir() for pipelock config.
 const defaultConfigSubdir = "pipelock"
@@ -50,6 +59,10 @@ type initResult struct {
 	Auditor  *initAuditorResult  `json:"evidence_corpus_auditor,omitempty"`
 	Verify   *initVerifyResult   `json:"verify,omitempty"`
 	Canary   *initCanaryResult   `json:"canary,omitempty"`
+
+	// coverageUnknown is set when the saved config could not be loaded, so the
+	// summary must not describe what it protects.
+	coverageUnknown bool
 }
 
 type initDiscoverResult struct {
@@ -59,14 +72,18 @@ type initDiscoverResult struct {
 	Unprotected  int `json:"unprotected"`
 	Unconfirmed  int `json:"unconfirmed"`
 	Unknown      int `json:"unknown"`
+
+	scanHome string // Explicit --scan-home for the follow-up command only.
+	project  string // Working directory that contributed an unprotected project entry.
 }
 
 type initSetupResult struct {
-	ConfigPath     string `json:"config_path"`
-	Source         string `json:"config_source"`
-	Preset         string `json:"preset"`
-	Written        bool   `json:"written"`
-	SkippedExsting bool   `json:"skipped_existing,omitempty"`
+	ConfigPath           string `json:"config_path"`
+	Source               string `json:"config_source"`
+	Preset               string `json:"preset"`
+	Written              bool   `json:"written"`
+	SkippedExsting       bool   `json:"skipped_existing,omitempty"`
+	signingKeyUnrecorded bool
 }
 
 type initAuditorResult struct {
@@ -80,10 +97,12 @@ type initAuditorResult struct {
 
 // Auditor phase status values reported in the init summary and JSON output.
 const (
-	auditorStatusInstalled        = "installed"
-	auditorStatusSkippedFlag      = "skipped_flag"
-	auditorStatusSkippedDryRun    = "skipped_dry_run"
-	auditorStatusSkippedNoSystemd = "skipped_no_systemd"
+	auditorStatusInstalled             = "installed"
+	auditorStatusSkippedFlag           = "skipped_flag"
+	auditorStatusSkippedDryRun         = "skipped_dry_run"
+	auditorStatusSkippedNoSystemd      = "skipped_no_systemd"
+	auditorStatusSkippedReceiptProfile = "skipped_receipt_profile"
+	auditorStatusSkippedEvidenceAccess = "skipped_evidence_access"
 	// An existing config that cannot be loaded, or that configures no
 	// flight_recorder.dir, leaves nothing for the auditor to watch. That
 	// outcome still gets a status: "not installed" must never be reported by
@@ -121,6 +140,8 @@ func InitCmd() *cobra.Command {
 		jsonOutput   bool
 		scanHome     string
 		noAuditor    bool
+		inspectHTTPS bool
+		reuseKey     bool
 	)
 
 	cmd := &cobra.Command{
@@ -143,7 +164,19 @@ Examples:
   pipelock init --dry-run
   pipelock init --output ./pipelock.yaml
   pipelock init --skip-canary --skip-validate
-  pipelock init --no-auditor`,
+  pipelock init --no-auditor
+  pipelock init --inspect-https
+
+--inspect-https also lets Pipelock check what is inside HTTPS requests. It
+creates a certificate authority beside the config. pipelock exec offers it to the
+program it starts, and a program that ignores that setting may fail to open HTTPS
+sites. The system trust store is not changed.
+
+Init signs its records with a key beside the config. Outside the default
+config folder, it refuses a key it has no record of creating or accepting,
+because a project folder can arrive with one. Pass --reuse-signing-key if
+that key is yours. Later runs reuse it when that record was saved. A valid
+key already in the default config folder is reused without that flag.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			return runInit(cmd, initOptions{
@@ -156,6 +189,8 @@ Examples:
 				jsonOutput:   jsonOutput,
 				scanHome:     scanHome,
 				noAuditor:    noAuditor,
+				inspectHTTPS: inspectHTTPS,
+				reuseKey:     reuseKey,
 			})
 		},
 	}
@@ -169,6 +204,8 @@ Examples:
 	cmd.Flags().BoolVar(&jsonOutput, "json", false, "machine-readable JSON output")
 	cmd.Flags().StringVar(&scanHome, "scan-home", "", "override home directory for discovery (default: $HOME)")
 	cmd.Flags().BoolVar(&noAuditor, "no-auditor", false, "skip installing the evidence corpus auditor timer")
+	cmd.Flags().BoolVar(&inspectHTTPS, "inspect-https", false, "also inspect the contents of HTTPS requests from programs started with pipelock exec")
+	cmd.Flags().BoolVar(&reuseKey, reuseSigningKeyFlag, false, "use a signing key already beside the config that this account's init did not create")
 
 	cmd.AddCommand(SidecarCmd())
 
@@ -185,6 +222,8 @@ type initOptions struct {
 	jsonOutput   bool
 	scanHome     string
 	noAuditor    bool
+	inspectHTTPS bool
+	reuseKey     bool
 }
 
 func runInit(cmd *cobra.Command, opts initOptions) error {
@@ -200,6 +239,12 @@ func runInit(cmd *cobra.Command, opts initOptions) error {
 		}
 		home = h
 		discoverOpts = discover.AmbientOptions(os.Getenv)
+	} else {
+		abs, err := filepath.Abs(home)
+		if err != nil {
+			return cliutil.ExitCodeError(initExitError, fmt.Errorf("resolving scan home: %w", err))
+		}
+		home = abs
 	}
 
 	presetCfg, err := presets.Config(opts.preset)
@@ -233,6 +278,17 @@ func runInit(cmd *cobra.Command, opts initOptions) error {
 		Unknown:      report.Summary.Unknown,
 	}
 
+	if opts.scanHome != "" {
+		result.Discover.scanHome = home
+	} else if len(discoverOpts.ProjectDirs) > 0 {
+		cwd := discoverOpts.ProjectDirs[0]
+		for _, server := range report.Servers {
+			if server.Protection == discover.Unprotected && server.ProjectPath == cwd {
+				result.Discover.project = cwd
+				break
+			}
+		}
+	}
 	if !opts.jsonOutput {
 		printDiscoverPhase(w, report)
 	}
@@ -269,6 +325,10 @@ func runInit(cmd *cobra.Command, opts initOptions) error {
 	recorderDir, signingKeyPath := flightRecorderInitPaths(configPath)
 	cfg.FlightRecorder.Dir = recorderDir
 	cfg.FlightRecorder.SigningKeyPath = signingKeyPath
+	applyInitAuditLog(cfg)
+	if opts.inspectHTTPS {
+		cfg.TLSInterception.Enabled = true
+	}
 
 	result.Setup = &initSetupResult{
 		ConfigPath: configPath,
@@ -285,6 +345,16 @@ func runInit(cmd *cobra.Command, opts initOptions) error {
 	} else {
 		// Refuse to overwrite an existing config without --force.
 		if _, err := os.Stat(configPath); err == nil && !opts.force {
+			// A retained config would silently ignore the flag, leaving the
+			// operator believing HTTPS contents are inspected.
+			if opts.inspectHTTPS {
+				return cliutil.ExitCodeError(initExitError, fmt.Errorf(
+					"--inspect-https applies to a new config, and %s already exists; use --force to replace it or --output to write another", configPath))
+			}
+			if opts.reuseKey {
+				return cliutil.ExitCodeError(initExitError, fmt.Errorf(
+					"--%s applies when writing a config, and %s already exists; use --force to replace it or --output to write another", reuseSigningKeyFlag, configPath))
+			}
 			if !opts.jsonOutput {
 				_, _ = fmt.Fprintf(w, "  Config already exists at: %s\n", configPath)
 				_, _ = fmt.Fprintln(w, "  Use --force to overwrite, or --output to write elsewhere.")
@@ -295,10 +365,26 @@ func runInit(cmd *cobra.Command, opts initOptions) error {
 			result.Setup.Source = "retained"
 			result.Setup.Preset = "" // The requested preset was not applied.
 		} else {
-			if err := ensureFlightRecorderSigningKey(signingKeyPath, recorderDir); err != nil {
+			unrecorded, err := ensureFlightRecorderSigningKey(signingKeyPath, recorderDir, opts.reuseKey, cmd.ErrOrStderr())
+			if err != nil {
 				return cliutil.ExitCodeError(initExitError, fmt.Errorf("provisioning flight recorder: %w", err))
 			}
-			if err := writeConfig(cfg, configPath, opts.preset); err != nil {
+			result.Setup.signingKeyUnrecorded = unrecorded
+			if opts.inspectHTTPS {
+				certPath, keyPath, err := createInitCA(configPath)
+				if err != nil {
+					return cliutil.ExitCodeError(initExitError, fmt.Errorf("preparing HTTPS inspection: %w", err))
+				}
+				cfg.TLSInterception.CACertPath, cfg.TLSInterception.CAKeyPath = certPath, keyPath
+			}
+			write := writeNewConfig
+			if opts.force {
+				write = writeConfig
+			}
+			if err := write(cfg, configPath, opts.preset); err != nil {
+				if opts.inspectHTTPS {
+					err = fmt.Errorf("%w (an unused certificate authority was left in %s)", err, filepath.Dir(cfg.TLSInterception.CACertPath))
+				}
 				return cliutil.ExitCodeError(initExitError, fmt.Errorf("writing config: %w", err))
 			}
 			result.Setup.Written = true
@@ -320,8 +406,24 @@ func runInit(cmd *cobra.Command, opts initOptions) error {
 	// Validate the bytes that subsequent commands will load, not an unused preset.
 	// Dry runs deliberately check the proposed config without reading the target.
 	var configLoadErr error
-	if !opts.dryRun && (!opts.skipValidate || !opts.skipCanary) {
+	switch {
+	case opts.dryRun:
+	case !opts.skipValidate || !opts.skipCanary:
 		cfg, configLoadErr = config.Load(configPath)
+	default:
+		// Both checks are skipped, so a load failure is not init's to report,
+		// but the summary must still describe the file and not the preset.
+		if loaded, err := config.Load(configPath); err == nil {
+			cfg = loaded
+		} else {
+			result.coverageUnknown = true
+		}
+	}
+	checkCfg := cfg
+	if opts.dryRun && opts.inspectHTTPS {
+		// The proposed CA files do not exist until a real run creates them.
+		checkCfg = cfg.Clone()
+		checkCfg.TLSInterception.Enabled = false
 	}
 
 	// Phase 3: Validate config
@@ -339,7 +441,10 @@ func runInit(cmd *cobra.Command, opts initOptions) error {
 		if configLoadErr != nil {
 			vr = &initVerifyResult{Failed: 1, Detail: fmt.Sprintf("loading config %q: %v", configPath, configLoadErr)}
 		} else {
-			vr = runInitVerify(cfg)
+			vr = runInitVerify(checkCfg)
+			if opts.dryRun && opts.inspectHTTPS && vr.Detail == "" {
+				vr.Detail = "Not checked: the HTTPS inspection settings. Their certificate authority is created only by a real run."
+			}
 		}
 		result.Verify = vr
 		if !opts.jsonOutput {
@@ -366,7 +471,7 @@ func runInit(cmd *cobra.Command, opts initOptions) error {
 		if configLoadErr != nil {
 			cr = &initCanaryResult{Skipped: true, Detail: "Canary not run: saved configuration could not be loaded."}
 		} else {
-			cr = runInitCanary(cfg)
+			cr = runInitCanary(checkCfg)
 		}
 		result.Canary = cr
 		if !opts.jsonOutput {
@@ -441,11 +546,43 @@ func runEvidenceAuditorPhase(cmd *cobra.Command, opts initOptions, cfg *config.C
 		// recorder-less config that a real run would install something it
 		// would in fact skip.
 		planned := "Would install " + evidenceAuditorDisclosure[len("Installing "):]
-		planned += " A real run installs it only on Linux with a usable systemd --user session and a configured flight_recorder.dir, and names the skip reason otherwise."
+		planned += " A real run installs it only on Linux with a usable systemd --user session and a configured legacy flight_recorder.dir, and names the skip reason otherwise."
 		if !opts.jsonOutput {
 			_, _ = fmt.Fprintf(w, "  %s\n\n", planned)
 		}
 		return &initAuditorResult{Status: auditorStatusSkippedDryRun, Detail: planned}, nil
+	}
+
+	flightRecorder := cfg.FlightRecorder
+	installAuditor := result.Setup.Written
+	skipStatus := auditorStatusSkippedNoRecorderDir
+	skipReason := "existing config configures no flight_recorder.dir to audit"
+	if result.Setup.SkippedExsting {
+		// Preserve init's historic no-op behavior for an arbitrary existing
+		// config. A previously generated, valid config is enough to repair a
+		// missing managed auditor on rerun without rewriting the config.
+		existing, loadErr := config.Load(configPath)
+		switch {
+		case loadErr != nil:
+			skipStatus = auditorStatusSkippedUnreadableConfig
+			skipReason = fmt.Sprintf("existing config could not be read: %v", loadErr)
+		case existing.FlightRecorder.Dir != "":
+			flightRecorder = existing.FlightRecorder
+			installAuditor = true
+		}
+	}
+	auditorRecorderDir := flightRecorder.Dir
+	if installAuditor {
+		const profileGuidance = "Check v3 evidence health with 'pipelock verify-receipt --chain <dir>'"
+		if flightRecorder.EffectiveReceiptFormat() == config.ReceiptFormatV3 {
+			return &initAuditorResult{Status: auditorStatusSkippedReceiptProfile, Detail: profileGuidance}, nil
+		}
+		switch err := receiptinput.RefuseDoctorTree(auditorRecorderDir, "init", "the evidence corpus auditor", receiptinput.MaxDoctorFiles); {
+		case errors.Is(err, receiptinput.ErrUnsupported):
+			return &initAuditorResult{Status: auditorStatusSkippedReceiptProfile, Detail: profileGuidance}, nil
+		case err != nil && !errors.Is(err, os.ErrNotExist):
+			return &initAuditorResult{Status: auditorStatusSkippedEvidenceAccess, Detail: err.Error()}, nil
+		}
 	}
 
 	if unavailable, reason := evidenceAuditorUserSystemdUnavailable(cmd.Context()); unavailable {
@@ -463,24 +600,6 @@ func runEvidenceAuditorPhase(cmd *cobra.Command, opts initOptions, cfg *config.C
 		return &initAuditorResult{Status: auditorStatusSkippedNoSystemd, Detail: reason}, nil
 	}
 
-	auditorRecorderDir := cfg.FlightRecorder.Dir
-	installAuditor := result.Setup.Written
-	skipStatus := auditorStatusSkippedNoRecorderDir
-	skipReason := "existing config configures no flight_recorder.dir to audit"
-	if result.Setup.SkippedExsting {
-		// Preserve init's historic no-op behavior for an arbitrary existing
-		// config. A previously generated, valid config is enough to repair a
-		// missing managed auditor on rerun without rewriting the config.
-		existing, loadErr := config.Load(configPath)
-		switch {
-		case loadErr != nil:
-			skipStatus = auditorStatusSkippedUnreadableConfig
-			skipReason = fmt.Sprintf("existing config could not be read: %v", loadErr)
-		case existing.FlightRecorder.Dir != "":
-			auditorRecorderDir = existing.FlightRecorder.Dir
-			installAuditor = true
-		}
-	}
 	if !installAuditor {
 		if !opts.jsonOutput {
 			_, _ = fmt.Fprintf(w, "  Evidence corpus auditor: skipped (%s)\n\n", skipReason)
@@ -546,7 +665,6 @@ func printDiscoverPhase(w io.Writer, report *discover.Report) {
 
 	if report.Summary.Unprotected > 0 {
 		_, _ = fmt.Fprintf(w, "  %d server(s) are not wrapped through pipelock.\n", report.Summary.Unprotected)
-		_, _ = fmt.Fprintln(w, "  Run 'pipelock discover --generate' for wrapper suggestions.")
 	}
 	if report.Summary.Unconfirmed > 0 {
 		_, _ = fmt.Fprintf(w, "  %d server(s) have wrappers in checked files; actual client launches are unconfirmed.\n", report.Summary.Unconfirmed)
@@ -583,24 +701,165 @@ func buildConfigFromPreset(cfg *config.Config, report *discover.Report) (*config
 	return cfg, nil
 }
 
+// writeConfig saves the config, replacing a file that is already there.
 func writeConfig(cfg *config.Config, configPath, preset string) error {
+	return saveConfig(cfg, configPath, preset, os.O_TRUNC)
+}
+
+// writeNewConfig saves the config only if no file is there. Two setups started
+// together must not end with one config naming the other's certificate
+// authority.
+func writeNewConfig(cfg *config.Config, configPath, preset string) error {
+	return saveConfig(cfg, configPath, preset, os.O_EXCL)
+}
+
+func saveConfig(cfg *config.Config, configPath, preset string, openFlag int) error {
 	dir := filepath.Dir(configPath)
 	if err := os.MkdirAll(dir, 0o750); err != nil {
 		return fmt.Errorf("creating directory %s: %w", dir, err)
 	}
 
-	data, err := yaml.Marshal(cfg)
+	written := cfg.Clone()
+	omitInertInitEvidence(written)
+	data, err := yaml.Marshal(written)
 	if err != nil {
 		return fmt.Errorf("marshaling config: %w", err)
 	}
 
-	header := fmt.Sprintf("# Pipelock config (%s preset)\n# Generated by: pipelock init --preset %s\n# Docs: https://github.com/luckyPipewrench/pipelock/blob/main/docs/configuration.md\n\n", preset, preset)
+	header := fmt.Sprintf("# Pipelock config (%s preset)\n# Generated by: pipelock init --preset %s\n# Docs: https://github.com/pipelab-org/pipelock/blob/main/docs/configuration.md\n\n", preset, preset)
 
-	if err := os.WriteFile(configPath, []byte(header+string(data)), 0o600); err != nil {
-		return fmt.Errorf("writing %s: %w", configPath, err)
+	if cfg.Logging.File == initAuditLogFile {
+		auditPath := filepath.Join(dir, initAuditLogFile)
+		same, err := cliutil.SamePathIdentity(configPath, auditPath)
+		if err != nil {
+			return fmt.Errorf("comparing config output %q with audit log %q: %w", configPath, auditPath, err)
+		}
+		// Reserve the audit basename on case-insensitive filesystems too,
+		// where a differently cased name can alias a file yet to be created.
+		if same || strings.EqualFold(filepath.Base(configPath), initAuditLogFile) {
+			return fmt.Errorf("config output and audit log must use different paths: %q and %q", configPath, auditPath)
+		}
 	}
 
+	if err := prepareInitAuditFile(cfg, dir); err != nil {
+		return err
+	}
+
+	f, err := os.OpenFile(filepath.Clean(configPath), os.O_WRONLY|os.O_CREATE|openFlag, 0o600)
+	if err != nil {
+		return fmt.Errorf("writing %s: %w", configPath, err)
+	}
+	return fillConfigFile(f, header+string(data), openFlag&os.O_EXCL != 0)
+}
+
+// fillConfigFile writes and closes f. If that fails for a file this call
+// created, the partial file is removed so that rerunning init starts clean. A
+// file that was already there is never removed.
+func fillConfigFile(f *os.File, content string, created bool) error {
+	_, err := f.WriteString(content)
+	if err = errors.Join(err, f.Close()); err == nil {
+		return nil
+	}
+	if created {
+		err = errors.Join(err, os.Remove(f.Name()))
+	}
+	return fmt.Errorf("writing %s: %w", f.Name(), err)
+}
+
+// prepareInitAuditFile makes sure the audit log init points at is a private
+// regular file before the proxy appends to it. The audit logger appends to an
+// existing file as-is, so init refuses a path that is not a regular file or
+// that other users can read, rather than silently changing the operator's
+// permissions.
+func prepareInitAuditFile(cfg *config.Config, configDir string) error {
+	if cfg.Logging.File != initAuditLogFile {
+		return nil
+	}
+	path := filepath.Join(configDir, initAuditLogFile)
+	info, err := os.Lstat(path)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		f, createErr := os.OpenFile(filepath.Clean(path), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if createErr != nil {
+			return fmt.Errorf("creating audit log %s: %w", path, createErr)
+		}
+		return f.Close()
+	case err != nil:
+		return fmt.Errorf("checking audit log %s: %w", path, err)
+	case !info.Mode().IsRegular():
+		return fmt.Errorf("audit log path %s exists and is not a regular file; move it aside and rerun init", path)
+	case secperm.TooPermissive(info.Mode().Perm(), 0o077):
+		return fmt.Errorf("existing audit log %s is readable by other users (mode %#o); run chmod 600 %s or remove it, then rerun init", path, info.Mode().Perm(), path)
+	}
 	return nil
+}
+
+// applyInitAuditLog gives a fresh init config a local audit file while keeping
+// stdout. explain event reads that file. Presets that already name a file or
+// a non-stdout output are left alone.
+func applyInitAuditLog(cfg *config.Config) {
+	if cfg.Logging.File != "" {
+		return
+	}
+	if cfg.Logging.Output != "" && cfg.Logging.Output != config.DefaultLogOutput {
+		return
+	}
+	cfg.Logging.Output = config.OutputBoth
+	cfg.Logging.File = initAuditLogFile
+}
+
+// omitInertInitEvidence drops default-only blocks that v3 treats as explicit
+// legacy features when they appear in the file. Omitted evidence health stays
+// on, an omitted dashboard snapshot still follows the recorder directory, and
+// an omitted anchor keeps the default interval until an anchor point is set.
+func omitInertInitEvidence(cfg *config.Config) {
+	if !cfg.FlightRecorder.AnchorConfigured() && anchorSettingsAreDefault(cfg.FlightRecorder.Anchor) {
+		cfg.FlightRecorder.Anchor = config.FlightRecorderAnchor{}
+	}
+	if evidenceHealthIsImplicitDefault(cfg.FlightRecorder.EvidenceHealth) {
+		cfg.FlightRecorder.EvidenceHealth = config.FlightRecorderEvidenceHealth{}
+	}
+	if dashboardIsImplicitDefault(cfg.DashboardSnapshot) {
+		cfg.DashboardSnapshot = config.DashboardSnapshot{}
+	}
+}
+
+func anchorSettingsAreDefault(anchor config.FlightRecorderAnchor) bool {
+	if strings.TrimSpace(anchor.RekorURL) != "" || strings.TrimSpace(anchor.RekorKeyPath) != "" ||
+		strings.TrimSpace(anchor.LocalLog) != "" || strings.TrimSpace(anchor.LogID) != "" {
+		return false
+	}
+	if !durationIsDefaultOrEmpty(anchor.Interval, config.DefaultFlightRecorderAnchorInterval) {
+		return false
+	}
+	return anchor.ReceiptThreshold == nil || *anchor.ReceiptThreshold == config.DefaultFlightRecorderAnchorThreshold
+}
+
+func evidenceHealthIsImplicitDefault(health config.FlightRecorderEvidenceHealth) bool {
+	if health.Enabled != nil && !*health.Enabled {
+		return false
+	}
+	return durationIsDefaultOrEmpty(health.SelfAuditInterval, config.DefaultEvidenceHealthSelfAuditInterval) &&
+		durationIsDefaultOrEmpty(health.MaxAnchorLag, config.DefaultEvidenceHealthMaxAnchorLag)
+}
+
+func dashboardIsImplicitDefault(snapshot config.DashboardSnapshot) bool {
+	if snapshot.Enabled != nil && !*snapshot.Enabled {
+		return false
+	}
+	if strings.TrimSpace(snapshot.Path) != "" {
+		return false
+	}
+	return durationIsDefaultOrEmpty(snapshot.Interval, config.DefaultDashboardSnapshotInterval)
+}
+
+func durationIsDefaultOrEmpty(raw string, fallback time.Duration) bool {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return true
+	}
+	parsed, err := time.ParseDuration(raw)
+	return err == nil && parsed == fallback
 }
 
 // flightRecorderInitPaths returns the recorder directory and signing-key path
@@ -617,48 +876,49 @@ func flightRecorderInitPaths(configPath string) (dir, keyPath string) {
 		filepath.Join(configDir, "keys", "flight-recorder-signing.key")
 }
 
-// ensureFlightRecorderSigningKey creates the recorder directory and an Ed25519
-// signing key used to sign decision receipts. An existing key is reused, never
-// overwritten: the signing key anchors the receipt chain, so clobbering it would
-// orphan any receipts already on disk under the old key (they fail to resume and
-// emission bricks). Directories use 0o750 and the key file 0o600 (via
-// signing.SavePrivateKey) so the agent side cannot read pipelock's signing key.
-func ensureFlightRecorderSigningKey(keyPath, recorderDir string) error {
+// ensureFlightRecorderSigningKey authorizes an existing key before provisioning
+// files. Reuse preserves the receipt chain. Only readable, invalid key contents
+// are replaced. Record a newly saved key before writing the public sidecar so a
+// retry after a sidecar error recognizes the key init already created.
+func ensureFlightRecorderSigningKey(keyPath, recorderDir string, reuse bool, stderr io.Writer) (bool, error) {
+	var priv ed25519.PrivateKey
+	data, err := signing.ReadPrivateKeyFile(keyPath)
+	if err != nil {
+		// A missing symlink target does not make the key path itself absent.
+		_, statErr := os.Lstat(keyPath)
+		if !errors.Is(err, os.ErrNotExist) || !errors.Is(statErr, os.ErrNotExist) {
+			return false, fmt.Errorf("reading existing signing key %s: %w", keyPath, err)
+		}
+	} else if key, decodeErr := signing.DecodePrivateKey(string(data)); decodeErr == nil {
+		if checkErr := checkInitSigningKeyOrigin(keyPath, key, reuse); checkErr != nil {
+			return false, checkErr
+		}
+		priv = key
+	}
 	if err := os.MkdirAll(recorderDir, 0o750); err != nil {
-		return fmt.Errorf("creating recorder directory %s: %w", recorderDir, err)
+		return false, fmt.Errorf("creating recorder directory %s: %w", recorderDir, err)
 	}
 	if err := os.MkdirAll(filepath.Dir(keyPath), 0o750); err != nil {
-		return fmt.Errorf("creating signing key directory: %w", err)
+		return false, fmt.Errorf("creating signing key directory: %w", err)
 	}
-	switch _, statErr := os.Stat(keyPath); {
-	case statErr == nil:
-		// A key already exists. Distinguish two failure modes so we never clobber
-		// a still-valid key (which would orphan its receipt chain):
-		//   - cannot READ the file (permission drift, I/O, symlink/read failure):
-		//     abort. The bytes may be a perfectly good key we just can't read.
-		//   - readable but the bytes do not PARSE as a key (zero-byte, truncated,
-		//     wrong material): that file signed no valid chain, so regenerate
-		//     over it rather than leaving init pointing at an unusable key the
-		//     recorder would only fail to load later.
-		data, readErr := os.ReadFile(filepath.Clean(keyPath))
-		if readErr != nil {
-			return fmt.Errorf("reading existing signing key %s: %w", keyPath, readErr)
+	generated := priv == nil
+	if generated {
+		_, priv, err = signing.GenerateKeyPair()
+		if err != nil {
+			return false, fmt.Errorf("generating signing key: %w", err)
 		}
-		if priv, decodeErr := signing.DecodePrivateKey(string(data)); decodeErr == nil {
-			return writeFlightRecorderPublicKey(keyPath, priv) // reuse key, refresh public sidecar
+		if err := signing.SavePrivateKey(priv, keyPath); err != nil {
+			return false, fmt.Errorf("writing signing key %s: %w", keyPath, err)
 		}
-		// fall through: corrupt/unparseable key material -> regenerate.
-	case !errors.Is(statErr, os.ErrNotExist):
-		return fmt.Errorf("checking signing key %s: %w", keyPath, statErr)
 	}
-	_, priv, err := signing.GenerateKeyPair()
-	if err != nil {
-		return fmt.Errorf("generating signing key: %w", err)
+	unrecorded := false
+	if generated || reuse {
+		if err := rememberInitSigningKey(priv); err != nil && !initKeyInUserConfig(keyPath) {
+			unrecorded = true
+			_, _ = fmt.Fprintf(stderr, "pipelock: warning: could not record the signing key (%v); a later init --force here will need --%s\n", err, reuseSigningKeyFlag)
+		}
 	}
-	if err := signing.SavePrivateKey(priv, keyPath); err != nil {
-		return fmt.Errorf("writing signing key %s: %w", keyPath, err)
-	}
-	return writeFlightRecorderPublicKey(keyPath, priv)
+	return unrecorded, writeFlightRecorderPublicKey(keyPath, priv)
 }
 
 func writeFlightRecorderPublicKey(keyPath string, priv ed25519.PrivateKey) error {
@@ -766,10 +1026,6 @@ func runInitCanary(cfg *config.Config) *initCanaryResult {
 	return scanCanaryResult(cfg, initCanaryURL(cfg))
 }
 
-func scanCanaryURL(cfg *config.Config, canaryURL string) bool {
-	return scanCanaryResult(cfg, canaryURL).Detected
-}
-
 func scanCanaryResult(cfg *config.Config, canaryURL string) *initCanaryResult {
 	sc, err := scanner.New(cfg)
 	if err != nil {
@@ -839,7 +1095,8 @@ func printProof(w interface{ Write([]byte) (int, error) }, result *initResult, c
 			_, _ = fmt.Fprintln(w, "  Evidence auditor:   skipped (--no-auditor)")
 		case auditorStatusSkippedDryRun:
 			_, _ = fmt.Fprintln(w, "  Evidence auditor:   skipped (dry run)")
-		case auditorStatusSkippedNoSystemd, auditorStatusSkippedNoRecorderDir, auditorStatusSkippedUnreadableConfig:
+		case auditorStatusSkippedNoSystemd, auditorStatusSkippedNoRecorderDir, auditorStatusSkippedUnreadableConfig,
+			auditorStatusSkippedReceiptProfile, auditorStatusSkippedEvidenceAccess:
 			_, _ = fmt.Fprintf(w, "  Evidence auditor:   skipped (%s)\n", result.Auditor.Detail)
 		}
 	}
@@ -856,21 +1113,12 @@ func printProof(w interface{ Write([]byte) (int, error) }, result *initResult, c
 	}
 
 	_, _ = fmt.Fprintln(w)
-	_, _ = fmt.Fprintln(w, "Next steps:")
-	if !result.Setup.Written && !result.Setup.SkippedExsting {
-		_, _ = fmt.Fprintln(w, "  Dry run checked the proposed config only. Save it before running these commands.")
+	if !result.coverageUnknown {
+		printInitCoverage(w, result, cfg)
+	} else {
+		_, _ = fmt.Fprintf(w, "What is protected: unknown. The config could not be loaded; run pipelock doctor --config %s\n\n", initCommandQuote(result.Setup.ConfigPath, runtime.GOOS))
 	}
-	if runtime.GOOS == "windows" {
-		_, _ = fmt.Fprintln(w, "  Commands below use PowerShell quoting.")
-	}
-	pathArg := initCommandQuote(result.Setup.ConfigPath, runtime.GOOS)
-	_, _ = fmt.Fprintf(w, "  pipelock check --config %s --url %s\n", pathArg, initCommandQuote(initCanaryURL(cfg), runtime.GOOS))
-	_, _ = fmt.Fprintf(w, "  pipelock doctor --config %s\n", pathArg)
-	_, _ = fmt.Fprintf(w, "  pipelock verify-install --config %s     # temporary-proxy synthetic checks\n", pathArg)
-	_, _ = fmt.Fprintf(w, "  pipelock run --config %s\n", pathArg)
-	_, _ = fmt.Fprintln(w, "  pipelock discover --generate     # wrap unprotected MCP servers")
-	_, _ = fmt.Fprintln(w, "  These checks do not prove a real client is routed through Pipelock. Verify the client's wrapper/proxy configuration and a request from that client.")
-	_, _ = fmt.Fprintln(w)
+	printInitNextSteps(w, result, cfg)
 }
 
 // canaryToken returns a synthetic AWS access key ID used for DLP detection testing.
@@ -886,8 +1134,5 @@ func canaryToken() string {
 
 // initCommandQuote renders copyable POSIX-shell or PowerShell arguments.
 func initCommandQuote(value, goos string) string {
-	if goos == "windows" {
-		return "'" + strings.ReplaceAll(value, "'", "''") + "'"
-	}
-	return shellQuote(value)
+	return cliutil.QuoteCommandArg(value, goos)
 }

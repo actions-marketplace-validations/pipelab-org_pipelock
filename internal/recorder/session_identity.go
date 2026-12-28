@@ -57,6 +57,9 @@ func (r *Recorder) AcquireSession(sessionID string) error {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.closed {
+		return errors.New("recorder is closed")
+	}
 	if r.groupSessions != nil {
 		return errors.New("recorder: single-session acquisition is unavailable for an acquired group")
 	}
@@ -172,6 +175,16 @@ func (r *Recorder) RecoverTornRunSession(base string) (string, error) {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	// Serialize recovery behind any in-flight sequence-owning rotation (size
+	// rotation or directory replacement) and drain pending current-file syncs
+	// so a waiting writer cannot resume onto the successor run.
+	for r.rotating || (r.file != nil && r.durablePending[r.fileGeneration] > 0) {
+		if r.rotating {
+			r.awaitRotationLocked()
+			continue
+		}
+		r.waitDurableForCurrentFileLocked()
+	}
 	if r.closed {
 		return "", errors.New("recorder is closed")
 	}
@@ -203,11 +216,12 @@ func (r *Recorder) RecoverTornRunSession(base string) (string, error) {
 		return "", errors.New("recorder: recovery requires a torn or failed current run")
 	}
 	predecessor := r.sessionID
+	predecessorFailure := r.durableFailure
 	if r.file != nil {
-		r.waitDurableForCurrentFileLocked()
 		if r.writer != nil && r.writer.Buffered() != 0 {
 			return "", errors.New("recorder: refusing recovery with pending buffered evidence")
 		}
+		r.releaseUnusedLocked()
 		err := errors.Join(unlockEvidenceFile(r.file), r.file.Close())
 		r.file = nil
 		r.writer = nil
@@ -226,16 +240,42 @@ func (r *Recorder) RecoverTornRunSession(base string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("recorder: acquire recovery run presence: %w", err)
 	}
+	// All syncs have settled, but callers may still be waiting to finish
+	// their tickets. Account for this run before replacing its observer
+	// queue. A late Wait must never deliver old entries after the new run.
+	r.flushSettledTicketsLocked()
 	if err := r.resumeSessionLocked(next); err != nil {
 		_ = unlockEvidenceFile(presence)
 		_ = presence.Close()
 		return "", err
 	}
+	// A torn tail can retire a run even without a failed sync ticket.
+	r.notifyRetiredSession(predecessor)
+	if predecessorFailure != nil && predecessor != "" {
+		if r.abandonedFailures == nil {
+			r.abandonedFailures = make(map[string]error)
+		}
+		r.abandonedFailures[predecessor] = predecessorFailure
+	}
 	r.runPresence = presence
 	r.fileEntryCount = 0
 	r.fileSeqStart = 0
 	r.recoveryPredecessor = predecessor
+	if r.durableCond != nil {
+		r.durableCond.Broadcast()
+	}
 	return next, nil
+}
+
+// A failed sync abandons a span. Only a completed run switch also lets
+// the observer forget that session's chain state.
+func (r *Recorder) notifyRetiredSession(session string) {
+	if observer, ok := r.observer.(interface{ ObserveRetiredSession(string) }); ok {
+		defer func() { _ = recover() }()
+		observer.ObserveRetiredSession(session)
+		return
+	}
+	r.notifyAbandonedSpan(session)
 }
 
 // RecoveryPredecessor is the damaged run abandoned by this recorder, if any.

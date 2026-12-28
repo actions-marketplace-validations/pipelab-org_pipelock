@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/jsonscan"
@@ -173,6 +174,13 @@ type HTTPMessageOptions struct {
 	// PreserveSession keeps private requests from changing the caller's
 	// session ID or listener token. Existing state still accompanies the send.
 	PreserveSession bool
+	// ObserveRoundTrip receives the transport result before HTTP status handling
+	// or error sanitization.
+	ObserveRoundTrip func(error)
+	// OnAuthRefusal receives our fixed explanation when a 4xx body is replaced
+	// by that explanation. It is not called when the upstream's own JSON-RPC
+	// error is returned, and the text holds nothing the upstream sent.
+	OnAuthRefusal func(explanation string)
 }
 
 // SendMessage POSTs msg as a JSON-RPC 2.0 request and returns a MessageReader
@@ -254,6 +262,9 @@ func (c *HTTPClient) SendMessageWithOptions(ctx context.Context, msg []byte, opt
 	}
 
 	resp, err := c.client.Do(req)
+	if opts.ObserveRoundTrip != nil {
+		opts.ObserveRoundTrip(err)
+	}
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, ctxErr
@@ -311,10 +322,13 @@ func (c *HTTPClient) SendMessageWithOptions(ctx context.Context, msg []byte, opt
 				// The body is read on the first ReadMessage, not here, so the
 				// caller's per-response timeout bounds a refusal that sends
 				// headers and then stalls, exactly as it bounds a 200 body.
-				return &clientErrorReader{resp: resp, requestID: requestID}, nil
+				return &clientErrorReader{resp: resp, requestID: requestID, onAuthRefusal: opts.OnAuthRefusal}, nil
 			}
 		}
 		_ = resp.Body.Close()
+		if refusal := authRefusal(resp); refusal != nil {
+			return nil, refusal
+		}
 		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
 
@@ -377,6 +391,20 @@ func (c *HTTPClient) SendMessageWithOptions(ctx context.Context, msg []byte, opt
 		reader = &initializeResponseReader{reader: reader, client: c, id: initializeID, generation: generation}
 	}
 	return reader, nil
+}
+
+// IsStreamingResponse reports whether an HTTP response reader carries SSE.
+func IsStreamingResponse(reader MessageReader) bool {
+	switch r := reader.(type) {
+	case *closingSSEReader:
+		return true
+	case *sessionResponseReader:
+		return IsStreamingResponse(r.reader)
+	case *initializeResponseReader:
+		return IsStreamingResponse(r.reader)
+	default:
+		return false
+	}
 }
 
 // sessionResponseReader defers header-state admission until a framed message
@@ -482,9 +510,10 @@ const UpstreamRequestFailedMessage = "pipelock: upstream error: upstream HTTP re
 // caller is answered without any upstream bytes. A notification never gets
 // here: it has no ID to answer.
 type clientErrorReader struct {
-	resp      *http.Response
-	requestID json.RawMessage
-	done      bool
+	resp          *http.Response
+	requestID     json.RawMessage
+	onAuthRefusal func(string)
+	done          bool
 }
 
 func (r *clientErrorReader) ReadMessage() ([]byte, error) {
@@ -502,7 +531,14 @@ func (r *clientErrorReader) ReadMessage() ([]byte, error) {
 	if err == nil && IsClientErrorReply(body, r.requestID) {
 		return body, nil
 	}
-	return sanitizedClientErrorReply(r.requestID), nil
+	message := UpstreamRequestFailedMessage
+	if refusal := authRefusal(r.resp); refusal != nil {
+		message = "pipelock: upstream error: " + refusal.Error()
+		if r.onAuthRefusal != nil {
+			r.onAuthRefusal(refusal.Error())
+		}
+	}
+	return sanitizedClientErrorReply(r.requestID, message), nil
 }
 
 // Close releases the body so a caller can abort a read that stalls.
@@ -511,10 +547,10 @@ func (r *clientErrorReader) Close() error {
 }
 
 // sanitizedClientErrorReply is composed directly rather than encoded: id is a
-// JSON string or number already accepted by httpRPCID, and the rest is
-// constant, so the bytes are exactly what an encoder would produce.
-func sanitizedClientErrorReply(id json.RawMessage) []byte {
-	return []byte(`{"jsonrpc":"2.0","id":` + string(id) + `,"error":{"code":-32003,"message":"` + UpstreamRequestFailedMessage + `"}}`)
+// JSON string or number already accepted by httpRPCID, and message is one of our
+// constants, so the bytes are exactly what an encoder would produce.
+func sanitizedClientErrorReply(id json.RawMessage, message string) []byte {
+	return []byte(`{"jsonrpc":"2.0","id":` + string(id) + `,"error":{"code":-32003,"message":"` + message + `"}}`)
 }
 
 // IsClientErrorReply reports whether body is a JSON-RPC error answering id.
@@ -540,19 +576,36 @@ func IsUncorrelatedErrorReply(body []byte) bool {
 	return ok && string(replyID) == "null"
 }
 
+// IsValidatedErrorReplyWithoutResult reports whether a key-validated JSON-RPC
+// message is an error response with an absent or null result. The caller must
+// reject duplicate and case-aliased protocol keys before calling.
+func IsValidatedErrorReplyWithoutResult(body []byte) bool {
+	id, ok := parseJSONRPCErrorReply(body, true)
+	return ok && (httpRPCID(id) != nil || string(id) == "null")
+}
+
 // jsonRPCErrorReplyID returns the raw ID of body when body is exactly a
 // JSON-RPC 2.0 error: no result, method or params, an error object with an
 // integer code and a string message, and no duplicate or case-folded envelope
 // keys a client might read instead.
 func jsonRPCErrorReplyID(body []byte) (json.RawMessage, bool) {
-	var reply map[string]json.RawMessage
-	if json.Unmarshal(body, &reply) != nil || jsonscan.RejectDuplicateKeys(body) != nil ||
+	if jsonscan.RejectDuplicateKeys(body) != nil ||
 		jsonscan.RejectCaseFoldedAliases(body, "jsonrpc", "id", "method", "result", "error", "params") != nil {
 		return nil, false
 	}
+	return parseJSONRPCErrorReply(body, false)
+}
+
+func parseJSONRPCErrorReply(body []byte, allowNullResult bool) (json.RawMessage, bool) {
+	var reply map[string]json.RawMessage
+	if json.Unmarshal(body, &reply) != nil {
+		return nil, false
+	}
+	result := reply["result"]
+	noResult := result == nil || (allowNullResult && string(result) == "null")
 	var version string
 	if json.Unmarshal(reply["jsonrpc"], &version) != nil || version != "2.0" ||
-		reply["method"] != nil || reply["result"] != nil || reply["params"] != nil ||
+		reply["method"] != nil || reply["params"] != nil || !noResult ||
 		!validJSONRPCErrorObject(reply["error"]) {
 		return nil, false
 	}
@@ -642,6 +695,13 @@ func (r *initializeResponseReader) Close() error {
 	return r.reader.Close()
 }
 
+// IsHTTPAcknowledgement reports whether the POST was accepted without a
+// response body. The acknowledgement does not contain a JSON-RPC reply.
+func IsHTTPAcknowledgement(reader MessageReader) bool {
+	_, ok := reader.(*emptyReader)
+	return ok
+}
+
 // emptyReader returns io.EOF on every ReadMessage call.
 // Used for 202 Accepted responses where the server has no payload.
 type emptyReader struct{}
@@ -694,17 +754,16 @@ func (r *SingleMessageReader) Close() error {
 type closingSSEReader struct {
 	sse    *SSEReader
 	body   io.ReadCloser
-	closed bool
+	closed atomic.Bool
 }
 
 func (r *closingSSEReader) ReadMessage() ([]byte, error) {
-	if r.closed {
+	if r.closed.Load() {
 		return nil, io.EOF
 	}
 	msg, err := r.sse.ReadMessage()
 	if err != nil {
-		r.closed = true
-		r.body.Close() //nolint:errcheck,gosec // best-effort cleanup on stream end
+		_ = r.Close()
 		return nil, err
 	}
 	return msg, nil
@@ -714,6 +773,9 @@ func (r *closingSSEReader) ReadMessage() ([]byte, error) {
 // slow or hung SSE upstream (e.g. an MCP response timeout). Safe to call more
 // than once; a redundant close is ignored.
 func (r *closingSSEReader) Close() error {
+	if !r.closed.CompareAndSwap(false, true) {
+		return nil
+	}
 	return r.body.Close()
 }
 
@@ -721,6 +783,12 @@ func (r *closingSSEReader) Close() error {
 // Returns a MessageReader yielding SSE events. Returns an error if the server
 // responds with 405 (doesn't support GET stream) or other error status.
 func (c *HTTPClient) OpenGETStream(ctx context.Context) (MessageReader, error) {
+	return c.OpenObservedGETStream(ctx, nil)
+}
+
+// OpenObservedGETStream calls observed after receiving HTTP response headers
+// and before validating the stream. No client mutex is held during the call.
+func (c *HTTPClient) OpenObservedGETStream(ctx context.Context, observed func()) (MessageReader, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.url, nil)
 	if err != nil {
 		return nil, fmt.Errorf("creating GET request: %w", err)
@@ -748,12 +816,19 @@ func (c *HTTPClient) OpenGETStream(ctx context.Context) (MessageReader, error) {
 	}
 	c.sessionMu.Unlock()
 
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	resp, err := c.client.Do(req)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, ctxErr
 		}
 		return nil, ErrUpstreamRequestFailed
+	}
+
+	if observed != nil {
+		observed()
 	}
 
 	if resp.StatusCode == http.StatusMethodNotAllowed {

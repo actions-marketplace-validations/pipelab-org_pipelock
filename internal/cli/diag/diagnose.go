@@ -102,6 +102,9 @@ Exit codes:
 			if err != nil {
 				return cliutil.ExitCodeError(2, err)
 			}
+			for _, w := range cfg.LegacyAskWarnings() {
+				_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "pipelock: warning: %s: %s\n", w.Field, w.Message)
+			}
 
 			// Disable SSRF so mock upstream at 127.0.0.1 is reachable.
 			cfg.Internal = nil
@@ -169,6 +172,10 @@ func runDiagnose(cmd *cobra.Command, cfg *config.Config, cfgLabel string, jsonOu
 	p, pErr := proxy.New(cfg, logger, sc, m)
 	if pErr != nil {
 		return fmt.Errorf("creating proxy: %w", pErr)
+	}
+	defer p.Close()
+	if err := p.LoadCertCache(cfg); err != nil {
+		return cliutil.ExitCodeError(2, err)
 	}
 
 	// Start temp proxy using the composed handler.

@@ -19,11 +19,14 @@ import (
 	"github.com/gobwas/ws"
 	gobwasutil "github.com/gobwas/ws/wsutil"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/killswitch"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/jsonrpc"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/tools"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/transport"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
 )
+
+const duplicateResultReply = `{"jsonrpc":"2.0","id":1,"result":{},"result":{}}`
 
 func responseStateReader(t *testing.T, kind, raw string) transport.MessageReader {
 	t.Helper()
@@ -51,7 +54,7 @@ func TestResponseKeyRejectionPreservesOutcomeReceipts(t *testing.T) {
 			name, raw   string
 			wantOutcome bool
 		}{
-			{"duplicate", `{"jsonrpc":"2.0","id":1,"result":{},"result":{}}`, true},
+			{"duplicate", duplicateResultReply, true},
 			{"alias", `{"jsonrpc":"2.0","id":1,"Result":{}}`, true},
 			{"nested-alias", `{"jsonrpc":"2.0","id":1,"result":{"Content":[]}}`, true},
 			{"duplicate-id", `{"jsonrpc":"2.0","id":1,"id":2,"result":{}}`, false},
@@ -110,6 +113,60 @@ func TestResponseKeyRejectionPreservesOutcomeReceipts(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestRejectedResponseOutcomeReadiness(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		held, committed bool
+	}{
+		{name: "uncommitted", held: true},
+		{name: "committed", held: true, committed: true},
+		{name: "ordinary"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			id := json.RawMessage("1")
+			tracker := NewRequestTracker()
+			tracked := TrackedRequestOutcome{
+				Receipt: receipt.EmitOpts{ActionID: receipt.NewActionID()},
+				handle:  &mcpOutcomeHandle{},
+				Method:  methodToolsCall,
+			}
+			if tc.held {
+				tracked.readyToCorrelate = &atomic.Bool{}
+				tracked.readyToCorrelate.Store(tc.committed)
+			}
+			registration := tracker.trackOutcome(id, tracked)
+			if registration == nil {
+				t.Fatal("request was not registered")
+			}
+			var diagnostics []string
+			opts := buildTestOpts(testInputScanner(t))
+			opts.WarnContext = t.Context()
+			opts.bufferedResponseOutcome = func(status, reason string, _ int64) {
+				diagnostics = append(diagnostics, status+"/"+reason)
+			}
+			reader := responseStateReader(t, "stdio", duplicateResultReply)
+			if _, err := ForwardScanned(reader, transport.NewStdioWriter(io.Discard), io.Discard, tracker, opts); err != nil {
+				t.Fatal(err)
+			}
+			if tc.held && !tc.committed {
+				if len(diagnostics) != 0 {
+					t.Errorf("unsent request recorded a diagnostic: %v", diagnostics)
+				}
+				if got, ok := tracker.takeOwnedOutcome(id, registration); !ok || got.handle != tracked.handle {
+					t.Error("unsent request lost its owned registration")
+				}
+				return
+			}
+			if len(diagnostics) != 1 || diagnostics[0] != "error/response_key_validation" {
+				t.Fatalf("diagnostics = %v, want response key validation error", diagnostics)
+			}
+			if _, ok := tracker.takeOwnedOutcome(id, registration); ok {
+				t.Error("terminal diagnostic left the registration pending")
+			}
+		})
 	}
 }
 
@@ -448,6 +505,66 @@ func TestHTTPResponseKeyRejectionDefersProtocolNegotiation(t *testing.T) {
 			}
 			if got := <-seen; got != want {
 				t.Fatalf("next request protocol=%q want=%q", got, want)
+			}
+		})
+	}
+}
+
+func TestPairedResponseRefusalSettles(t *testing.T) {
+	for _, tc := range []struct {
+		name, raw, reason string
+		kill              bool
+	}{
+		{"malformed keys", `{"jsonrpc":"2.0","id":1,"result":{},"result":{}}`, "response_key_validation", false},
+		{"ambiguous id", `{"jsonrpc":"2.0","id":1,"id":2,"result":{}}`, "", false},
+		{"kill switch", `{"jsonrpc":"2.0","id":1,"result":{}}`, "kill_switch", true},
+		{"server request", `{"jsonrpc":"2.0","id":1,"method":"ping"}`, "", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			emitter, rec, dir, key := newReceiptTestHarness(t)
+			intent := receipt.EmitOpts{ActionID: receipt.NewActionID(), Verdict: config.ActionAllow, Transport: "mcp_stdio", Target: "tool:lookup", MCPMethod: methodToolsCall}
+			var outcome TrackedRequestOutcome
+			if _, err := EmitMCPDecision(emitter, nil, nil, MCPDecision{
+				Receipt: intent, RequireReceipt: true, RequiredMode: true, outcome: &outcome,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			tracker := NewRequestTracker()
+			tracker.TrackOutcome(json.RawMessage("1"), outcome)
+			opts := buildTestOpts(testInputScanner(t))
+			opts.ReceiptEmitter = emitter
+			opts.RequireReceipts = true
+			if tc.kill {
+				opts.KillSwitch = killswitch.New(config.Defaults())
+				opts.KillSwitch.SetAPI(true)
+			}
+			var out bytes.Buffer
+			if _, err := ForwardScanned(responseStateReader(t, "stdio", tc.raw), transport.NewStdioWriter(&out), io.Discard, tracker, opts); err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Contains(out.Bytes(), []byte(`"error"`)) {
+				t.Fatalf("denied reply did not produce a client error: %s", out.String())
+			}
+			if err := rec.Close(); err != nil {
+				t.Fatal(err)
+			}
+			records := readActionReceipts(t, dir)
+			if tc.reason == "" {
+				if !tracker.HasPending() || len(records) != 1 {
+					t.Fatalf("unattributable reply affected the request: pending=%t receipts=%d", tracker.HasPending(), len(records))
+				}
+				return
+			}
+			if tracker.HasPending() || len(records) != 2 {
+				t.Fatalf("denial left its request open: pending=%t receipts=%d", tracker.HasPending(), len(records))
+			}
+			terminal := records[1]
+			if err := receipt.VerifyWithKey(terminal, key); err != nil {
+				t.Fatal(err)
+			}
+			if a := terminal.ActionRecord; a.ActionID != intent.ActionID ||
+				a.DecisionPhase != receipt.DecisionPhaseOutcome || !strings.Contains(a.Pattern, "reason="+tc.reason) {
+				t.Fatalf("denial did not sign the request outcome: %+v", a)
 			}
 		})
 	}

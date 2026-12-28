@@ -26,9 +26,11 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/contract/proxydecision"
+	"github.com/luckyPipewrench/pipelock/internal/httpstream"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
+	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
 
 // TestInterceptOutcomeResponseFlushBeforeReceipt checks delivery while outcome storage is blocked.
@@ -91,8 +93,8 @@ func TestInterceptOutcomeResponseFlushBeforeReceipt(t *testing.T) {
 				rt := roundTripperFunc(func(r *http.Request) (*http.Response, error) {
 					header := http.Header{"Content-Type": {contentType}}
 					if surface != "buffered" {
-						// Streaming retains the upstream framing; no length is
-						// synthesized by the intercept handler.
+						// An exempt response keeps the upstream framing. An event
+						// stream drops it. The handler synthesizes no length.
 						header.Set("Content-Length", strconv.Itoa(len(payload)))
 					}
 					return &http.Response{StatusCode: http.StatusOK, Header: header, Body: io.NopCloser(strings.NewReader(payload)), Request: r}, nil
@@ -125,9 +127,21 @@ func TestInterceptOutcomeResponseFlushBeforeReceipt(t *testing.T) {
 					resp, readErr := http.ReadResponse(bufio.NewReader(tlsConn), req)
 					if readErr == nil {
 						defer func() { _ = resp.Body.Close() }()
-						if resp.StatusCode != http.StatusOK || resp.ContentLength != int64(len(payload)) || len(resp.TransferEncoding) != 0 {
+						switch {
+						case surface == "sse" && (resp.StatusCode != http.StatusOK || resp.ContentLength != -1):
+							readErr = errors.New("event stream kept the upstream length or lost its success status")
+						case surface == "sse":
+							// The scanner can change the byte count, so the end
+							// of the stream follows the outcome. Its events don't
+							// wait for storage.
+							body := make([]byte, len(payload))
+							_, readErr = io.ReadFull(resp.Body, body)
+							if readErr == nil && string(body) != payload {
+								readErr = errors.New("unexpected event: " + string(body))
+							}
+						case resp.StatusCode != http.StatusOK || resp.ContentLength != int64(len(payload)) || len(resp.TransferEncoding) != 0:
 							readErr = errors.New("response missing exact framing or success status")
-						} else {
+						default:
 							var body []byte
 							body, readErr = io.ReadAll(resp.Body)
 							if readErr == nil && string(body) != payload {
@@ -139,7 +153,7 @@ func TestInterceptOutcomeResponseFlushBeforeReceipt(t *testing.T) {
 				}()
 				select {
 				case <-storage.entered:
-				case <-time.After(5 * time.Second):
+				case <-time.After(testwait.Deadline(5 * time.Second)):
 					t.Fatal("outcome emitter did not enter storage")
 				}
 				select {
@@ -147,7 +161,7 @@ func TestInterceptOutcomeResponseFlushBeforeReceipt(t *testing.T) {
 					if err != nil {
 						t.Fatalf("response not delivered while outcome storage blocked: %v", err)
 					}
-				case <-time.After(5 * time.Second):
+				case <-time.After(testwait.Deadline(5 * time.Second)):
 					t.Fatal("response buffered behind outcome storage")
 				}
 				if failures.Load() != 0 {
@@ -165,7 +179,7 @@ func TestInterceptOutcomeResponseFlushBeforeReceipt(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-				case <-time.After(5 * time.Second):
+				case <-time.After(testwait.Deadline(5 * time.Second)):
 					t.Fatal("tunnel did not finish after outcome release")
 				}
 				wantFailures := int32(0)
@@ -378,7 +392,7 @@ func TestInterceptTunnelOutcomeFlushStalledClient(t *testing.T) {
 			if err != nil {
 				t.Errorf("tunnel exit: %v", err)
 			}
-		case <-time.After(3 * time.Second):
+		case <-time.After(testwait.Deadline(3 * time.Second)):
 			t.Error("tunnel did not exit")
 		}
 	})
@@ -396,10 +410,10 @@ func TestInterceptTunnelOutcomeFlushStalledClient(t *testing.T) {
 	// After the TLS handshake and request, the client never reads a response.
 	select {
 	case ar := <-observed:
-		if ar.Verdict != config.ActionAllow || ar.Pattern != "status=200 bytes=unknown reason=incomplete" {
+		if ar.Verdict != config.ActionAllow || ar.Pattern != "status=200 bytes=unknown reason="+httpstream.Cancelled {
 			t.Fatalf("stalled tunnel outcome = %+v", ar)
 		}
-	case <-time.After(3 * time.Second):
+	case <-time.After(testwait.Deadline(3 * time.Second)):
 		t.Fatal("inner HTTP flush prevented outcome storage")
 	}
 }

@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptrace"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -28,6 +29,9 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	contractruntime "github.com/luckyPipewrench/pipelock/internal/contract/runtime"
 	"github.com/luckyPipewrench/pipelock/internal/decide"
+	"github.com/luckyPipewrench/pipelock/internal/edition"
+	"github.com/luckyPipewrench/pipelock/internal/egressevidence"
+	"github.com/luckyPipewrench/pipelock/internal/egressobserve"
 	"github.com/luckyPipewrench/pipelock/internal/envelope"
 	"github.com/luckyPipewrench/pipelock/internal/httpstream"
 	"github.com/luckyPipewrench/pipelock/internal/killswitch"
@@ -56,14 +60,28 @@ func interceptAdaptiveScope(ic *InterceptContext) string {
 	return adaptiveScopeForHost(ic.TargetHost)
 }
 
-func interceptEscalationLevel(ic *InterceptContext) int {
+// interceptEnforcement returns the tunnel destination with the higher threat
+// level, and that level. Findings are still recorded under interceptAdaptiveScope.
+func interceptEnforcement(ic *InterceptContext) (string, int) {
+	scope := interceptAdaptiveScope(ic)
 	if ic == nil || ic.Recorder == nil {
-		return 0
+		return scope, 0
 	}
-	if sess, ok := ic.Recorder.(*SessionState); ok && sess != nil {
-		return sess.EffectiveEscalationLevel(interceptAdaptiveScope(ic))
+	sess, ok := ic.Recorder.(*SessionState)
+	if !ok || sess == nil {
+		return scope, ic.Recorder.EscalationLevel()
 	}
-	return ic.Recorder.EscalationLevel()
+	return strongerScope(sess, scope, sess.EffectiveEscalationLevel(scope), ic.RequestedAddress)
+}
+
+func interceptEnforcementScope(ic *InterceptContext) string {
+	scope, _ := interceptEnforcement(ic)
+	return scope
+}
+
+func interceptEscalationLevel(ic *InterceptContext) int {
+	_, level := interceptEnforcement(ic)
+	return level
 }
 
 func interceptContractLoader(ic *InterceptContext) *contractruntime.Loader {
@@ -91,18 +109,23 @@ func interceptSizeExemptScanBudget(ic *InterceptContext) *sizeExemptScanBudget {
 type InterceptContext struct {
 	TargetHost string
 	TargetPort string
+	// RequestedAddress is the address the client asked for when it named
+	// TargetHost only in its ClientHello. Response bytes count against both.
+	RequestedAddress string
 
-	Config    *config.Config
-	Scanner   *scanner.Scanner
-	CertCache *certgen.CertCache
-	Logger    *audit.Logger
-	Metrics   *metrics.Metrics
+	Config          *config.Config
+	Scanner         *scanner.Scanner
+	RateReservation *scanner.RateReservation
+	CertCache       *certgen.CertCache
+	Logger          *audit.Logger
+	Metrics         *metrics.Metrics
 
-	ClientIP  string
-	RequestID string
-	Agent     string
-	Profile   string
-	ActorAuth envelope.ActorAuth
+	ClientIP    string
+	RequestID   string
+	Agent       string
+	Profile     string
+	ActorAuth   envelope.ActorAuth
+	attribution edition.Attribution
 	// Correlation is the vetted emit.correlation_header tag from the CONNECT
 	// request. Tunnel-level events carry it; each inner request uses its own
 	// header value when present and falls back to this one otherwise.
@@ -118,14 +141,34 @@ type InterceptContext struct {
 	Redaction      *redactionRuntime
 	Proxy          *Proxy
 	// receiptShard is selected once for each decrypted inner HTTP request.
-	receiptShard    receipt.EmitOpts
-	EnvelopeEmitter *envelope.Emitter
+	receiptShard     receipt.EmitOpts
+	receiptHeader    http.Header
+	activity         *handlerDecision
+	upstreamAdmitted bool
+	tunnelAdmission  receipt.EmitOpts
+	EnvelopeEmitter  *envelope.Emitter
 	// EnvelopeEmitterSet distinguishes an explicit nil admission snapshot
 	// from tests that omitted the snapshot entirely.
 	EnvelopeEmitterSet   bool
 	Recorder             session.Recorder
+	taintRecorder        session.Recorder
+	taintConfig          *config.Config
+	taintConfigCache     *interceptTaintConfigCache
+	taintIngress         httpTaintIngress
+	taint                taintDecision
+	taintTask            forwardTaskAction
+	slackStartup         slackIdentityStartup
 	KillSwitch           *killswitch.Controller
+	strictKillSwitch     bool
 	sizeExemptScanBudget *sizeExemptScanBudget
+}
+
+// recordDomainBytes charges response bytes to the destination's data budget.
+func (ic *InterceptContext) recordDomainBytes(n int) {
+	ic.Scanner.RecordRequest(strings.ToLower(ic.TargetHost), n)
+	if ic.RequestedAddress != "" {
+		ic.Scanner.RecordRequest(ic.RequestedAddress, n)
+	}
 }
 
 // Validate checks that required fields are set. Returns an error if any
@@ -203,6 +246,16 @@ func interceptRecordFinding(ic *InterceptContext, sig session.SignalType, scanne
 // Loads the emitter from ic.Proxy at call time so long-lived tunnels always use
 // the current emitter (including after key rotation on reload).
 func interceptEmitReceipt(ic *InterceptContext, opts receipt.EmitOpts) error {
+	return interceptEmitBoundaryReceipt(ic, opts, boundaryUpstreamSend)
+}
+
+func interceptEmitResponseReceipt(ic *InterceptContext, opts receipt.EmitOpts) error {
+	return interceptEmitBoundaryReceipt(ic, opts, boundaryDownstreamDelivery)
+}
+
+func interceptEmitBoundaryReceipt(ic *InterceptContext, opts receipt.EmitOpts, boundary string) error {
+	ic.activity.observeRefusal(opts.Verdict)
+	opts = withInterceptTaint(ic, opts)
 	if ic.Proxy == nil {
 		if ic.Config != nil && ic.Config.FlightRecorder.RequireReceipts {
 			if ic.Logger != nil {
@@ -215,7 +268,23 @@ func interceptEmitReceipt(ic *InterceptContext, opts receipt.EmitOpts) error {
 	if ic.Config != nil {
 		opts = withReceiptConfig(opts, ic.Config)
 	}
+	if ic.Proxy.v3ReceiptsEnabled() && opts.Verdict == config.ActionBlock {
+		v3Opts := opts
+		if ic.upstreamAdmitted || boundary == boundaryDownstreamDelivery {
+			v3Opts.ActionID = ""
+		}
+		id := ic.Proxy.refuseEffect(receiptEffectContext(v3Opts), ic.Config, v3Opts, boundary)
+		if ic.receiptHeader != nil {
+			blockreason.SetRecordedReceipt(ic.receiptHeader, id)
+		}
+		if ic.Proxy.receiptEmitterPtr.Load() == nil && ic.Proxy.receiptGroupPtr.Load() == nil {
+			return nil
+		}
+	}
 	opts = withReceiptShard(opts, ic.receiptShard)
+	if opts.Layer == nativeStreamCloseLayer {
+		opts = opts.NativeTerminal()
+	}
 	if ic.Proxy.receiptGroupPtr.Load() != nil {
 		e := ic.Proxy.receiptEmitterPtr.Load()
 		if e == nil {
@@ -238,14 +307,16 @@ func interceptEmitReceipt(ic *InterceptContext, opts receipt.EmitOpts) error {
 	// current at call time so long-lived tunnels pick up the post-reload emitter.
 	_ = emitV2(&ic.Proxy.v2EmitterPtr, opts, func(err error) {
 		recordV2ReceiptEmitFailure(ic.Proxy.metrics)
-		logV2EmitFailure(ic.Logger, opts, err)
+		logV2EmitFailure(ic.Logger, &ic.Proxy.v2EmitFailLog, opts, err)
 	})
 	return nil
 }
 
 // interceptConfirmResponseOrBlock preserves the selected tunnel shard and
 // distinguishes recorder outages from response policy findings.
-func interceptConfirmResponseOrBlock(ic *InterceptContext, w http.ResponseWriter, opts receipt.EmitOpts) bool {
+func interceptConfirmResponseOrBlock(ic *InterceptContext, w http.ResponseWriter, opts receipt.EmitOpts, request ...context.Context) bool {
+	opts = withInterceptTaint(ic, opts)
+	collectReceiptResponseEvidence(opts, request)
 	if ic.Config == nil || !ic.Config.FlightRecorder.RequireReceipts {
 		return false
 	}
@@ -256,18 +327,21 @@ func interceptConfirmResponseOrBlock(ic *InterceptContext, w http.ResponseWriter
 	if ic.Proxy != nil {
 		ic.Proxy.recordRequiredReceiptBlock(err, TransportConnect)
 	}
-	writeBlockedError(w, blockInfoFor(blockreason.ReceiptEmissionFailed, receiptEmissionFailedLayer).WithRequestID(opts.RequestID), receiptEmissionBlockReason, http.StatusForbidden)
+	writeBlockedError(w, blockInfoFor(blockreason.ResponseReceiptFailed, receiptEmissionFailedLayer).WithRequestID(opts.RequestID), receiptEmissionBlockReason, http.StatusForbidden)
 	return true
 }
 
 func interceptEmitReceiptOrBlock(ic *InterceptContext, w http.ResponseWriter, actx audit.LogContext, opts receipt.EmitOpts) bool {
+	if ic.Proxy.v3ReceiptsEnabled() {
+		return false
+	}
 	var err error
-	if ic.Config != nil && ic.Config.FlightRecorder.RequireReceipts {
+	if ic.legacyReceiptsRequired() {
 		err = interceptEmitRequiredReceipt(ic, opts)
 	} else {
 		err = interceptEmitReceipt(ic, opts)
 	}
-	if err != nil && ic.Config != nil && ic.Config.FlightRecorder.RequireReceipts {
+	if err != nil && ic.legacyReceiptsRequired() {
 		if m := interceptReceiptMetrics(ic); m != nil {
 			if errors.Is(err, errReceiptEmitterUnavailable) {
 				m.RecordEmitFailure(receipt.FailReasonUnavailable)
@@ -285,6 +359,7 @@ func interceptEmitReceiptOrBlock(ic *InterceptContext, w http.ResponseWriter, ac
 }
 
 func interceptEmitRequiredReceipt(ic *InterceptContext, opts receipt.EmitOpts) error {
+	opts = withInterceptTaint(ic, opts)
 	if ic.Proxy == nil {
 		if ic.Logger != nil {
 			ic.Logger.LogError(audit.NewRequestLogContext(opts.RequestID), receiptEmissionError(opts, errReceiptEmitterUnavailable))
@@ -309,6 +384,7 @@ func interceptEmitRequiredReceipt(ic *InterceptContext, opts receipt.EmitOpts) e
 		return errReceiptEmitterUnavailable
 	}
 	opts.DecisionPhase = receipt.DecisionPhaseIntent
+	opts.RequireStorage = true
 	if err := e.EmitDurable(opts); err != nil {
 		ic.Proxy.logReceiptChannelBroken(opts, err)
 		// v1 stays authoritative: skip v2 when v1 failed to record.
@@ -316,7 +392,7 @@ func interceptEmitRequiredReceipt(ic *InterceptContext, opts receipt.EmitOpts) e
 	}
 	if err := emitRequiredV2(&ic.Proxy.v2EmitterPtr, opts, func(err error) {
 		recordV2ReceiptEmitFailure(ic.Proxy.metrics)
-		logV2EmitFailure(ic.Logger, opts, err)
+		logV2EmitFailure(ic.Logger, &ic.Proxy.v2EmitFailLog, opts, err)
 	}); err != nil {
 		if markerErr := ic.Proxy.emitReceiptFailureMarker(e, opts, "proxydecision receipt emission failed", config.ActionBlock); markerErr != nil {
 			return errors.Join(err, markerErr)
@@ -327,10 +403,12 @@ func interceptEmitRequiredReceipt(ic *InterceptContext, opts receipt.EmitOpts) e
 }
 
 func interceptEmitOutcomeReceipt(ic *InterceptContext, opts receipt.EmitOpts, verdict string, status int, bytesTransferred int64, reason string) {
-	if ic == nil || ic.Config == nil || !ic.Config.FlightRecorder.RequireReceipts {
+	if ic == nil || !ic.legacyReceiptsRequired() {
 		return
 	}
+	opts = withInterceptTaint(ic, opts)
 	opts.DecisionPhase = receipt.DecisionPhaseOutcome
+	opts.RequireStorage = true
 	opts.Verdict = verdict
 	opts.Layer = receiptOutcomeLayer
 	opts.Pattern = receiptOutcomePattern(strconv.Itoa(status), bytesTransferred, reason)
@@ -340,7 +418,7 @@ func interceptEmitOutcomeReceipt(ic *InterceptContext, opts receipt.EmitOpts, ve
 	if ic.Config != nil {
 		opts = withReceiptConfig(opts, ic.Config)
 	}
-	opts = withReceiptShard(opts, ic.receiptShard)
+	opts = withReceiptShard(opts, ic.receiptShard).NativeTerminal()
 	if group := ic.Proxy.receiptGroupPtr.Load(); group != nil {
 		if err := group.shards.Emit(opts); err != nil {
 			ic.Proxy.logReceiptChannelBroken(opts, err)
@@ -368,7 +446,7 @@ func interceptEmitOutcomeReceipt(ic *InterceptContext, opts receipt.EmitOpts, ve
 	}
 	if err := emitV2(&ic.Proxy.v2EmitterPtr, opts, func(err error) {
 		recordV2ReceiptEmitFailure(ic.Proxy.metrics)
-		logV2EmitFailure(ic.Logger, opts, err)
+		logV2EmitFailure(ic.Logger, &ic.Proxy.v2EmitFailLog, opts, err)
 	}); err != nil {
 		_ = ic.Proxy.emitReceiptFailureMarker(e, opts, "outcome receipt emission failed", config.ActionAllow)
 	}
@@ -418,19 +496,56 @@ const interceptDefaultMaxResp = 5 * 1024 * 1024 // 5MB
 // connection from verifySNI to interceptTunnel.
 type bufferedConn struct {
 	net.Conn
-	r *bufio.Reader
+	readers   []*bufio.Reader
+	remaining []int
+	readerIdx int
 }
 
 func (c *bufferedConn) Read(p []byte) (int, error) {
-	return c.r.Read(p)
+	for c.readerIdx < len(c.readers) {
+		if c.remaining[c.readerIdx] == 0 {
+			c.readerIdx++
+			continue
+		}
+		if len(p) > c.remaining[c.readerIdx] {
+			p = p[:c.remaining[c.readerIdx]]
+		}
+		n, err := c.readers[c.readerIdx].Read(p)
+		c.remaining[c.readerIdx] -= n
+		return n, err
+	}
+	return c.Conn.Read(p)
+}
+
+// CloseWrite preserves directional shutdown when the connection supports it.
+func (c *bufferedConn) CloseWrite() error {
+	if conn, ok := c.Conn.(closeWriter); ok {
+		return conn.CloseWrite()
+	}
+	return nil
 }
 
 // wrapBuffered returns a net.Conn that reads from the bufio.Reader first
 // (draining any buffered bytes from SNI peeking), then falls through to
 // the underlying connection. If nothing is buffered, returns conn as-is.
 func wrapBuffered(conn net.Conn, r *bufio.Reader) net.Conn {
-	if r.Buffered() > 0 {
-		return &bufferedConn{Conn: conn, r: r}
+	return wrapBufferedReaders(conn, r)
+}
+
+func wrapBufferedReaders(conn net.Conn, readers ...*bufio.Reader) net.Conn {
+	bufferedReaders := make([]*bufio.Reader, 0, len(readers))
+	remaining := make([]int, 0, len(readers))
+	for _, reader := range readers {
+		if reader == nil || len(bufferedReaders) > 0 && bufferedReaders[len(bufferedReaders)-1] == reader {
+			continue
+		}
+		if buffered := reader.Buffered(); buffered > 0 {
+			bufferedReaders = append(bufferedReaders, reader)
+			remaining = append(remaining, buffered)
+		}
+	}
+	if len(bufferedReaders) > 0 {
+		return &bufferedConn{Conn: conn, readers: bufferedReaders, remaining: remaining}
 	}
 	return conn
 }
@@ -590,6 +705,11 @@ func interceptTunnel(
 	// Serve blocks until the connection closes or the server is shut down.
 	// Normal termination returns http.ErrServerClosed (from srv.Close above)
 	// or net.ErrClosed (from listener). Both are expected.
+	stopCapacityClose := ic.tunnelAdmission.NativeLease.OnStop(func() {
+		// Shutdown closes idle connections and lets admitted requests finish.
+		_ = srv.Shutdown(context.WithoutCancel(ctx))
+	})
+	defer stopCapacityClose()
 	err := srv.Serve(ln)
 	close(done)
 	// HTTP/2 connection shutdown can outlive Serve: wait for the active
@@ -615,12 +735,35 @@ func newInterceptHandler(
 	target := net.JoinHostPort(ic.TargetHost, ic.TargetPort)
 	// Initialize the shared budget before taking request-local context copies.
 	_ = interceptSizeExemptScanBudget(ic)
+	taintCache := &interceptTaintConfigCache{}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w = ic.Proxy.eventLookupWriter(w)
+		taintIngress := captureHTTPTaintIngress(r)
+		r = ic.Proxy.withReceiptEvidence(r)
+		// Registered first so it runs last; see responseExposureHolds.
+		exposureHolds := &responseExposureHolds{}
+		defer exposureHolds.finish()
 		requestContext := *ic
 		ic := &requestContext
-		w = ic.Proxy.withAdaptiveRefusal(w, adaptiveRefusalOptions{config: ic.Config, agent: ic.Agent, clientIP: ic.ClientIP, auth: ic.ActorAuth, host: func() string { return ic.TargetHost }, transport: "intercept", level: func() int { return interceptEscalationLevel(ic) }})
+		ic.activity = beginDecision(r.Context(), transportInterceptReceipt)
+		defer ic.activity.finishResponse(w.Header())
+		ic.taintConfigCache = taintCache
+		ic.taintIngress = taintIngress
+		ic.receiptHeader = w.Header()
+		w = ic.Proxy.withAdaptiveRefusal(w, adaptiveRefusalOptions{config: ic.Config, agent: ic.Agent, clientIP: ic.ClientIP, auth: ic.ActorAuth, host: func() string { return ic.TargetHost }, transport: "intercept", activity: ic.activity, level: func() int { return interceptEscalationLevel(ic) }})
 		if ic.Proxy != nil {
-			ic.receiptShard = ic.Proxy.admitReceiptShard()
+			var admissionErr error
+			ic.receiptShard, admissionErr = ic.Proxy.reserveReceiptAdmission()
+			if admissionErr != nil {
+				refuseReceiptAdmission(w, admissionErr, ic.activity)
+				return
+			}
+			defer ic.receiptShard.ReleaseNativeAdmission()
+			requestCtx, stopNativeRequest := ic.Proxy.nativeRequestContext(r.Context(), w, ic.receiptShard)
+			defer stopNativeRequest()
+			warnCtx, finishWarnings := ic.Proxy.receiptWarningContext(requestCtx, ic.receiptShard)
+			defer finishWarnings()
+			r = r.WithContext(context.WithValue(warnCtx, ctxKeyReceiptShard, ic.receiptShard))
 		}
 		if !ic.Proxy.stateIdentityConfigCurrent(ic.Config, ic.ActorAuth) {
 			ic.Logger.LogBlocked(newHTTPAuditContext(r.Context(), ic.Logger, httpAuditEvent{Method: r.Method, TargetURL: r.URL.String(), ClientIP: ic.ClientIP, RequestID: ic.RequestID, Agent: ic.Agent}), "identity_reload", stateIdentityReloadReason)
@@ -644,10 +787,10 @@ func newInterceptHandler(
 		// operator can split Pipelock's own time from the destination's wait.
 		// The wrapper adds no optional interfaces; code that needs one asks
 		// the server's own writer, so no capability is advertised falsely.
-		serverWriter := w
 		timing := &interceptTimingWriter{ResponseWriter: w}
 		w = timing
 		var upstreamWait time.Duration
+		var requestBodyElapsed *time.Duration
 		// Set only when the transport reports the request fully written, so a
 		// DNS, dial, TLS or dial-guard failure records no upstream wait.
 		var reachedUpstream atomic.Bool
@@ -661,6 +804,7 @@ func newInterceptHandler(
 				SizeBytes:       timing.bytes,
 				Duration:        time.Since(reqStart),
 				Upstream:        upstreamWait,
+				RequestBody:     requestBodyElapsed,
 				ReachedUpstream: reachedUpstream.Load(),
 				RequestCanceled: r.Context().Err() != nil,
 			})
@@ -668,6 +812,9 @@ func newInterceptHandler(
 
 		// Pre-generate a single ActionID for correlation between envelope and receipt.
 		actionID := receipt.NewActionID()
+		if ic.Recorder == nil && ic.Proxy != nil && ic.Proxy.taintRecorder != nil {
+			ic.Recorder = ic.Proxy.taintRecorder
+		}
 		if ic.Recorder == nil {
 			sm := ic.SessionMgr
 			if ic.Proxy != nil {
@@ -771,30 +918,6 @@ func newInterceptHandler(
 			return
 		}
 
-		// Airlock classification of the inner request method. Read the
-		// DESTINATION-SCOPED tier of the adaptive session the airlock
-		// writer raised, via airlockTierForScope - the scoped read that fetch,
-		// forward, opaque CONNECT, and WebSocket already use - NOT the
-		// session-wide Airlock().Tier(). AirlockForScope returns a distinct
-		// per-destination state, so a normal scoped drain leaves the global
-		// tier at none; reading the global tier here would admit every
-		// intercepted inner request under a scoped quarantine (fail-open).
-		if interceptSess, ok := ic.Recorder.(*SessionState); ok && interceptSess != nil {
-			tier := airlockTierForScope(interceptSess, adaptiveScopeForHost(ic.TargetHost))
-			if tier != config.AirlockTierNone {
-				allowed, reason := ClassifyAction(tier, r.Method, TransportConnect, true)
-				if !allowed {
-					ic.Logger.LogAirlockDeny(interceptSess.key, tier, TransportConnect, r.Method, ic.ClientIP, ic.RequestID)
-					ic.Metrics.RecordAirlockDenial(tier, TransportConnect, r.Method)
-					ic.Metrics.RecordTLSRequestBlocked("airlock")
-					writeBlockedError(w,
-						blockInfoFor(blockreason.AirlockActive, "").WithRequestID(ic.RequestID),
-						"airlock: "+reason+"; "+airlockBlockDetail(adaptiveAudit{ic.Logger, ic.ClientIP, ic.RequestID}, interceptSess, ic.Config, interceptAdaptiveScope(ic), tier), http.StatusForbidden)
-					return
-				}
-			}
-		}
-
 		// Build shared audit context AFTER URL reconstruction so actx.URL
 		// contains the full intercepted URL, not just the origin-form path.
 		actx := newHTTPAuditContext(r.Context(), ic.Logger, httpAuditEvent{Method: r.Method, TargetURL: r.URL.String(), ClientIP: ic.ClientIP, RequestID: ic.RequestID, Agent: ic.Agent})
@@ -812,7 +935,7 @@ func newInterceptHandler(
 			if interceptGate.HasContractContext() {
 				opts = withContractReceipt(interceptGate, opts)
 			}
-			return opts
+			return withInterceptTaint(ic, opts)
 		}
 
 		// Scan the full URL through the DLP pipeline. The CONNECT handler only
@@ -844,8 +967,10 @@ func newInterceptHandler(
 		// IsActiveHTTP) because inner request paths belong to the upstream
 		// origin - /health and /metrics exemptions must not apply here.
 		if ic.KillSwitch != nil {
-			d := ic.KillSwitch.IsActiveForIP(ic.ClientIP)
+			d := egressKillSwitchDecision(ic.KillSwitch, ic.ClientIP, ic.strictKillSwitch)
 			if d.Active {
+				// Keep the taint evidence on the denial without reading the body.
+				initInterceptTaint(ic, r)
 				// Evaluate the contract gate purely so the kill-switch
 				// receipt carries any active-contract context (policy
 				// sources, contract hash, generation). The runtime
@@ -868,6 +993,33 @@ func newInterceptHandler(
 				return
 			}
 		}
+		// Settle an empty unknown-length HTTP/2 body before taint classifies it.
+		r = settleUnknownLengthHandshakeBody(r, unknownLengthBodyWait, ic.confirmedSlackQuery(r))
+
+		// Classify the inner request with the same destination airlock lookup
+		// as the outer CONNECT. A scoped quarantine can coexist with a
+		// normal session-wide tier.
+		if interceptSess, ok := ic.Recorder.(*SessionState); ok && interceptSess != nil {
+			for _, scope := range tunnelAdaptiveScopes(ic.TargetHost, ic.RequestedAddress) {
+				tier := airlockTierForScope(interceptSess, scope)
+				if tier != config.AirlockTierNone {
+					allowed, reason := ClassifyRequestAction(tier, r, TransportConnect, true)
+					if !allowed {
+						ic.Logger.LogAirlockDeny(interceptSess.key, tier, TransportConnect, r.Method, ic.ClientIP, ic.RequestID)
+						ic.Metrics.RecordAirlockDenial(tier, TransportConnect, r.Method)
+						ic.Metrics.RecordTLSRequestBlocked("airlock")
+						writeBlockedError(w,
+							blockInfoFor(blockreason.AirlockActive, "").WithRequestID(ic.RequestID),
+							"airlock: "+reason+"; "+airlockBlockDetail(adaptiveAudit{ic.Logger, ic.ClientIP, ic.RequestID}, interceptSess, ic.Config, scope, tier), http.StatusForbidden)
+						return
+					}
+				}
+			}
+		}
+
+		initInterceptTaint(ic, r)
+		ic.slackStartup = ic.beginSlackIdentityStartup(r)
+
 		interceptScanCtx := scanner.WithDLPWarnContext(r.Context(), scanner.DLPWarnContext{
 			Method: r.Method, URL: targetURL, Target: target,
 			ClientIP: ic.ClientIP, RequestID: ic.RequestID,
@@ -878,7 +1030,23 @@ func newInterceptHandler(
 			interceptScanCtx = scanner.WithOAuthAuthorizationPolicy(interceptScanCtx, ic.Proxy.CurrentConfig())
 		}
 		r = r.WithContext(interceptScanCtx)
-		urlResult := ic.Scanner.Scan(interceptScanCtx, targetURL)
+		issuerProof := issuerDeliveryProof{}
+		replay := ic.issuerReplayScope()
+		// replayRelieved marks a URL allowed only through replay evidence; the
+		// evidence must still be current when the request is sent.
+		replayRelieved := false
+		// numericReliefSets holds each value set that earned numeric card-join
+		// relief; every set must still be issued when the request is sent.
+		var numericReliefSets [][]string
+		numericReliefSession := ""
+		numericRelieved := false
+		evidence := ic.Proxy.newHTTPEgress(r.Context(), ic.Config, ic.Scanner, r.URL, egressevidence.TransportIntercept)
+		defer evidence.close()
+		urlCheck := ic.Metrics.BeginEgressCheck()
+		urlResult := ic.Scanner.ScanWithReservation(interceptScanCtx, targetURL, ic.RateReservation)
+		urlCheckStatus := egressobserve.URL(urlResult)
+		urlCheck.Finish(urlCheckStatus)
+		evidence.checkURL(urlCheckStatus)
 		// Count the selected scan once, as soon as the issuer rescan below has
 		// settled it. A streamed response keeps this handler open until the
 		// stream ends, so waiting for return would hide the count meanwhile.
@@ -894,9 +1062,13 @@ func newInterceptHandler(
 		// A host label is relieved only for a URL a delegated source issued, so
 		// a blocked subdomain finding enters the rescan only with that evidence.
 		issuedHostFinding := entropyFinding(urlResult) && urlResult.Scanner == scanner.ScannerSubdomainEntropy
+		// A DLP finding enters the rescan only when the request carries a
+		// query: the one relief it can receive is for views that join query
+		// values the destination itself issued.
+		joinedDLPFinding := !urlResult.Allowed && urlResult.Scanner == scanner.ScannerDLP && r.URL.RawQuery != ""
 		if (!urlResult.Allowed && urlResult.Scanner == scanner.ScannerEntropy &&
 			(strings.HasPrefix(urlResult.Reason, "high entropy query param ") ||
-				strings.HasPrefix(urlResult.Reason, "high entropy path segment "))) || issuedHostFinding {
+				strings.HasPrefix(urlResult.Reason, "high entropy path segment "))) || issuedHostFinding || joinedDLPFinding {
 			store, idStore := ic.issuerQueryStore(), ic.issuerServerIDStore()
 			session := sessionKeyFor(ic.Config, ic.Agent, ic.ClientIP, ic.ActorAuth)
 			// Evidence that the delegated source issued exactly this URL. It is
@@ -909,16 +1081,39 @@ func newInterceptHandler(
 				// which outranks a same-host issue.
 				allowKind := issuerQueryObserved
 				issuedUsed := false
+				resourceUsed := false
 				allowCtx := scanner.WithIssuerPathAllowance(interceptScanCtx, func(escapedPath string) bool {
 					if issuedURL && escapedPath == r.URL.EscapedPath() {
 						issuedUsed = true
 						allowed = true
 						return true
 					}
-					// Whole path, same origin: a link the origin itself served.
-					if store == nil || escapedPath != r.URL.EscapedPath() || !store.pathIssued(session, r.URL) {
+					if store == nil || escapedPath != r.URL.EscapedPath() {
 						return false
 					}
+					// Whole path, same origin: a link the origin itself served.
+					if store.pathIssued(session, r.URL) {
+						allowed = true
+						return true
+					}
+					// Whole path, declared resource: a file an allowed and
+					// delivered page or stylesheet declared. Only a bodyless
+					// GET or HEAD qualifies, judged from the parsed request.
+					// Path entropy is the only check this skips.
+					if !store.resourcePathIssuedContext(r.Context(), session, r.URL) || !resourceRequestShape(r) {
+						return false
+					}
+					// An HTTP/2 stream can delay its EOF while a reload or
+					// eviction removes the evidence. Recheck after that wait.
+					if ic.issuerQueryStore() != store || !store.resourcePathIssued(session, r.URL) {
+						return false
+					}
+					resourceUsed = true
+					// Keep the provenance with the decision that consumed the
+					// permission. Eviction during the rest of the rescan or its
+					// receipt must not promote this request to a fresh root. A
+					// file only its own origin declared is a root already.
+					issuerProof.derived = !store.ownFileOnly(session, r.URL)
 					allowed = true
 					return true
 				})
@@ -984,16 +1179,68 @@ func newInterceptHandler(
 					allowed = true
 					return true
 				})
-				rescanned := ic.Scanner.Scan(allowCtx, targetURL)
+				joinedUsed := false
+				numericCardJoinUsed := false
+				if joinedDLPFinding {
+					allowCtx = scanner.WithIssuerJoinedViewAllowance(allowCtx, func(escapedPath string, _ url.Values) (bool, bool) {
+						// The current generation must still vouch for the exact URL.
+						// The delegated redirect check above can wait for delivery
+						// while identity policy changes or the store is replaced.
+						if escapedPath != r.URL.EscapedPath() || !ic.issuerQueryStore().urlIssued(session, r.URL) {
+							return false, false
+						}
+						joinedUsed = true
+						return true, true
+					})
+					allowCtx = scanner.WithIssuerNumericCardJoinAllowance(allowCtx, func(values []string) bool {
+						// Require TrustedForIdentity grade and the live evidence
+						// generation, matching issuerServerIDStore.
+						if !ic.issuerServerIDStore().numericIDsIssued(session, r.URL, values) {
+							return false
+						}
+						numericCardJoinUsed = true
+						numericReliefSets = append(numericReliefSets, append([]string(nil), values...))
+						numericReliefSession = session
+						return true
+					})
+				}
+				var replayUsed bool
+				if issuerReplayAuthorityMatches(r) {
+					allowCtx = replay.scanContext(allowCtx, r.URL, &replayUsed)
+				}
+				rescanCheck := ic.Metrics.BeginEgressCheck()
+				rescanned := ic.Scanner.ScanWithReservation(allowCtx, targetURL, ic.RateReservation)
+				rescanCheckStatus := egressobserve.URL(rescanned)
+				rescanCheck.Finish(rescanCheckStatus)
+				evidence.checkURL(rescanCheckStatus)
+				if resourceUsed && allowKind == issuerQueryObserved {
+					allowKind = issuerQueryResourcePath
+				}
 				if issuedUsed {
 					allowKind = issuerQueryIssuedRedirect
 				}
-				if allowed {
+				if allowed || joinedUsed || replayUsed || numericCardJoinUsed {
 					urlResult = rescanned
 					if rescanned.Allowed {
-						// Under require_receipts the allow must be durably recorded
-						// before forwarding; nothing has been written to w yet.
-						if err := ic.Proxy.recordIssuerQueryAllow(ic.Config, actx, targetURL, ic.RequestID, ic.Agent, r.Method, allowKind, ic.receiptShard); err != nil {
+						var kinds []issuerQueryKind
+						if joinedUsed {
+							kinds = append(kinds, issuerQueryJoinedView)
+						}
+						if numericCardJoinUsed {
+							kinds = append(kinds, issuerQueryNumericCardJoin)
+							numericRelieved = true
+						}
+						if allowed {
+							kinds = append(kinds, allowKind)
+						}
+						if replayUsed {
+							kinds = append(kinds, issuerQueryReplay)
+							replayRelieved = true
+						}
+						if err := ic.recordIssuerQueryAllows(actx, r, targetURL, kinds); err != nil {
+							if refuseReceiptCapacity(w, err, ic.activity) {
+								return
+							}
 							blockedErr := newIssuerAllowReceiptBlockedRequest(err)
 							ic.Logger.LogBlocked(actx, blockedErr.layer, blockedErr.detail)
 							writeBlockedError(w,
@@ -1005,9 +1252,29 @@ func newInterceptHandler(
 				}
 			}
 		}
+		// An open tunnel is held to the address's budget too, not only a new one.
+		if urlResult.Allowed && ic.RequestedAddress != "" {
+			if spent := ic.Scanner.CheckDataBudget(ic.RequestedAddress); !spent.Allowed {
+				// Only the verdict changes. What the scan recorded about the URL
+				// still has to reach evidence if audit mode lets it through.
+				urlResult.Allowed, urlResult.Reason, urlResult.Scanner = false, spent.Reason, spent.Scanner
+				urlResult.Hint, urlResult.Score, urlResult.Class = spent.Hint, spent.Score, spent.Class
+			}
+		}
+		if evidence != nil {
+			evidence.sentURLResult(httpTarget, ic.Scanner, targetURL, withoutAgentHint(r.URL), urlResult, urlResultBlocks(ic.Config, ic.Scanner, targetURL, urlResult))
+		}
 		recordURLDecisions()
+		// Provenance is judged now, before the response exists, so evidence that
+		// is evicted while the request is in flight cannot turn a derived
+		// request into a root. The cleanliness proof stays false until the
+		// buffered response is delivered below.
+		issuerProof.derived = issuerProof.derived || ic.resourceDerived(r.URL)
 		if ic.Proxy != nil {
-			if err := ic.Proxy.recordCredentialAudienceAllows(ic.Config, actx, urlResult.CredentialAudienceAllows, TransportConnect, r.Method, targetURL, ic.RequestID, ic.Agent, ic.receiptShard); err != nil {
+			if err := ic.Proxy.recordCredentialAudienceAllows(ic.Config, actx, urlResult.CredentialAudienceAllows, TransportConnect, r.Method, targetURL, ic.RequestID, ic.Agent, withReceiptCredentialContext(ic.receiptShard, r.Context())); err != nil {
+				if refuseReceiptCapacity(w, err, ic.activity) {
+					return
+				}
 				blockedErr := newCredentialAudienceReceiptBlockedRequest(err)
 				ic.Logger.LogBlocked(actx, blockedErr.layer, blockedErr.detail)
 				writeBlockedError(w,
@@ -1067,17 +1334,16 @@ func newInterceptHandler(
 			})
 		}
 
-		// NOTE: outer guard keeps !IsProtective() (not IsAdaptiveNeutral) so
-		// that infrastructure errors still enter this branch and return 403
-		// (fail-closed). The neutral-handling is done inline below - hasFinding
-		// stays false and the signal switch skips SignalBlock.
-		if !urlResult.Allowed && !urlResult.IsProtective() {
+		// Score-neutral results still enforce the URL policy. In particular,
+		// a rate limit must not become an allow merely because it isn't a
+		// threat detection. Keep neutral scoring separate from enforcement.
+		if !urlResult.Allowed {
 			// Infrastructure errors (e.g. DNS resolver timeout) must not
 			// taint the finding flag - they are score-neutral and are not
 			// evidence of agent misbehavior. Fail-closed block still fires
 			// below; this only guards downstream "finding" logic such as
 			// clean-decay suppression.
-			if !urlResult.IsInfrastructureError() {
+			if !urlResult.IsInfrastructureError() && !urlResult.IsProtective() {
 				hasFinding = true
 			}
 			status := http.StatusForbidden
@@ -1091,7 +1357,7 @@ func newInterceptHandler(
 				//     while keeping misconfig probes visible to scoring).
 				//   - Everything else: full SignalBlock.
 				switch {
-				case urlResult.IsInfrastructureError():
+				case urlResult.IsInfrastructureError(), urlResult.IsProtective():
 					// Score-neutral: fail-closed block is still enforced below.
 				case urlResult.IsEntropyOnly():
 					// Heuristic evidence is visible but score-neutral.
@@ -1132,7 +1398,7 @@ func newInterceptHandler(
 				effectiveAction = decide.UpgradeAction(baseAction, level, &ic.Config.AdaptiveEnforcement)
 			}
 			if effectiveAction == config.ActionBlock {
-				setAdaptiveBlockDetail(w, adaptiveAudit{ic.Logger, ic.ClientIP, ic.RequestID}, ic.Recorder, ic.Config, interceptAdaptiveScope(ic), urlResult.Scanner)
+				setAdaptiveBlockDetail(w, adaptiveAudit{ic.Logger, ic.ClientIP, ic.RequestID}, ic.Recorder, ic.Config, interceptEnforcementScope(ic), urlResult.Scanner)
 				sessionKey := sessionKeyFor(ic.Config, ic.Agent, ic.ClientIP, ic.ActorAuth)
 				var m *metrics.Metrics
 				if ic.Proxy != nil {
@@ -1140,7 +1406,7 @@ func newInterceptHandler(
 				}
 				recordAdaptiveUpgrade(ic.Logger, m, adaptiveUpgrade{SessionKey: sessionKey, Level: session.EscalationLabel(level), FromAction: baseAction, ToAction: effectiveAction, Scanner: urlResult.Scanner, ClientIP: ic.ClientIP, RequestID: ic.RequestID})
 				if !urlResult.IsAdaptiveNeutral() {
-					interceptRecordFinding(ic, session.SignalWarning, urlResult.Scanner, urlResult.Reason)
+					interceptRecordFinding(ic, session.SignalZeroPointEnforcement, urlResult.Scanner, urlResult.Reason)
 				}
 				ic.Logger.LogBlockedDetail(actx, urlResult.Scanner, urlResult.Reason+" (escalated)", auditDetailFromResult(urlResult))
 				ic.Metrics.RecordTLSRequestBlocked("url_scan")
@@ -1201,7 +1467,10 @@ func newInterceptHandler(
 		// A2A header scanning: scan A2A-Extensions URIs through SSRF pipeline.
 		// Runs before body scan so header exfiltration is caught early.
 		if isA2A {
+			a2aCheck := mcp.BeginA2AHeaderCheck(ic.Metrics, r.Header)
 			a2aHdrResult := mcp.ScanA2AHeaders(r.Context(), r.Header, ic.Scanner, &ic.Config.A2AScanning)
+			a2aCheck.Finish(a2aHdrResult.EgressObservation())
+			evidence.a2a(httpA2AHeaders, a2aHdrResult, ic.Config)
 			if !a2aHdrResult.Clean {
 				// Infrastructure errors (DNS resolver failures on A2A-Extensions
 				// URIs) block the request but must not taint the finding flag -
@@ -1263,6 +1532,7 @@ func newInterceptHandler(
 		if !ic.Config.RequestBodyScanning.Enabled && isA2A && ic.Config.A2AScanning.Enabled && r.Body != nil && r.Body != http.NoBody {
 			wire, inspected, decoded, err := readForwardBodyForProtocolScan(r.Body, strings.Join(r.Header.Values("Content-Encoding"), ","), ic.Config.RequestBodyScanning.MaxBodyBytes, r.Trailer)
 			if err != nil {
+				evidence.incomplete()
 				reason := "a2a: " + err.Error()
 				ic.Logger.LogBlocked(actx, scannerLabelA2A, reason)
 				ic.Metrics.RecordTLSRequestBlocked(scannerLabelA2A)
@@ -1282,10 +1552,13 @@ func newInterceptHandler(
 					"blocked: "+reason, http.StatusForbidden)
 				return
 			}
-			if observation := decide.ObserveCrossAgentContamination(ic.Recorder, &ic.Config.Taint, session.CrossAgentBoundaryA2ARequest); observation.ShouldEscalate {
+			if observation := decide.ObserveCrossAgentContamination(ic.taintRecorder, &ic.taintConfig.Taint, session.CrossAgentBoundaryA2ARequest); observation.ShouldEscalate {
 				interceptRecordSignal(ic, observation.AdaptiveSignal(false))
 			}
+			a2aCheck := ic.Metrics.BeginEgressCheck()
 			a2aBodyResult := mcp.ScanA2ARequestBody(r.Context(), inspected, ic.Scanner, &ic.Config.A2AScanning, a2aContentEntropyOptions(r.URL.Hostname(), ic.Config))
+			a2aCheck.Finish(a2aBodyResult.EgressObservation())
+			evidence.a2a(httpA2ABody, a2aBodyResult, ic.Config)
 			if !a2aBodyResult.Clean {
 				if !a2aBodyResult.IsInfrastructureError() {
 					hasFinding = true
@@ -1302,6 +1575,8 @@ func newInterceptHandler(
 				if action == config.ActionAsk || a2aResultBlocks(ic.Config, action, a2aBodyResult) {
 					switch {
 					case a2aBodyResult.IsAdaptiveNeutral():
+					case a2aBodyResult.IsWordingOnly():
+						interceptRecordFinding(ic, session.WordingRefusalSignal(), scannerLabelA2A, a2aBodyResult.Reason)
 					case a2aBodyResult.IsConfigMismatch():
 						interceptRecordFinding(ic, session.SignalNearMiss, scannerLabelA2A, a2aBodyResult.Reason)
 					default:
@@ -1337,7 +1612,9 @@ func newInterceptHandler(
 			interceptInspected = inspected
 			interceptDecoded = decoded
 		}
-		if ic.Config.RequestBodyScanning.Enabled && r.Body != nil && r.Body != http.NoBody {
+		// A declared trailer is request content even when the body is empty;
+		// scan it so the trailer refusal applies, as on the reverse path.
+		if ic.Config.RequestBodyScanning.Enabled && r.Body != nil && (r.Body != http.NoBody || len(r.Trailer) > 0) {
 			redaction := ic.Redaction
 			if redaction == nil {
 				if ic.Proxy != nil {
@@ -1346,6 +1623,7 @@ func newInterceptHandler(
 					redaction = currentRedactionRuntimeForConfig(ic.Config, nil)
 				}
 			}
+			var droppedBody []droppedBodyDLPMatch
 			bodyReq := BodyScanRequest{
 				AuditMode:        !ic.Config.EnforceEnabled(),
 				Body:             r.Body,
@@ -1367,16 +1645,20 @@ func newInterceptHandler(
 				PatternActions:   ic.Config.RequestBodyScanning.PatternActions,
 				AudienceSurface:  "body",
 				OnDroppedDLP: func(match scanner.TextDLPMatch, reason string) {
+					droppedBody = append(droppedBody, droppedBodyDLPMatch{match: match, reason: reason})
 					if ic.Logger != nil {
 						ic.Logger.LogDLPDropped(actx, match.PatternName, match.Severity, "body", reason)
 					}
 					ic.Metrics.RecordDLPDroppedMatch(match.PatternName, "body", reason)
 				},
-				OnCredentialAudienceAllow: func(allow scanner.CredentialAudienceAllow) error {
+				OnCredentialAudienceAllows: func(allows []scanner.CredentialAudienceAllow) error {
+					evidence.audience(httpBodyOriginal, allows)
 					if ic.Proxy != nil {
-						return ic.Proxy.recordCredentialAudienceAllow(ic.Config, actx, allow, TransportConnect, r.Method, targetURL, ic.RequestID, ic.Agent, ic.receiptShard)
+						return ic.Proxy.recordCredentialAudienceAllows(ic.Config, actx, allows, TransportConnect, r.Method, targetURL, ic.RequestID, ic.Agent, withReceiptCredentialContext(ic.receiptShard, r.Context()))
 					}
-					recordCredentialAudienceAllow(ic.Logger, ic.Metrics, actx, allow)
+					for _, allow := range allows {
+						recordCredentialAudienceAllow(ic.Logger, ic.Metrics, actx, allow)
+					}
 					if ic.Config != nil && ic.Config.FlightRecorder.RequireReceipts {
 						return errCredentialAudienceReceiptEmitterUnavailable
 					}
@@ -1389,14 +1671,26 @@ func newInterceptHandler(
 				bodyReq.ContentEntropyEnabled = false
 			}
 			applyBodyScanRedaction(&bodyReq, redaction)
-			bodyBytes, result := scanRequestBody(r.Context(), bodyReq)
+			bodyStart := time.Now()
+			bodyCheck := ic.Metrics.BeginEgressCheck()
+			bodyBytes, result := scanRequestBody(requestFieldContext(r.Context(), ic.Agent, ic.ClientIP, ic.ActorAuth), bodyReq)
+			evidence.exemptions(httpBodyOriginal, result.exemptions(droppedBody))
+			bodyCheckStatus := egressBodyResult(result)
+			bodyCheck.Finish(bodyCheckStatus)
+			evidence.check(bodyCheckStatus)
+			bodyElapsed := time.Since(bodyStart)
+			requestBodyElapsed = &bodyElapsed
 			if clientCanceledIncompleteBody(r.Context(), result) {
+				evidence.body(result, true)
 				logRequestCanceled(ic.Logger, actx, result.Reason)
-				writeClientCanceled(w)
+				ic.activity.cancelBeforeDecision(w)
 				return
 			}
 			inspected := inspectedBodyBytes(bodyBytes, result)
 			if result.CredentialAudienceReceiptErr != nil {
+				if refuseReceiptCapacity(w, result.CredentialAudienceReceiptErr, ic.activity) {
+					return
+				}
 				blockedErr := newCredentialAudienceReceiptBlockedRequest(result.CredentialAudienceReceiptErr)
 				ic.Logger.LogBlocked(actx, blockedErr.layer, blockedErr.detail)
 				writeBlockedError(w,
@@ -1411,7 +1705,7 @@ func newInterceptHandler(
 			// source (evidence) and hostile escalation are captured even when the
 			// request is blocked for another reason (e.g. a secret in the body).
 			if isA2A && bodyBytes != nil {
-				if observation := decide.ObserveCrossAgentContamination(ic.Recorder, &ic.Config.Taint, session.CrossAgentBoundaryA2ARequest); observation.ShouldEscalate {
+				if observation := decide.ObserveCrossAgentContamination(ic.taintRecorder, &ic.taintConfig.Taint, session.CrossAgentBoundaryA2ARequest); observation.ShouldEscalate {
 					interceptRecordSignal(ic, observation.AdaptiveSignal(false))
 				}
 			}
@@ -1498,8 +1792,12 @@ func newInterceptHandler(
 					}
 				}
 
+				limitDetail, limitOnly := bodyInspectionLimitDetail(result, blockCause)
+				if limitDetail != "" {
+					reason = limitDetail
+				}
 				receiptPattern := reason
-				reason = result.withAudienceExplanation(reason)
+				reason = result.refusalText(reason, r.URL.Hostname(), ic.Config)
 
 				// DLP-only exemption: DLP pattern findings on adaptive-exempt
 				// destinations should not feed escalation scoring or get action
@@ -1531,7 +1829,7 @@ func newInterceptHandler(
 					action = decide.UpgradeAction(action, level, &ic.Config.AdaptiveEnforcement)
 				}
 				if action != originalBodyAction {
-					setAdaptiveBlockDetail(w, adaptiveAudit{ic.Logger, ic.ClientIP, ic.RequestID}, ic.Recorder, ic.Config, interceptAdaptiveScope(ic), scannerLabel)
+					setAdaptiveBlockDetail(w, adaptiveAudit{ic.Logger, ic.ClientIP, ic.RequestID}, ic.Recorder, ic.Config, interceptEnforcementScope(ic), scannerLabel)
 					sessionKey := sessionKeyFor(ic.Config, ic.Agent, ic.ClientIP, ic.ActorAuth)
 					var m *metrics.Metrics
 					if ic.Proxy != nil {
@@ -1548,14 +1846,34 @@ func newInterceptHandler(
 				// mode. ActionAsk also has no HITL terminal in intercepted
 				// tunnels, so it fails closed here.
 				if promptInjectionHardBlock || dlpHardBlock || isFailClosedBodyResult(result, bodyBytes) || action == config.ActionAsk || (action == config.ActionBlock && ic.Config.EnforceEnabled()) {
+					evidence.body(result, true)
 					if !bodyAdaptiveExempt {
-						sig := session.SignalBlock
+						sig := bodyRefusalSignal(result, session.SignalBlock)
 						if !isFailClosedBodyResult(result, bodyBytes) {
-							sig = decide.UpgradedWarningSignal(originalBodyAction, sig)
+							sig = bodyRefusalSignal(result, decide.UpgradedWarningSignal(originalBodyAction, session.SignalBlock))
+							// The generic scan does not read A2A URL fields, and this
+							// refusal returns before the A2A scan below runs. A body
+							// it found only wording in keeps its score when the A2A
+							// scan finds anything beyond wording.
+							if isA2A && bodyBytes != nil && result.IsWordingOnly() {
+								a2aCheck := ic.Metrics.BeginEgressCheck()
+								a2aResult := mcp.ScanA2ARequestBody(r.Context(), inspected, ic.Scanner, &ic.Config.A2AScanning, a2aContentEntropyOptions(r.URL.Hostname(), ic.Config))
+								a2aCheck.Finish(a2aResult.EgressObservation())
+								evidence.a2a(httpA2ABody, a2aResult, ic.Config)
+								a2aAction := a2aResult.Action
+								if a2aAction == "" {
+									a2aAction = ic.Config.A2AScanning.Action
+								}
+								// Score the A2A finding the way the A2A path below
+								// would have, and only when it would have refused.
+								if !a2aResult.Clean && (a2aAction == config.ActionAsk || a2aResultBlocks(ic.Config, a2aAction, a2aResult)) {
+									sig = a2aRescanSignal(a2aResult, sig)
+								}
+							}
 						}
 						interceptRecordFinding(ic, sig, scannerLabel, receiptPattern)
 					}
-					ic.Logger.LogBlocked(actx, scannerLabel, reason)
+					ic.Logger.LogBlockedDetail(actx, scannerLabel, reason, bodyBlockDetail(result))
 					ic.Metrics.RecordTLSRequestBlocked(scannerLabel)
 					_ = interceptEmitReceipt(ic, withInterceptRedaction(receipt.EmitOpts{
 						ActionID:  actionID,
@@ -1569,7 +1887,7 @@ func newInterceptHandler(
 						Agent:     ic.Agent,
 					}))
 					setBodyResultHint(w, scannerLabel, reason)
-					writeBlockedError(w, blockInfo(scannerLabel).WithRequestID(ic.RequestID),
+					writeBlockedError(w, requestBodyBlockInfo(scannerLabel, limitOnly).WithRequestID(ic.RequestID),
 						"blocked: "+reason, http.StatusForbidden)
 					return
 				}
@@ -1579,10 +1897,15 @@ func newInterceptHandler(
 				// a base action that was already "block" would fire here even
 				// without any escalation, which is not the intent.
 				if action == config.ActionBlock && action != originalBodyAction && !ic.Config.EnforceEnabled() {
+					evidence.body(result, true)
 					if !bodyAdaptiveExempt {
-						interceptRecordFinding(ic, decide.UpgradedWarningSignal(originalBodyAction, session.SignalBlock), scannerLabel, receiptPattern)
+						interceptRecordFinding(ic, auditUpgradedWordingBodySignal(auditUpgradedBody{
+							Ctx: r.Context(), Config: ic.Config, Scanner: ic.Scanner, Result: result,
+							OriginalAction: originalBodyAction, Hostname: r.URL.Hostname(),
+							A2A: isA2A, Body: bodyBytes, Inspected: inspected,
+						}), scannerLabel, receiptPattern)
 					}
-					ic.Logger.LogBlocked(actx, scannerLabel, reason+" (escalated)")
+					ic.Logger.LogBlockedDetail(actx, scannerLabel, reason+" (escalated)", bodyBlockDetail(result))
 					ic.Metrics.RecordTLSRequestBlocked(scannerLabel)
 					_ = interceptEmitReceipt(ic, withInterceptRedaction(receipt.EmitOpts{
 						ActionID:  actionID,
@@ -1612,12 +1935,16 @@ func newInterceptHandler(
 				ic.Logger.LogAnomaly(actx, scannerLabel, reason, 0.8)
 			}
 
+			evidence.body(result, false)
 			// A2A request body scanning: field-aware classification of JSON
 			// leaves. Runs after generic DLP so both scanners see the body.
 			// (Cross-agent contamination for this emit was already observed
 			// right after the body was buffered, before the generic DLP block.)
 			if isA2A && bodyBytes != nil {
+				a2aCheck := ic.Metrics.BeginEgressCheck()
 				a2aBodyResult := mcp.ScanA2ARequestBody(r.Context(), inspected, ic.Scanner, &ic.Config.A2AScanning, a2aContentEntropyOptions(r.URL.Hostname(), ic.Config))
+				a2aCheck.Finish(a2aBodyResult.EgressObservation())
+				evidence.a2a(httpA2ABody, a2aBodyResult, ic.Config)
 				if !a2aBodyResult.Clean {
 					// Consistency with URL-scan path: infrastructure errors are
 					// score-neutral and must not set the finding flag.
@@ -1638,6 +1965,8 @@ func newInterceptHandler(
 						switch {
 						case a2aBodyResult.IsAdaptiveNeutral():
 							// Score-neutral: see header-scan path above.
+						case a2aBodyResult.IsWordingOnly():
+							interceptRecordFinding(ic, session.WordingRefusalSignal(), scannerLabelA2A, reason)
 						case a2aBodyResult.IsConfigMismatch():
 							interceptRecordFinding(ic, session.SignalNearMiss, scannerLabelA2A, reason)
 						default:
@@ -1691,19 +2020,16 @@ func newInterceptHandler(
 			scanHeaders := r.Header
 			if issuerStore := ic.issuerCookieStore(); issuerStore != nil {
 				var allowances []issuerCookieAllowance
-				scanHeaders, allowances = issuerCookieScanHeaders(r.Context(), r.Header, ic.Scanner, issuerStore,
+				scanHeaders, allowances = issuerCookieScanHeaders(context.WithValue(r.Context(), issuerObservationKey{}, ic.Metrics), r.Header, ic.Scanner, issuerStore,
 					sessionKeyFor(ic.Config, ic.Agent, ic.ClientIP, ic.ActorAuth), r.URL, time.Now())
 				// Under require_receipts every allow must be durably recorded
 				// before forwarding; nothing has been written to w yet.
-				var issuerAllowErr error
-				for _, allowance := range allowances {
-					for _, pattern := range allowance.Patterns {
-						if err := ic.Proxy.recordIssuerCookieAllow(ic.Config, actx, pattern, allowance.Name, targetURL, ic.RequestID, ic.Agent, r.Method, ic.receiptShard); err != nil && issuerAllowErr == nil {
-							issuerAllowErr = err
-						}
-					}
-				}
+				evidence.issuer(allowances)
+				issuerAllowErr := ic.recordIssuerCookieAllows(actx, r, targetURL, allowances)
 				if issuerAllowErr != nil {
+					if refuseReceiptCapacity(w, issuerAllowErr, ic.activity) {
+						return
+					}
 					blockedErr := newIssuerAllowReceiptBlockedRequest(issuerAllowErr)
 					ic.Logger.LogBlocked(actx, blockedErr.layer, blockedErr.detail)
 					writeBlockedError(w,
@@ -1712,25 +2038,46 @@ func newInterceptHandler(
 					return
 				}
 			}
-			headerResult := scanRequestHeadersForTargetWithAudience(r.Context(), scanHeaders, ic.Config, ic.Scanner, targetURL, func(match scanner.TextDLPMatch, reason string) {
+			var headerObservation httpEgressObservation
+			headerCheck := ic.Metrics.BeginEgressCheck()
+			headerResult := scanRequestHeadersForTargetWithAudience(context.WithValue(headerObservation.withContext(r.Context()), headerDLPMethodKey{}, r.Method), scanHeaders, ic.Config, ic.Scanner, targetURL, func(match scanner.TextDLPMatch, reason string) {
 				if ic.Logger != nil {
 					ic.Logger.LogDLPDropped(actx, match.PatternName, match.Severity, "header", reason)
 				}
 				ic.Metrics.RecordDLPDroppedMatch(match.PatternName, "header", reason)
-			}, func(allow scanner.CredentialAudienceAllow) error {
+			}, func(allows []scanner.CredentialAudienceAllow) error {
+				evidence.audience(httpHeaders, allows)
 				if ic.Proxy != nil {
-					return ic.Proxy.recordCredentialAudienceAllow(ic.Config, actx, allow, TransportConnect, r.Method, targetURL, ic.RequestID, ic.Agent, ic.receiptShard)
+					return ic.Proxy.recordCredentialAudienceAllows(ic.Config, actx, allows, TransportConnect, r.Method, targetURL, ic.RequestID, ic.Agent, withReceiptCredentialContext(ic.receiptShard, r.Context()))
 				}
-				recordCredentialAudienceAllow(ic.Logger, ic.Metrics, actx, allow)
+				for _, allow := range allows {
+					recordCredentialAudienceAllow(ic.Logger, ic.Metrics, actx, allow)
+				}
 				if ic.Config != nil && ic.Config.FlightRecorder.RequireReceipts {
 					return errCredentialAudienceReceiptEmitterUnavailable
 				}
 				return nil
 			})
-			if headerResult != nil && headerResult.ScanError != "" && !bodyResultHasFinding(*headerResult) && refuseTextDLPScanErrorForContext(r.Context(), w, ic.Logger, actx, ic.RequestID, scanner.ErrTextDLPIncomplete) {
-				return
+			evidence.exemptions(httpHeaders, headerObservation.headerExemptions())
+			headerCheckStatus := headerObservation.header(headerResult)
+			headerCheck.Finish(headerCheckStatus)
+			evidence.check(headerCheckStatus)
+			if headerResult != nil && (headerResult.ScanError != "" || headerResult.CredentialAudienceReceiptErr != nil) {
+				evidence.incomplete()
+			}
+			if len(headerObservation.informational) > 0 {
+				evidence.matches(httpHeaders, headerObservation.informational, false, egressevidence.ByteFormOriginal)
+			}
+			if headerResult != nil && headerResult.ScanError != "" && !bodyResultHasFinding(*headerResult) {
+				scanErr := headerObservation.incompleteHeaderError(targetURL, ic.Config)
+				if refuseTextDLPScanErrorForContext(r.Context(), w, ic.Logger, actx, ic.RequestID, scanErr) {
+					return
+				}
 			}
 			if headerResult != nil && headerResult.CredentialAudienceReceiptErr != nil {
+				if refuseReceiptCapacity(w, headerResult.CredentialAudienceReceiptErr, ic.activity) {
+					return
+				}
 				blockedErr := newCredentialAudienceReceiptBlockedRequest(headerResult.CredentialAudienceReceiptErr)
 				ic.Logger.LogBlocked(actx, blockedErr.layer, blockedErr.detail)
 				writeBlockedError(w,
@@ -1772,7 +2119,7 @@ func newInterceptHandler(
 				action = decide.UpgradeAction(action, level, &ic.Config.AdaptiveEnforcement)
 				escalatedBlock := action == config.ActionBlock && originalAction != config.ActionBlock
 				if action != originalAction {
-					setAdaptiveBlockDetail(w, adaptiveAudit{ic.Logger, ic.ClientIP, ic.RequestID}, ic.Recorder, ic.Config, interceptAdaptiveScope(ic), scanner.ScannerDLP)
+					setAdaptiveBlockDetail(w, adaptiveAudit{ic.Logger, ic.ClientIP, ic.RequestID}, ic.Recorder, ic.Config, interceptEnforcementScope(ic), scanner.ScannerDLP)
 					sessionKey := sessionKeyFor(ic.Config, ic.Agent, ic.ClientIP, ic.ActorAuth)
 					var metricSet *metrics.Metrics
 					if ic.Proxy != nil {
@@ -1788,14 +2135,16 @@ func newInterceptHandler(
 						RequestID:  ic.RequestID,
 					})
 				}
-				ic.Logger.LogHeaderDLP(actx, headerResult.HeaderName, action, dlpMatchNames(headerResult.DLPMatches), dlpBundleRules(headerResult.DLPMatches), headerResult.CredentialAudienceMismatches...)
+				ic.Logger.LogHeaderDLPMatches(actx, headerResult.HeaderName, action, headerResult.DLPMatches, dlpBundleRules(headerResult.DLPMatches), headerResult.CredentialAudienceMismatches...)
 				receiptPattern := "request header contains secret"
 				if escalatedBlock && !ic.Config.EnforceEnabled() {
 					receiptPattern += " (escalated)"
 				}
 				reason := headerResult.withAudienceExplanation(receiptPattern)
 				// ActionAsk: no HITL terminal in intercepted tunnels, fail closed.
-				if headerResult.ScanError != "" || headerHardBlock || action == config.ActionAsk || (action == config.ActionBlock && (ic.Config.EnforceEnabled() || escalatedBlock)) {
+				headerBlocked := headerResult.ScanError != "" || headerHardBlock || action == config.ActionAsk || (action == config.ActionBlock && (ic.Config.EnforceEnabled() || escalatedBlock))
+				evidence.matches(httpHeaders, headerResult.DLPMatches, headerBlocked, egressevidence.ByteFormOriginal)
+				if headerBlocked {
 					interceptRecordFinding(ic, decide.UpgradedWarningSignal(originalAction, session.SignalBlock), scanner.ScannerDLP, receiptPattern)
 					ic.Logger.LogBlockedDetail(actx, "header_dlp", reason, audit.BlockDetail{
 						Header: headerResult.HeaderName, Patterns: dlpMatchNames(headerResult.DLPMatches),
@@ -1861,6 +2210,7 @@ func newInterceptHandler(
 			// to resolve and should retain the disabled behavior.
 			staleCEE := ceeEffectiveConfig(ic.Config.CrossRequestDetection, ic.Config.EnforceEnabled())
 			if !admission.Resolved && staleCEE.Enabled {
+				evidence.incomplete()
 				writeBlockedError(w,
 					blockInfoFor(blockreason.CrossRequestDeny, "cross_request").WithRequestID(ic.RequestID),
 					"blocked: live cross-request policy unavailable", http.StatusForbidden)
@@ -1889,6 +2239,7 @@ func newInterceptHandler(
 
 		if admission.Active {
 			ceeRes := admission.Result
+			evidence.session(admission, outboundPayloads.partitionReason)
 
 			// Capture observer: record intercept CEE verdict for policy replay.
 			if ic.Proxy != nil {
@@ -2028,7 +2379,7 @@ func newInterceptHandler(
 			}))
 			writeBlockedError(w,
 				blockInfoFor(blockreason.EscalationLevel, adaptiveSessionDeny).WithRequestID(ic.RequestID),
-				adaptiveBlockDetail(adaptiveAudit{ic.Logger, ic.ClientIP, ic.RequestID}, ic.Recorder, ic.Config, interceptAdaptiveScope(ic), adaptiveSessionDeny),
+				adaptiveBlockDetail(adaptiveAudit{ic.Logger, ic.ClientIP, ic.RequestID}, ic.Recorder, ic.Config, interceptEnforcementScope(ic), adaptiveSessionDeny),
 				http.StatusForbidden)
 			return
 		}
@@ -2130,7 +2481,10 @@ func newInterceptHandler(
 		}
 		removeHopByHopHeaders(r.Header)
 		stripInternalIdentity(r)
-		applyFullResponsePolicy(r.Header, nil)
+		applyFullResponsePolicy(r, nil)
+		if !admitInterceptTaint(ic, w, &interceptBodyBytes, interceptTaintAdmissionOptions{request: r, logContext: actx, actionID: actionID, wrapReceipt: withInterceptRedaction}) {
+			return
+		}
 
 		// Inject mediation envelope (and attach RFC 9421 signature when
 		// the envelope emitter has a signer) before forwarding on the
@@ -2145,15 +2499,20 @@ func newInterceptHandler(
 			envEmitter = ic.Proxy.currentEnvelopeEmitter()
 		}
 		if envEmitter != nil {
+			ic.taintTask.snapshotPreSendHeader(r)
 			policyHash := envelope.PolicyHashFromHex(ic.Config.CanonicalPolicyHash())
 			if envErr := envEmitter.InjectAndSign(r, interceptBodyBytes, envelope.BuildOpts{
-				ActionID:   actionID,
-				Action:     string(receipt.ClassifyHTTP(r.Method)),
-				Verdict:    config.ActionAllow,
-				SideEffect: string(receipt.SideEffectFromMethod(r.Method)),
-				Actor:      ic.Agent,
-				ActorAuth:  ic.ActorAuth,
-				PolicyHash: policyHash,
+				ActionID:      actionID,
+				Action:        string(receipt.ClassifyHTTP(r.Method)),
+				Verdict:       config.ActionAllow,
+				SideEffect:    string(receipt.SideEffectFromMethod(r.Method)),
+				Actor:         ic.Agent,
+				ActorAuth:     ic.ActorAuth,
+				PolicyHash:    policyHash,
+				SessionTaint:  ic.taint.Risk.Level.String(),
+				TaskID:        ic.taint.Task.CurrentTaskID,
+				AuthorityKind: ic.taint.Authority.String(),
+				AuthorityRef:  ic.taint.ActionRef,
 			}); envErr != nil {
 				blockedErr := newEnvelopeBlockedRequest(envErr)
 				ic.Logger.LogBlocked(actx, blockedErr.layer, blockedErr.detail)
@@ -2192,6 +2551,9 @@ func newInterceptHandler(
 			receiptLayer = "dlp_header"
 			receiptPattern = interceptHeaderWarningPattern
 		}
+		if evidence.refuse(w, ic.RequestID) {
+			return
+		}
 		allowReceipt := withInterceptRedaction(receipt.EmitOpts{
 			ActionID:  actionID,
 			Verdict:   receiptVerdict,
@@ -2206,18 +2568,39 @@ func newInterceptHandler(
 		// Outcomes run on the inner HTTP writer, before any stream abort.
 		// Release buffered bytes before synchronous required receipt storage.
 		emitOutcome := func(opts receipt.EmitOpts, verdict string, status int, transferred int64, reason string) {
+			// Streaming responses can leave through this path without reaching
+			// the buffered response counters. Only use the explicit verdict.
+			ic.activity.finish(verdict)
 			var flushErr error
-			if ic.Config.FlightRecorder.RequireReceipts {
+			if ic.legacyReceiptsRequired() {
 				flushErr = flushResponseBeforeOutcome(w, r, ic.Config)
 				if flushErr != nil && outcomeReasonClaimsDelivery(reason, verdict) {
-					reason, transferred = receiptReasonIncomplete, -1
+					reason, transferred = flushFailureReason(reason), -1
 				}
 			}
 			interceptEmitOutcomeReceipt(ic, opts, verdict, status, transferred, reason)
 			_ = httpstream.Abort(r.Context(), flushErr)
 		}
+		finishDownloadError := func(opts receipt.EmitOpts, status int, transferred int64, err error) {
+			// The response was allowed and released before its delivery failed.
+			ic.activity.finish(config.ActionAllow)
+			if isNativeCapacityStop(context.Cause(r.Context())) {
+				if ic.legacyReceiptsRequired() {
+					emitOutcome(opts, config.ActionAllow, status, transferred, nativeCapacityStopReason)
+				} else {
+					_ = interceptEmitReceipt(ic, nativeStreamCloseReceipt(opts))
+				}
+				return
+			}
+			emitOutcome(opts, config.ActionAllow, status, transferred, recordStreamError(r.Context(), ic.Logger, actx, err))
+		}
+		if !interceptTaskAdmissionCurrent(ic) {
+			ic.taint.Result = session.PolicyDecisionResult{Decision: session.PolicyBlock, Reason: session.TaskApprovalStale}
+			refuseInterceptTaint(ic, w, session.TaskApprovalStale, interceptTaintAdmissionOptions{request: r, logContext: actx, actionID: actionID, wrapReceipt: withInterceptRedaction})
+			return
+		}
 		requiredIntentEmitted := false
-		if ic.Config != nil && ic.Config.FlightRecorder.RequireReceipts {
+		if ic.legacyReceiptsRequired() {
 			if interceptEmitReceiptOrBlock(ic, w, actx, allowReceipt) {
 				return
 			}
@@ -2229,6 +2612,20 @@ func newInterceptHandler(
 			}
 		}
 
+		// A recheck refusal closes a written intent with a blocked outcome;
+		// with no intent, the ordinary taint denial is the action's receipt.
+		refuseInterceptRecheck := func(reason string) {
+			if requiredIntentEmitted {
+				writeInterceptTaintRefusal(ic, w, actx, reason)
+				emitBlockedPostRoundTripOutcome(http.StatusForbidden, reason)
+				return
+			}
+			refuseInterceptTaint(ic, w, reason, interceptTaintAdmissionOptions{request: r, logContext: actx, actionID: actionID, wrapReceipt: withInterceptRedaction})
+		}
+		if reason := recheckInterceptTaint(ic, r, interceptBodyBytes); reason != "" {
+			refuseInterceptRecheck(reason)
+			return
+		}
 		// Record what this request sends before it leaves, so no response
 		// can mint a value the session itself supplied.
 		recordIssuerRequestSent(ic, r, interceptBodyBytes)
@@ -2258,6 +2655,48 @@ func newInterceptHandler(
 		if seconds := ic.Config.FetchProxy.TimeoutSeconds; seconds > 0 {
 			interceptUpstream = &upstreamBodyStallTransport{base: upstream, stall: time.Duration(seconds) * time.Second}
 		}
+		upstreamEffect, effectErr := ic.Proxy.admitEffect(r.Context(), ic.Config, allowReceipt, boundaryUpstreamSend)
+		ic.upstreamAdmitted = upstreamEffect != nil
+		if effectErr != nil {
+			writeReceiptEffectRefusal(w, allowReceipt.RequestID, blockreason.ReceiptEmissionFailed)
+			return
+		}
+		defer func() { ic.Proxy.settleEffect(r.Context(), allowReceipt, upstreamEffect) }()
+		if ic.Proxy != nil && ic.Proxy.receiptEffects.enabled {
+			if reason := recheckInterceptTaint(ic, r, interceptBodyBytes); reason != "" {
+				ic.Proxy.refuseAdmittedEffect(r.Context(), allowReceipt, upstreamEffect)
+				refuseInterceptRecheck(reason)
+				return
+			}
+		}
+		// A reload while the body was read or admission waited can revoke the
+		// replay evidence that relieved the URL. Refuse rather than send on it.
+		if replayRelieved && !replay.current() {
+			blockreason.SetRecordedReceipt(w.Header(), ic.Proxy.refuseAdmittedEffect(r.Context(), allowReceipt, upstreamEffect))
+			ic.Logger.LogBlocked(actx, issuerQueryReplayStaleLayer, "replay evidence revoked before send")
+			writeBlockedError(w,
+				blockInfoFor(blockreason.QueryEntropy, issuerQueryReplayStaleLayer).WithRequestID(ic.RequestID),
+				"blocked: query replay evidence revoked before send", http.StatusForbidden)
+			emitBlockedPostRoundTripOutcome(http.StatusForbidden, issuerQueryReplayStaleLayer)
+			return
+		}
+		// The same holds for numeric card-join evidence: a reload or identity
+		// downgrade can retire the server-first store after the rescan.
+		if numericRelieved && !numericReliefCurrent(ic.issuerServerIDStore(), numericReliefSession, r.URL, numericReliefSets) {
+			blockreason.SetRecordedReceipt(w.Header(), ic.Proxy.refuseAdmittedEffect(r.Context(), allowReceipt, upstreamEffect))
+			ic.Logger.LogBlocked(actx, issuerNumericCardJoinStaleLayer, "numeric card-join evidence revoked before send")
+			writeBlockedError(w,
+				blockInfoFor(blockreason.DLPMatch, issuerNumericCardJoinStaleLayer).WithRequestID(ic.RequestID),
+				"blocked: numeric card-join evidence revoked before send", http.StatusForbidden)
+			emitBlockedPostRoundTripOutcome(http.StatusForbidden, issuerNumericCardJoinStaleLayer)
+			return
+		}
+		if ic.taint.Result.Reason == session.TaintTrustOverrideAfterHostile {
+			ic.Logger.LogTaintDecision(actx, ic.taint.auditDecision())
+		}
+		if evidence != nil {
+			interceptUpstream = httpEgressTransport{interceptUpstream, evidence}
+		}
 		resp, err := interceptUpstream.RoundTrip(r.WithContext(httptrace.WithClientTrace(r.Context(), &httptrace.ClientTrace{
 			GotConn: func(httptrace.GotConnInfo) {
 				connAt.CompareAndSwap(0, int64(time.Since(base))+1)
@@ -2271,6 +2710,7 @@ func newInterceptHandler(
 				}
 			},
 		})))
+		ic.Proxy.confirmObservedEffect(r.Context(), allowReceipt, upstreamEffect, resp != nil || reachedUpstream.Load())
 		// The transport reports the write on its own goroutine and can
 		// return a response before that callback runs. A response is proof
 		// the request was sent; the wait then starts at connection ready.
@@ -2304,16 +2744,47 @@ func newInterceptHandler(
 				emitBlockedPostRoundTripOutcome(http.StatusForbidden, string(ssrfErr.reason))
 				return
 			}
-			ic.Logger.LogError(actx, err)
-			writeHTTPError(w, "upstream error", http.StatusBadGateway)
+			logRequestFailure(r.Context(), ic.Logger, actx, err)
+			if requestClientCanceled(r.Context()) {
+				ic.activity.cancelBeforeDecision(w)
+				if requiredIntentEmitted {
+					emitOutcome(allowReceipt, config.ActionAllow, http.StatusServiceUnavailable, -1, httpstream.Cancelled)
+				} else if !ic.Proxy.v3ReceiptsEnabled() {
+					_ = interceptEmitReceipt(ic, allowReceipt)
+				}
+				return
+			}
+			writeHTTPError(w, egressDialErrorMessage(err, "upstream error"), http.StatusBadGateway)
+			// Give the adaptive writer first chance to record a refusal.
+			// Otherwise the outage is inconclusive, even when a required
+			// receipt closes the upstream intent with a blocked outcome.
+			ic.activity.finish("")
 			emitBlockedPostRoundTripOutcome(http.StatusBadGateway, "upstream_error")
 			return
 		}
+		w, finishReceiptDelivery := ic.Proxy.startReceiptDelivery(w, r, ic.Config, allowReceipt)
+		defer finishReceiptDelivery()
+		if delivery, ok := w.(*v3DeliveryWriter); ok {
+			delivery.activity = ic.activity
+			delivery.admissionID = ic.Proxy.v3AdmissionReceiptID(upstreamEffect, allowReceipt.ActionID)
+		}
 		defer resp.Body.Close() //nolint:errcheck // response body
+		replay.recordResponse(r, resp)
 
 		// Redirect evidence depends on delivered headers, not body completion.
 		// Keep a failed flush on the existing incomplete-stream outcome path.
+		var resourceDelivery resourceDeliveryNotification
+		defer resourceDelivery.complete()
 		flushIssuedRedirect := func() bool {
+			// A declared resource cannot turn an operator's root-route
+			// delegation into onward authority for another origin.
+			if issuerProof.derived {
+				// Streaming paths can issue a same-origin Location only after
+				// completion. Notify follow-ups before those headers are visible.
+				resourceDelivery.begin(ic, resp, nil, &issuerProof)
+				w.WriteHeader(resp.StatusCode)
+				return false
+			}
 			if err := ic.flushIssuedRedirectHeaders(w, resp); err != nil {
 				reason := recordStreamError(r.Context(), ic.Logger, actx, err)
 				emitOutcome(allowReceipt, config.ActionAllow, resp.StatusCode, 0, reason)
@@ -2322,13 +2793,20 @@ func newInterceptHandler(
 			}
 			return false
 		}
+		var responseFindingKinds []session.HostileFindingKind
+		responseTaintType := responseTaintContentType(resp.Header)
+		responseTaintURL := r.URL.String()
+		observeResponseFindings, releaseResponseExposure := httpResponseFindingObserver(ic.taintRecorder, ic.taintConfig, responseTaintURL, responseTaintType, "forward_response")
+		observeResponseFindings(nil)
+		exposureHolds.add(releaseResponseExposure)
+		defer func() { observeResponseFindings(responseFindingKinds) }()
 		stripUpstreamPipelockNamespace(resp)
 		if !applyFullResponsePolicy(nil, resp) {
 			reason := fullResponseRefusal(resp)
 			pattern := string(blockreason.ResponseIncomplete)
 			ic.Logger.LogBlocked(actx, "browser_cache", reason)
 			ic.Metrics.RecordTLSResponseBlocked("browser_cache")
-			_ = interceptEmitReceipt(ic, withInterceptRedaction(receipt.EmitOpts{
+			_ = interceptEmitResponseReceipt(ic, withInterceptRedaction(receipt.EmitOpts{
 				ActionID: actionID, Verdict: config.ActionBlock, Layer: "browser_cache", Pattern: pattern,
 				Transport: "intercept", Method: r.Method, Target: targetURL, RequestID: ic.RequestID, Agent: ic.Agent,
 			}))
@@ -2339,10 +2817,11 @@ func newInterceptHandler(
 		// The authenticated-artifact exception is verified at the proxy before
 		// bytes reach the client; it is not a route-level response exemption.
 		interceptAuthenticatedArtifact := false
-		if artifact, artifactErr := verifyAuthenticatedArtifact(r.Context(), r, resp, upstream, time.Duration(ic.Config.FetchProxy.TimeoutSeconds)*time.Second, ic.Config.ResponseScanning.AuthenticatedArtifacts); artifactErr != nil {
+		signatureTransport := ic.Proxy.authenticatedArtifactTransport(upstream, ic.Config, allowReceipt)
+		if artifact, artifactErr := verifyAuthenticatedArtifact(r.Context(), r, resp, signatureTransport, time.Duration(ic.Config.FetchProxy.TimeoutSeconds)*time.Second, ic.Config.ResponseScanning.AuthenticatedArtifacts); artifactErr != nil {
 			ic.Logger.LogBlocked(actx, "authenticated_artifact", artifactErr.Error())
 			ic.Metrics.RecordTLSResponseBlocked("authenticated_artifact")
-			_ = interceptEmitReceipt(ic, withInterceptRedaction(receipt.EmitOpts{ActionID: actionID, Verdict: config.ActionBlock, Layer: "authenticated_artifact", Pattern: artifactErr.Error(), Transport: "intercept", Method: r.Method, Target: targetURL, RequestID: ic.RequestID, Agent: ic.Agent}))
+			_ = interceptEmitResponseReceipt(ic, withInterceptRedaction(receipt.EmitOpts{ActionID: actionID, Verdict: config.ActionBlock, Layer: "authenticated_artifact", Pattern: artifactErr.Error(), Transport: "intercept", Method: r.Method, Target: targetURL, RequestID: ic.RequestID, Agent: ic.Agent}))
 			writeBlockedError(w, blockInfoFor(blockreason.EnvelopeVerifyFailed, "authenticated_artifact").WithRequestID(ic.RequestID), "blocked: authenticated artifact verification failed", http.StatusForbidden)
 			emitBlockedPostRoundTripOutcome(http.StatusForbidden, "authenticated_artifact")
 			return
@@ -2350,12 +2829,12 @@ func newInterceptHandler(
 			interceptAuthenticatedArtifact = true
 			ic.Logger.LogAnomaly(actx, "authenticated_artifact", "official signed artifact verified before response release", 0)
 			artifactReceipt := withInterceptRedaction(receipt.EmitOpts{ActionID: receipt.NewActionID(), ParentActionID: actionID, Verdict: config.ActionAllow, Layer: "authenticated_artifact", Pattern: "official signed artifact verified before response release", Transport: "intercept", Method: r.Method, Target: targetURL, RequestID: ic.RequestID, Agent: ic.Agent})
-			if interceptConfirmResponseOrBlock(ic, w, artifactReceipt) {
+			if interceptConfirmResponseOrBlock(ic, w, artifactReceipt, r.Context()) {
 				emitBlockedPostRoundTripOutcome(http.StatusForbidden, receiptEmissionFailedLayer)
 				return
 			}
 			if !ic.Config.FlightRecorder.RequireReceipts {
-				_ = interceptEmitReceipt(ic, artifactReceipt)
+				_ = interceptEmitResponseReceipt(ic, artifactReceipt)
 			}
 		}
 
@@ -2386,23 +2865,30 @@ func newInterceptHandler(
 				ic.Metrics.RecordResponseScanExempt(ExemptReasonDomain, TransportConnect)
 			}
 			sseOpts := SSEDispatchOptions{
-				IsA2A:      isA2A,
-				A2A:        &ic.Config.A2AScanning,
-				GenericSSE: &ic.Config.ResponseScanning.SSEStreaming,
+				nativeAdmission: ic.receiptShard,
+				IsA2A:           isA2A,
+				A2A:             &ic.Config.A2AScanning,
+				GenericSSE:      &ic.Config.ResponseScanning.SSEStreaming,
+				// A task can rotate while the stream stays open. Re-record the
+				// stream for events delivered under the new task.
+				OnDelivery: func() { observeResponseFindings(nil) },
 				Generic: mcp.GenericSSEScanOptions{
 					Target:             targetURL,
 					Suppress:           ic.Config.Suppress,
 					ResponseScanExempt: interceptRespExempt,
-					ConfirmFinding: sseFindingReceiptConfirmer(ic.Config, withReceiptShard(receipt.EmitOpts{ParentActionID: actionID, Transport: "intercept", Method: r.Method, Target: targetURL, RequestID: ic.RequestID, Agent: ic.Agent}, ic.receiptShard), func(cfg *config.Config, opts receipt.EmitOpts) error {
+					ConfirmFinding: ic.Proxy.legacySSEFindingConfirmer(ic.Config, withReceiptShard(receipt.EmitOpts{ParentActionID: actionID, Transport: "intercept", Method: r.Method, Target: targetURL, RequestID: ic.RequestID, Agent: ic.Agent}, ic.receiptShard), func(_ *config.Config, opts receipt.EmitOpts) error {
 						if ic.Proxy == nil {
 							return errReceiptEmitterUnavailable
 						}
-						return ic.Proxy.emitAllowPathReceipt(cfg, opts)
+						return ic.Proxy.emitAllowPathReceipt(ic.Config, withInterceptTaint(ic, opts))
 					}),
+					DeliverFinding: ic.Proxy.sseFindingDelivery(r.Context(), ic.Config, withInterceptTaint(ic, withReceiptShard(receipt.EmitOpts{ParentActionID: actionID, Transport: "intercept", Method: r.Method, Target: targetURL, RequestID: ic.RequestID, Agent: ic.Agent}, ic.receiptShard))),
 					OnObservedCoreResponse: func(observed scanner.ObservedCoreMatch) {
 						recordObservedCoreResponseMatches(ic.Metrics, ic.Logger, actx, []scanner.ObservedCoreMatch{observed}, TransportConnect)
 					},
 					OnFinding: func(err error) {
+						responseFindingKinds = session.MergeFindingKinds(responseFindingKinds, observedSSEFindingKinds(err))
+						observeResponseFindings(responseFindingKinds)
 						ic.Logger.LogAnomaly(actx, LayerSSEStream, err.Error(), 0)
 					},
 					OnDroppedDLP: func(match scanner.TextDLPMatch, reason string) {
@@ -2418,24 +2904,17 @@ func newInterceptHandler(
 			// continue to fire on the same key. Generic SSE uses the new
 			// "sse_stream" label so it can be tracked independently.
 			sseLayer := scannerLabelA2A
-			sseAction := ic.Config.A2AScanning.Action
 			if !isA2A {
 				sseLayer = LayerSSEStream
-				sseAction = ic.Config.ResponseScanning.SSEStreaming.Action
-			} else {
-				if ic.Config.ResponseScanning.Enabled {
-					sseAction = config.StricterAction(ic.Config.ResponseScanning.Action, sseAction)
-				}
-				if ic.Config.ResponseScanning.SSEStreaming.Enabled {
-					sseAction = config.StricterAction(ic.Config.ResponseScanning.SSEStreaming.Action, sseAction)
-				}
 			}
+			sseAction := effectiveSSEAction(ic.Config, isA2A)
+			sseOpts.A2AHoldback = isA2A && sseAction != config.ActionWarn
 
 			if IsSSECompressed(resp.Header) {
 				msg := "compressed " + sseLayer + " response cannot be scanned"
 				ic.Logger.LogBlocked(actx, sseLayer, msg)
 				ic.Metrics.RecordTLSResponseBlocked(sseLayer)
-				_ = interceptEmitReceipt(ic, withInterceptRedaction(receipt.EmitOpts{
+				_ = interceptEmitResponseReceipt(ic, withInterceptRedaction(receipt.EmitOpts{
 					ActionID:  actionID,
 					Verdict:   config.ActionBlock,
 					Layer:     sseLayer,
@@ -2458,6 +2937,8 @@ func newInterceptHandler(
 				return
 			}
 
+			observeResponseFindings(nil)
+
 			// Copy response headers to client before streaming.
 			for k, vv := range resp.Header {
 				for _, v := range vv {
@@ -2465,12 +2946,27 @@ func newInterceptHandler(
 				}
 			}
 			removeHopByHopHeaders(w.Header())
+			// The scanner drops comment lines, so the upstream length no longer
+			// matches what the client receives. An HTTP/1.0 client keeps it: a
+			// short body is the only way it can tell a blocked stream from a
+			// finished one.
+			if r.ProtoAtLeast(1, 1) {
+				w.Header().Del("Content-Length")
+			}
 			if flushIssuedRedirect() {
 				return
 			}
 
-			flusher, _ := serverWriter.(http.Flusher)
+			// Under v3 the delivery writer flushes and records the result. The
+			// timing wrapper advertises no flusher, so otherwise use the
+			// server's own writer.
+			flusher, ok := w.(http.Flusher)
+			if !ok {
+				flusher, _ = timing.ResponseWriter.(http.Flusher)
+			}
 			streamErr := DispatchSSEScan(r.Context(), resp.Body, httpstream.Writer{Writer: w}, flusher, ic.Scanner, sseOpts)
+			responseFindingKinds = finishedSSEFindingKinds(r.Context(), responseFindingKinds, streamErr)
+			observeResponseFindings(responseFindingKinds)
 			if errors.Is(streamErr, mcp.ErrReceiptRequired) {
 				if ic.Proxy != nil {
 					ic.Proxy.recordRequiredReceiptBlock(streamErr, TransportConnect)
@@ -2478,6 +2974,16 @@ func newInterceptHandler(
 				ic.Logger.LogError(actx, streamErr)
 				ic.Metrics.RecordTLSResponseBlocked(receiptEmissionFailedLayer)
 				emitOutcome(sseAllowReceipt, config.ActionBlock, resp.StatusCode, -1, receiptEmissionFailedLayer)
+				_ = httpstream.Abort(r.Context(), streamErr)
+				return
+			}
+			if isNativeCapacityStop(streamErr) {
+				ic.activity.finish(config.ActionAllow)
+				if ic.Config.FlightRecorder.RequireReceipts {
+					emitOutcome(sseAllowReceipt, config.ActionAllow, resp.StatusCode, -1, nativeCapacityStopReason)
+				} else {
+					_ = interceptEmitResponseReceipt(ic, nativeStreamCloseReceipt(sseAllowReceipt))
+				}
 				_ = httpstream.Abort(r.Context(), streamErr)
 				return
 			}
@@ -2491,7 +2997,7 @@ func newInterceptHandler(
 			}
 			if streamErr == nil {
 				recordDeliveredIssuerCookies(ic, r, resp, true)
-				recordDeliveredIssuerQuery(ic, resp, nil, true)
+				recordDeliveredIssuerQueryProof(ic, resp, nil, true, issuerProof)
 			}
 			if streamErr != nil {
 				// Distinguish scanning findings from internal/IO errors. In
@@ -2503,7 +3009,7 @@ func newInterceptHandler(
 					reason := "response scan failed: " + streamErr.Error()
 					ic.Logger.LogError(actx, fmt.Errorf("%s", reason))
 					ic.Metrics.RecordTLSResponseBlocked("response_scan_error")
-					_ = interceptEmitReceipt(ic, withInterceptRedaction(receipt.EmitOpts{
+					_ = interceptEmitResponseReceipt(ic, withInterceptRedaction(receipt.EmitOpts{
 						ActionID:  actionID,
 						Verdict:   config.ActionBlock,
 						Layer:     "response_scan_error",
@@ -2521,7 +3027,7 @@ func newInterceptHandler(
 				} else {
 					ic.Logger.LogBlocked(actx, sseLayer, streamErr.Error())
 					ic.Metrics.RecordTLSResponseBlocked(sseLayer)
-					_ = interceptEmitReceipt(ic, withInterceptRedaction(receipt.EmitOpts{
+					_ = interceptEmitResponseReceipt(ic, withInterceptRedaction(receipt.EmitOpts{
 						ActionID:  actionID,
 						Verdict:   config.ActionBlock,
 						Layer:     sseLayer,
@@ -2534,17 +3040,16 @@ func newInterceptHandler(
 					}))
 				}
 			}
-			// Emit outcome for the completed client-visible SSE stream. In
-			// block mode headers are already sent, so the final HTTP status is
-			// still the upstream status and the close reason carries the block.
 			if streamErr == nil || (IsSSEStreamFinding(streamErr) && sseAction == config.ActionWarn) {
 				emitOutcome(sseAllowReceipt, config.ActionAllow, resp.StatusCode, -1, "sse_stream")
 			} else if IsSSEStreamScanError(streamErr) {
 				emitOutcome(sseAllowReceipt, config.ActionBlock, resp.StatusCode, -1, "response_scan_error")
+				abortSSEStream(r.Context(), flusher, streamErr)
 			} else if errors.Is(streamErr, context.Canceled) || errors.Is(streamErr, context.DeadlineExceeded) {
 				emitOutcome(sseAllowReceipt, config.ActionAllow, resp.StatusCode, -1, "sse_stream_cancelled")
 			} else {
 				emitOutcome(sseAllowReceipt, config.ActionBlock, resp.StatusCode, -1, sseLayer)
+				abortSSEStream(r.Context(), flusher, streamErr)
 			}
 			return
 		}
@@ -2591,16 +3096,15 @@ func newInterceptHandler(
 			}
 			written, copyErr := httpstream.Copy(w, resp.Body)
 			// Account before outcome emission, which may abort on a failed flush.
-			ic.Scanner.RecordRequest(strings.ToLower(ic.TargetHost), int(written))
+			ic.recordDomainBytes(int(written))
 			recordResponseScanExemptOverCapUnscanned(ic.Metrics, ic.Logger, actx, r.URL.Hostname(), TransportConnect, written, maxResp)
 			if copyErr != nil {
-				reason := recordStreamError(r.Context(), ic.Logger, actx, copyErr)
-				emitOutcome(allowReceipt, config.ActionAllow, resp.StatusCode, written, reason)
+				finishDownloadError(allowReceipt, resp.StatusCode, written, copyErr)
 				_ = httpstream.Abort(r.Context(), copyErr)
 				return
 			}
 			recordDeliveredIssuerCookies(ic, r, resp, copyErr == nil)
-			recordDeliveredIssuerQuery(ic, resp, nil, true)
+			recordDeliveredIssuerQueryProof(ic, resp, nil, true, issuerProof)
 			// The outcome receipt is the durable record that an exempt host
 			// streamed a body past the scan ceiling unscanned, or that the
 			// stream broke before the body was delivered.
@@ -2625,6 +3129,7 @@ func newInterceptHandler(
 					Outcome:           captureOutcome(config.ActionAllow, true),
 				})
 			}
+			ic.activity.finish(config.ActionAllow)
 			ic.Metrics.RecordAllowed(time.Since(reqStart), agentAnonymous)
 			emitOutcome(allowReceipt, config.ActionAllow, resp.StatusCode, written, exemptCloseReason)
 			return
@@ -2640,7 +3145,7 @@ func newInterceptHandler(
 			if decodeErr := responseencoding.DecodeResponse(resp); decodeErr != nil {
 				ic.Logger.LogBlocked(actx, "tls_response_blocked", "compressed response cannot be scanned")
 				ic.Metrics.RecordTLSResponseBlocked("compressed")
-				_ = interceptEmitReceipt(ic, withInterceptRedaction(receipt.EmitOpts{
+				_ = interceptEmitResponseReceipt(ic, withInterceptRedaction(receipt.EmitOpts{
 					ActionID:  actionID,
 					Verdict:   config.ActionBlock,
 					Layer:     "tls_response_blocked",
@@ -2660,11 +3165,34 @@ func newInterceptHandler(
 		}
 
 		// Buffer response for scanning (scan-then-send, fail-closed).
-		respBody, readErr := io.ReadAll(io.LimitReader(resp.Body, maxResp+1))
+		var memory responseLease
+		defer memory.release()
+		refuseResponseMemory := func() {
+			ic.Logger.LogBlocked(actx, responseMemoryLayer, responseMemoryReason)
+			ic.Metrics.RecordTLSResponseBlocked(responseMemoryLayer)
+			_ = interceptEmitResponseReceipt(ic, withInterceptRedaction(receipt.EmitOpts{ActionID: actionID, Verdict: config.ActionBlock, Layer: responseMemoryLayer, Pattern: responseMemoryReason, Transport: "intercept", Method: r.Method, Target: targetURL, RequestID: ic.RequestID, Agent: ic.Agent}))
+			info := responseMemoryInfo(r.Method).WithRequestID(ic.RequestID)
+			writeBlockedError(w, info, responseMemoryReason, http.StatusServiceUnavailable)
+			emitBlockedPostRoundTripOutcome(http.StatusServiceUnavailable, responseMemoryLayer)
+		}
+		respBody, readErr := interceptSizeExemptScanBudget(ic).readResponse(r.Context(), resp, maxResp, ic.Config, &memory)
+		if errors.Is(readErr, errResponseMemory) {
+			refuseResponseMemory()
+			return
+		}
 		if readErr != nil {
-			ic.Logger.LogError(actx, readErr)
+			logRequestFailure(r.Context(), ic.Logger, actx, readErr)
+			if requestClientCanceled(r.Context()) {
+				ic.activity.cancelBeforeDecision(w)
+				if requiredIntentEmitted {
+					emitOutcome(allowReceipt, config.ActionAllow, resp.StatusCode, -1, httpstream.Cancelled)
+				} else if !ic.Proxy.v3ReceiptsEnabled() {
+					_ = interceptEmitReceipt(ic, allowReceipt)
+				}
+				return
+			}
 			ic.Metrics.RecordTLSResponseBlocked("read_error")
-			_ = interceptEmitReceipt(ic, withInterceptRedaction(receipt.EmitOpts{
+			_ = interceptEmitResponseReceipt(ic, withInterceptRedaction(receipt.EmitOpts{
 				ActionID:  actionID,
 				Verdict:   config.ActionBlock,
 				Layer:     "tls_response_blocked",
@@ -2683,7 +3211,21 @@ func newInterceptHandler(
 		}
 		var structured *structuredResponseInspection
 		if int64(len(respBody)) > maxResp && !structuredEncodingBlocked && !isResponseSizeExempt(ic.TargetHost, ic.Config.ResponseScanning.SizeExemptDomains) {
-			full, inspection, release := interceptSizeExemptScanBudget(ic).readStructuredResponse(r.Context(), respBody, resp.Body, ic.Config, maxResp)
+			full, inspection, release, admissionErr := interceptSizeExemptScanBudget(ic).readStructuredAdmitted(r.Context(), respBody, resp.Body, ic.Config, maxResp, &memory)
+			if errors.Is(admissionErr, errResponseMemory) {
+				refuseResponseMemory()
+				return
+			}
+			if inspection == nil && requestClientCanceled(r.Context()) {
+				logRequestFailure(r.Context(), ic.Logger, actx, r.Context().Err())
+				ic.activity.cancelBeforeDecision(w)
+				if requiredIntentEmitted {
+					emitOutcome(allowReceipt, config.ActionAllow, resp.StatusCode, -1, httpstream.Cancelled)
+				} else if !ic.Proxy.v3ReceiptsEnabled() {
+					_ = interceptEmitReceipt(ic, allowReceipt)
+				}
+				return
+			}
 			if inspection != nil {
 				respBody, structured = full, inspection
 				defer release()
@@ -2714,12 +3256,12 @@ func newInterceptHandler(
 						RequestID:      ic.RequestID,
 						Agent:          ic.Agent,
 					})
-					if interceptConfirmResponseOrBlock(ic, w, passthroughReceipt) {
+					if interceptConfirmResponseOrBlock(ic, w, passthroughReceipt, r.Context()) {
 						emitBlockedPostRoundTripOutcome(http.StatusForbidden, receiptEmissionFailedLayer)
 						return
 					}
 					if !ic.Config.FlightRecorder.RequireReceipts {
-						_ = interceptEmitReceipt(ic, passthroughReceipt)
+						_ = interceptEmitResponseReceipt(ic, passthroughReceipt)
 					}
 					// The outcome closes the request's intent, so it carries the
 					// request action ID, not the passthrough decision's child ID.
@@ -2731,20 +3273,20 @@ func newInterceptHandler(
 						}
 					}
 					removeHopByHopHeaders(w.Header())
+					delivery := memory.deliver(w, r, ic.Config)
 					if flushIssuedRedirect() {
 						return
 					}
-					written, copyErr := httpstream.Copy(w, io.MultiReader(bytes.NewReader(respBody), resp.Body))
+					written, copyErr := httpstream.Copy(delivery, memory.passthrough(respBody, resp.Body))
 					// Account before outcome emission on both copy success and failure.
-					ic.Scanner.RecordRequest(strings.ToLower(ic.TargetHost), int(written))
+					ic.recordDomainBytes(int(written))
 					if copyErr != nil {
-						reason := recordStreamError(r.Context(), ic.Logger, actx, copyErr)
-						emitOutcome(passthroughOutcome, config.ActionAllow, resp.StatusCode, written, reason)
+						finishDownloadError(passthroughOutcome, resp.StatusCode, written, copyErr)
 						_ = httpstream.Abort(r.Context(), copyErr)
 						return
 					}
 					recordDeliveredIssuerCookies(ic, r, resp, copyErr == nil)
-					recordDeliveredIssuerQuery(ic, resp, nil, true)
+					recordDeliveredIssuerQueryProof(ic, resp, nil, true, issuerProof)
 					if ic.Proxy != nil {
 						ic.Proxy.captureObs.ObserveResponseVerdict(r.Context(), &capture.ResponseVerdictRecord{
 							Subsurface:        "response_intercept",
@@ -2762,20 +3304,35 @@ func newInterceptHandler(
 							Outcome:           captureOutcome(config.ActionAllow, true),
 						})
 					}
+					ic.activity.finish(config.ActionAllow)
 					ic.Metrics.RecordAllowed(time.Since(reqStart), agentAnonymous)
 					emitOutcome(passthroughOutcome, config.ActionAllow, resp.StatusCode, written, streamCloseReason(copyErr, written, 0, "unscannable_passthrough"))
 					return
 				}
 				var scanFailure *sizeExemptResponseReadError
 				var releaseSizeExemptScan sizeExemptScanRelease
-				respBody, releaseSizeExemptScan, scanFailure = interceptSizeExemptScanBudget(ic).readBoundedSizeExemptResponse(ic.TargetHost, respBody, resp.Body, admittedScanLimit, ic.Config.ResponseScanning.SizeExemptScanMaxInflightBytes, responseStreamingSizeRemedies(ic.Config, resp.Header, true))
+				respBody, releaseSizeExemptScan, scanFailure = interceptSizeExemptScanBudget(ic).readSizeExemptAdmitted(r.Context(), ic.TargetHost, respBody, resp.Body, admittedScanLimit, ic.Config.ResponseScanning.SizeExemptScanMaxInflightBytes, responseStreamingSizeRemedies(ic.Config, resp.Header, true), &memory)
 				if scanFailure != nil {
+					if errors.Is(scanFailure.Err, errResponseMemory) {
+						refuseResponseMemory()
+						return
+					}
+					if scanFailure.Err != nil && requestClientCanceled(r.Context()) {
+						logRequestFailure(r.Context(), ic.Logger, actx, scanFailure.Err)
+						ic.activity.cancelBeforeDecision(w)
+						if requiredIntentEmitted {
+							emitOutcome(allowReceipt, config.ActionAllow, resp.StatusCode, -1, httpstream.Cancelled)
+						} else if !ic.Proxy.v3ReceiptsEnabled() {
+							_ = interceptEmitReceipt(ic, allowReceipt)
+						}
+						return
+					}
 					if scanFailure.Err != nil {
 						ic.Logger.LogError(actx, scanFailure.Err)
 					}
 					ic.Logger.LogBlocked(actx, "tls_response_blocked", scanFailure.Reason)
 					ic.Metrics.RecordTLSResponseBlocked(string(scanFailure.Kind))
-					_ = interceptEmitReceipt(ic, withInterceptRedaction(receipt.EmitOpts{
+					_ = interceptEmitResponseReceipt(ic, withInterceptRedaction(receipt.EmitOpts{
 						ActionID:  actionID,
 						Verdict:   config.ActionBlock,
 						Layer:     "tls_response_blocked",
@@ -2801,7 +3358,7 @@ func newInterceptHandler(
 				reason := responseSizeRemedyBlockReason(ic.TargetHost, int64(len(respBody)), maxResp, "tls_interception.max_response_bytes", false, rem)
 				ic.Logger.LogBlocked(actx, "tls_response_blocked", reason)
 				ic.Metrics.RecordTLSResponseBlocked("oversized")
-				_ = interceptEmitReceipt(ic, withInterceptRedaction(receipt.EmitOpts{
+				_ = interceptEmitResponseReceipt(ic, withInterceptRedaction(receipt.EmitOpts{
 					ActionID:  actionID,
 					Verdict:   config.ActionBlock,
 					Layer:     "tls_response_blocked",
@@ -2834,11 +3391,11 @@ func newInterceptHandler(
 			var shieldSummary *receipt.ShieldSummary
 			shieldBlocked = ic.Proxy.blockShieldPartialResponse(resp, respBody, ic.TargetHost, ic.Config, actx)
 			if shieldBlocked == nil {
-				respBody, shieldSummary, svgShielded, shieldBlocked = ic.Proxy.applyShieldResponse(respBody, responseContentType(resp.Header), resp.Header, ic.Config, shieldResponseContext{admittedScanLimit: admittedScanLimit, scanOriginal: scanOriginal, hostname: ic.TargetHost, actx: actx, clientIP: ic.ClientIP, requestID: ic.RequestID, transport: TransportConnect, parentActionID: actionID, shard: ic.receiptShard})
+				respBody, shieldSummary, svgShielded, shieldBlocked = ic.Proxy.applyShieldResponse(respBody, responseContentType(resp.Header), resp.Header, ic.Config, shieldResponseContext{status: resp.StatusCode, requestContext: r.Context(), admittedScanLimit: admittedScanLimit, scanOriginal: scanOriginal, hostname: ic.TargetHost, actx: actx, clientIP: ic.ClientIP, requestID: ic.RequestID, transport: TransportConnect, parentActionID: actionID, shard: ic.receiptShard})
 			}
 			if shieldBlocked != nil {
 				ic.Metrics.RecordTLSResponseBlocked(shieldBlocked.info.Layer)
-				_ = interceptEmitReceipt(ic, receipt.EmitOpts{
+				_ = interceptEmitResponseReceipt(ic, receipt.EmitOpts{
 					ActionID: actionID, Verdict: config.ActionBlock, Layer: shieldBlocked.info.Layer,
 					Pattern: shieldBlocked.reason, Transport: "intercept", Method: r.Method,
 					Target: targetURL, RequestID: ic.RequestID, Agent: ic.Agent,
@@ -2853,6 +3410,7 @@ func newInterceptHandler(
 			// the body is no longer the original.
 			if shieldSummary != nil {
 				setShieldRewriteHeader(resp.Header, shieldSummary)
+				setReceiptDeliveryShield(w, shieldSummary)
 				if !responseHasTrailers(resp) {
 					resp.Header.Set("Content-Length", strconv.Itoa(len(respBody)))
 				}
@@ -2877,7 +3435,7 @@ func newInterceptHandler(
 			// correlates with the allow envelope already injected on
 			// this request. A fresh ID here would orphan the evidence
 			// pair and break downstream causality reconstruction.
-			_ = interceptEmitReceipt(ic, withInterceptRedaction(receipt.EmitOpts{
+			_ = interceptEmitResponseReceipt(ic, withInterceptRedaction(receipt.EmitOpts{
 				ActionID:  actionID,
 				Verdict:   config.ActionBlock,
 				Layer:     "media_policy",
@@ -2895,7 +3453,7 @@ func newInterceptHandler(
 			return
 		}
 		if mediaVerdict.Relabeled != "" || (mediaVerdict.StripResult != nil && mediaVerdict.StripResult.Changed()) {
-			if interceptConfirmResponseOrBlock(ic, w, mediaRewriteReceipt(receipt.EmitOpts{ParentActionID: actionID, Transport: "intercept", Method: r.Method, Target: targetURL, RequestID: ic.RequestID, Agent: ic.Agent})) {
+			if interceptConfirmResponseOrBlock(ic, w, mediaRewriteReceipt(receipt.EmitOpts{ParentActionID: actionID, Transport: "intercept", Method: r.Method, Target: targetURL, RequestID: ic.RequestID, Agent: ic.Agent}), r.Context()) {
 				emitBlockedPostRoundTripOutcome(http.StatusForbidden, receiptEmissionFailedLayer)
 				return
 			}
@@ -2921,6 +3479,7 @@ func newInterceptHandler(
 		// through drift detection; all other A2A responses use the walker.
 		if isA2A {
 			var a2aRespResult mcp.A2AScanResult
+			var a2aCardIntegrityFinding bool
 			if mcp.IsAgentCardPath(r.URL.Path) {
 				cardKey := mcp.CardCacheKeyFromRequest(r.URL.String(), r.Header.Get("Authorization"))
 				var baseline *mcp.CardBaseline
@@ -2929,12 +3488,22 @@ func newInterceptHandler(
 				}
 				var cardReceiptFailed bool
 				cardOpts := mcp.A2AResponseOpts{Cfg: &ic.Config.A2AScanning, Baseline: baseline, CardKey: cardKey}
-				if ic.Config.FlightRecorder.RequireReceipts {
+				if ic.Config.FlightRecorder.RequireReceipts || ic.Proxy.v3ReceiptsEnabled() {
 					cardOpts.ConfirmCardAcceptance = func(candidate mcp.AgentCardScanResult) error {
+						if ic.Proxy.v3ReceiptsEnabled() {
+							token, err := ic.Proxy.admitV3CardAcceptance(r.Context(), ic.Config, withInterceptTaint(ic, receipt.EmitOpts{ParentActionID: actionID, Verdict: config.ActionAllow, Transport: "intercept", Method: r.Method, Target: targetURL, RequestID: ic.RequestID, Agent: ic.Agent}), candidate)
+							w.(*v3DeliveryWriter).card = token
+							if err != nil {
+								cardReceiptFailed = true
+								ic.Proxy.recordRequiredReceiptBlock(err, TransportConnect)
+								writeReceiptEffectRefusal(w, ic.RequestID, blockreason.ResponseReceiptFailed)
+							}
+							return err
+						}
 						if !candidate.FirstSeen && !candidate.DriftAdopted {
 							return nil
 						}
-						cardReceiptFailed = interceptConfirmResponseOrBlock(ic, w, receipt.EmitOpts{ActionID: receipt.NewActionID(), ParentActionID: actionID, Verdict: config.ActionAllow, Layer: scannerLabelA2ACardDrift, Pattern: "Agent Card baseline accepted", Transport: "intercept", Method: r.Method, Target: targetURL, RequestID: ic.RequestID, Agent: ic.Agent})
+						cardReceiptFailed = interceptConfirmResponseOrBlock(ic, w, receipt.EmitOpts{ActionID: receipt.NewActionID(), ParentActionID: actionID, Verdict: config.ActionAllow, Layer: scannerLabelA2ACardDrift, Pattern: "Agent Card baseline accepted", Transport: "intercept", Method: r.Method, Target: targetURL, RequestID: ic.RequestID, Agent: ic.Agent}, r.Context())
 						if cardReceiptFailed {
 							return mcp.ErrReceiptRequired
 						}
@@ -2942,12 +3511,16 @@ func newInterceptHandler(
 					}
 				}
 				cardResult := mcp.ScanAgentCardWithOptions(r.Context(), respBody, ic.Scanner, cardOpts)
+				if delivery, ok := w.(*v3DeliveryWriter); ok && (cardResult.FirstSeen || cardResult.DriftAdopted) {
+					delivery.completeCardAcceptance(r.Context())
+				}
 				if cardReceiptFailed {
 					emitBlockedPostRoundTripOutcome(http.StatusForbidden, receiptEmissionFailedLayer)
 					return
 				}
 				a2aRespResult = cardResult.Findings
 				a2aRespResult.Clean = cardResult.Clean
+				a2aCardIntegrityFinding = cardResult.HasCardIntegrityFinding()
 				// Promote card-level findings to the result.
 				if !cardResult.Clean {
 					if a2aRespResult.Action == "" {
@@ -2965,34 +3538,39 @@ func newInterceptHandler(
 				if cardResult.SignatureVerified {
 					pattern := "verified key_id=" + cardResult.SignatureKeyID
 					ic.Logger.LogAnomaly(actx, scannerLabelA2ACardSignature, pattern, 0)
-					signatureReceipt := withInterceptRedaction(receipt.EmitOpts{
-						ActionID:       receipt.NewActionID(),
-						ParentActionID: actionID,
-						Verdict:        config.ActionAllow,
-						Layer:          scannerLabelA2ACardSignature,
-						Pattern:        pattern,
-						Transport:      "intercept",
-						Method:         r.Method,
-						Target:         targetURL,
-						RequestID:      ic.RequestID,
-						Agent:          ic.Agent,
-					})
-					if !a2aResponseDecisionBlocks(ic.Config, a2aRespResult, true) && interceptConfirmResponseOrBlock(ic, w, signatureReceipt) {
-						emitBlockedPostRoundTripOutcome(http.StatusForbidden, receiptEmissionFailedLayer)
-						return
-					}
-					if !ic.Config.FlightRecorder.RequireReceipts || a2aResponseDecisionBlocks(ic.Config, a2aRespResult, true) {
-						_ = interceptEmitReceipt(ic, signatureReceipt)
+					if !ic.Proxy.v3ReceiptsEnabled() {
+						signatureReceipt := withInterceptRedaction(receipt.EmitOpts{
+							ActionID:       receipt.NewActionID(),
+							ParentActionID: actionID,
+							Verdict:        config.ActionAllow,
+							Layer:          scannerLabelA2ACardSignature,
+							Pattern:        pattern,
+							Transport:      "intercept",
+							Method:         r.Method,
+							Target:         targetURL,
+							RequestID:      ic.RequestID,
+							Agent:          ic.Agent,
+						})
+						_, a2aRespBlocks := a2aResponseDecisionBlocks(ic.Config, a2aRespResult)
+						if !a2aRespBlocks && interceptConfirmResponseOrBlock(ic, w, signatureReceipt, r.Context()) {
+							emitBlockedPostRoundTripOutcome(http.StatusForbidden, receiptEmissionFailedLayer)
+							return
+						}
+						if !ic.Config.FlightRecorder.RequireReceipts || a2aRespBlocks {
+							_ = interceptEmitResponseReceipt(ic, signatureReceipt)
+						}
 					}
 				}
 			} else {
 				a2aRespResult = mcp.ScanA2AResponseBody(r.Context(), respBody, ic.Scanner, &ic.Config.A2AScanning)
 			}
+			responseFindingKinds = session.MergeFindingKinds(responseFindingKinds, mcp.A2ATaintFindingKinds(a2aRespResult))
+			observeResponseFindings(responseFindingKinds)
 			if a2aRespResult.ScanError != "" {
 				reason := "response scan failed: " + a2aRespResult.ScanError
 				ic.Logger.LogError(actx, fmt.Errorf("%s", reason))
 				ic.Metrics.RecordTLSResponseBlocked("response_scan_error")
-				_ = interceptEmitReceipt(ic, withInterceptRedaction(receipt.EmitOpts{
+				_ = interceptEmitResponseReceipt(ic, withInterceptRedaction(receipt.EmitOpts{
 					ActionID: actionID, Verdict: config.ActionBlock, Layer: "response_scan_error", Pattern: reason,
 					Transport: "intercept", Method: r.Method, Target: targetURL, RequestID: ic.RequestID, Agent: ic.Agent,
 				}))
@@ -3008,30 +3586,26 @@ func newInterceptHandler(
 				if !a2aRespResult.IsInfrastructureError() {
 					hasFinding = true
 				}
-				action := a2aRespResult.Action
-				if action == "" {
-					action = ic.Config.A2AScanning.Action
-				}
-				if ic.Config.ResponseScanning.Enabled {
-					action = config.StricterAction(ic.Config.ResponseScanning.Action, action)
-				}
+				action, a2aBlocked := a2aResponseDecisionBlocks(ic.Config, a2aRespResult)
 				reason := a2aRespResult.Reason
 				if reason == "" {
 					reason = "a2a: response body finding"
 				}
-				// ActionAsk: no HITL terminal in intercepted tunnels, fail closed.
-				if action == config.ActionAsk || a2aResultBlocks(ic.Config, action, a2aRespResult) {
+				if a2aBlocked {
 					switch {
 					case a2aRespResult.IsAdaptiveNeutral():
 						// Score-neutral: see header-scan path above.
 					case a2aRespResult.IsConfigMismatch():
 						interceptRecordFinding(ic, session.SignalNearMiss, scannerLabelA2A, a2aRespResult.Reason)
+					case !a2aCardIntegrityFinding && a2aResponseIsWordingOnly(a2aRespResult):
+						// Upstream wording only: block, but add no score.
+						interceptRecordFinding(ic, upstreamWordingSignal(), scannerLabelA2A, a2aRespResult.Reason)
 					default:
 						interceptRecordFinding(ic, session.SignalBlock, scannerLabelA2A, a2aRespResult.Reason)
 					}
 					ic.Logger.LogBlocked(actx, scannerLabelA2A, reason)
 					ic.Metrics.RecordTLSResponseBlocked(scannerLabelA2A)
-					_ = interceptEmitReceipt(ic, withInterceptRedaction(receipt.EmitOpts{
+					_ = interceptEmitResponseReceipt(ic, withInterceptRedaction(receipt.EmitOpts{
 						ActionID:  actionID,
 						Verdict:   config.ActionBlock,
 						Layer:     scannerLabelA2A,
@@ -3048,7 +3622,7 @@ func newInterceptHandler(
 					emitBlockedPostRoundTripOutcome(http.StatusForbidden, scannerLabelA2A)
 					return
 				}
-				if interceptConfirmResponseOrBlock(ic, w, receipt.EmitOpts{ActionID: receipt.NewActionID(), ParentActionID: actionID, Verdict: action, Layer: scannerLabelA2A, Pattern: reason, Transport: "intercept", Method: r.Method, Target: targetURL, RequestID: ic.RequestID, Agent: ic.Agent}) {
+				if interceptConfirmResponseOrBlock(ic, w, receipt.EmitOpts{ActionID: receipt.NewActionID(), ParentActionID: actionID, Verdict: action, Layer: scannerLabelA2A, Pattern: reason, Transport: "intercept", Method: r.Method, Target: targetURL, RequestID: ic.RequestID, Agent: ic.Agent}, r.Context()) {
 					emitBlockedPostRoundTripOutcome(http.StatusForbidden, receiptEmissionFailedLayer)
 					return
 				}
@@ -3063,20 +3637,24 @@ func newInterceptHandler(
 			ic.Logger.LogResponseScanExempt(actx, r.URL.Hostname())
 			ic.Metrics.RecordResponseScanExempt(ExemptReasonDomain, TransportConnect)
 		}
+		var responseWarned bool
 		var recoveryAssessment scanner.InjectionAssessment
 		if ic.Scanner.ResponseScanningEnabled() && (!interceptAuthenticatedArtifact || structured != nil) {
 			scanResult := scanStructuredResponse(r.Context(), ic.Scanner, ic.Config, respBody, r.URL.String(), structured)
 			scanResult = retainStructuredShieldScan(preShieldScan, scanResult, respBody, structured)
+			responseFindingKinds = session.MergeFindingKinds(responseFindingKinds, responseScanFindingKinds(scanResult))
+			observeResponseFindings(responseFindingKinds)
+			responseWarned = len(scanResult.WarnedMatches) != 0
 			recoveryAssessment = scanResult.RecoveryAssessment()
 			if structured != nil {
 				ic.Logger.LogAnomaly(actx, structuredResponseLayer, structuredResponseEvidence, 0)
 				evidence := withInterceptRedaction(receipt.EmitOpts{ActionID: receipt.NewActionID(), ParentActionID: actionID, Verdict: config.ActionWarn, Layer: structuredResponseLayer, Pattern: structuredResponseEvidence, Transport: "intercept", Method: r.Method, Target: targetURL, RequestID: ic.RequestID, Agent: ic.Agent})
-				if interceptConfirmResponseOrBlock(ic, w, evidence) {
+				if interceptConfirmResponseOrBlock(ic, w, evidence, r.Context()) {
 					emitBlockedPostRoundTripOutcome(http.StatusForbidden, receiptEmissionFailedLayer)
 					return
 				}
 				if !ic.Config.FlightRecorder.RequireReceipts {
-					_ = interceptEmitReceipt(ic, evidence)
+					_ = interceptEmitResponseReceipt(ic, evidence)
 				}
 			}
 
@@ -3096,6 +3674,7 @@ func newInterceptHandler(
 				} else if scanResult.Failed() || (iRespAction == config.ActionStrip && (scanResult.TransformedContent == "" || resp.StatusCode == http.StatusPartialContent)) {
 					iRespAction = config.ActionBlock
 				}
+				iRespAction = responseCaptureAction(scanResult, iRespAction)
 				ic.Proxy.captureObs.ObserveResponseVerdict(r.Context(), &capture.ResponseVerdictRecord{
 					Subsurface:        "response_intercept",
 					Transport:         "connect",
@@ -3108,17 +3687,17 @@ func newInterceptHandler(
 					ActionClass:       captureHTTPActionClass(r.Method),
 					Request:           capture.CaptureRequest{Method: r.Method, URL: targetURL},
 					TransformKind:     capture.TransformRaw,
-					RawFindings:       responseMatchesToFindings(scanResult.Matches, iRespAction),
-					EffectiveFindings: responseMatchesToFindings(scanResult.Matches, iRespAction),
+					RawFindings:       responseCaptureFindings(scanResult, iRespAction),
+					EffectiveFindings: responseCaptureFindings(scanResult, iRespAction),
 					EffectiveAction:   iRespAction,
-					Outcome:           captureOutcome(iRespAction, scanResult.Clean),
+					Outcome:           captureOutcome(iRespAction, scanResult.Clean && len(scanResult.WarnedMatches) == 0),
 				})
 			}
 			if scanResult.Failed() {
 				reason := "response scan failed: " + scanResult.ScanError
 				ic.Logger.LogError(actx, fmt.Errorf("%s", reason))
 				ic.Metrics.RecordTLSResponseBlocked("response_scan_error")
-				_ = interceptEmitReceipt(ic, withInterceptRedaction(receipt.EmitOpts{
+				_ = interceptEmitResponseReceipt(ic, withInterceptRedaction(receipt.EmitOpts{
 					ActionID: actionID, Verdict: config.ActionBlock, Layer: "response_scan_error", Pattern: reason,
 					Transport: "intercept", Method: r.Method, Target: targetURL, RequestID: ic.RequestID, Agent: ic.Agent,
 				}))
@@ -3143,7 +3722,7 @@ func newInterceptHandler(
 					action = decide.UpgradeAction(action, level, &ic.Config.AdaptiveEnforcement)
 				}
 				if action != originalAction {
-					setAdaptiveBlockDetail(w, adaptiveAudit{ic.Logger, ic.ClientIP, ic.RequestID}, ic.Recorder, ic.Config, interceptAdaptiveScope(ic), responseScanLayer)
+					setAdaptiveBlockDetail(w, adaptiveAudit{ic.Logger, ic.ClientIP, ic.RequestID}, ic.Recorder, ic.Config, interceptEnforcementScope(ic), responseScanLayer)
 					sessionKey := sessionKeyFor(ic.Config, ic.Agent, ic.ClientIP, ic.ActorAuth)
 					var m *metrics.Metrics
 					if ic.Proxy != nil {
@@ -3171,11 +3750,11 @@ func newInterceptHandler(
 					// ActionAsk: no HITL terminal available inside intercepted tunnels,
 					// so fail-closed to block (consistent with HITL non-terminal default).
 					if !interceptRespExempt {
-						interceptRecordFinding(ic, decide.UpgradedWarningSignal(originalAction, session.SignalBlock), responseScanLayer, reason)
+						interceptRecordFinding(ic, upstreamWordingSignal(), responseScanLayer, reason)
 					}
 					ic.Logger.LogBlocked(actx, responseScanLayer, reason)
 					ic.Metrics.RecordTLSResponseBlocked("injection")
-					_ = interceptEmitReceipt(ic, withInterceptRedaction(receipt.EmitOpts{
+					_ = interceptEmitResponseReceipt(ic, withInterceptRedaction(receipt.EmitOpts{
 						ActionID:  actionID,
 						Verdict:   config.ActionBlock,
 						Layer:     responseScanLayer,
@@ -3192,10 +3771,10 @@ func newInterceptHandler(
 					emitBlockedPostRoundTripOutcome(http.StatusForbidden, responseScanLayer)
 					return
 				case config.ActionStrip:
-					// Record SignalStrip for adaptive enforcement scoring.
-					// Exempt domains skip scoring - findings are logged but don't escalate.
+					// Wording in upstream text records the zero-point observation.
+					// Exempt domains skip it - findings are logged but don't escalate.
 					if !interceptRespExempt {
-						interceptRecordFinding(ic, session.SignalStrip, responseScanLayer, reason)
+						interceptRecordFinding(ic, upstreamWordingSignal(), responseScanLayer, reason)
 					}
 					respBody = []byte(scanResult.TransformedContent)
 					// Update Content-Length to match stripped body; prevents HTTP/1.1
@@ -3212,25 +3791,13 @@ func newInterceptHandler(
 					// warn/forward: log and forward unmodified.
 					ic.Logger.LogResponseScan(actx, action, len(scanResult.Matches), patternNames, bundleRules)
 				}
-				if ic.Config.FlightRecorder.RequireReceipts {
-					var receiptErr error
-					if ic.Proxy == nil {
-						receiptErr = errReceiptEmitterUnavailable
-					} else {
-						receiptErr = ic.Proxy.emitAllowPathReceipt(ic.Config, withReceiptShard(receipt.EmitOpts{
-							ActionID: receipt.NewActionID(), ParentActionID: actionID, Verdict: action,
-							Layer: responseScanLayer, Pattern: reason, Transport: "intercept",
-							Method: r.Method, Target: targetURL, RequestID: ic.RequestID, Agent: ic.Agent,
-						}, ic.receiptShard))
-					}
-					if receiptErr != nil {
-						if ic.Proxy != nil {
-							ic.Proxy.recordRequiredReceiptBlock(receiptErr, TransportConnect)
-						}
-						writeBlockedError(w, blockInfoFor(blockreason.ReceiptEmissionFailed, receiptEmissionFailedLayer).WithRequestID(ic.RequestID), receiptEmissionBlockReason, http.StatusForbidden)
-						emitBlockedPostRoundTripOutcome(http.StatusForbidden, receiptEmissionFailedLayer)
-						return
-					}
+				if interceptConfirmResponseOrBlock(ic, w, receipt.EmitOpts{
+					ActionID: receipt.NewActionID(), ParentActionID: actionID, Verdict: action,
+					Layer: responseScanLayer, Pattern: reason, Transport: "intercept",
+					Method: r.Method, Target: targetURL, RequestID: ic.RequestID, Agent: ic.Agent,
+				}, r.Context()) {
+					emitBlockedPostRoundTripOutcome(http.StatusForbidden, receiptEmissionFailedLayer)
+					return
 				}
 			}
 		}
@@ -3238,9 +3805,9 @@ func newInterceptHandler(
 		// Record clean request for adaptive score decay. Only apply decay when no
 		// finding was detected; warn/strip paths indicate suspicious traffic and
 		// must not contribute to score decay. Responses from scan-exempt hosts
-		// earn no credit, matching the forward and fetch paths. So do structural
-		// exemptions, which are adaptive-neutral.
-		if structured == nil && ic.Recorder != nil && ic.Config.AdaptiveEnforcement.Enabled && !hasFinding && !interceptAuthenticatedArtifact && !interceptRespExempt && recoveryAssessment.IsBenign() && !urlResult.IsStructuralExemption() && !interceptPolicyObserved {
+		// earn no credit, matching the forward and fetch paths. Adaptive-neutral
+		// URL results earn none either, including rate findings in audit mode.
+		if structured == nil && ic.Recorder != nil && ic.Config.AdaptiveEnforcement.Enabled && !hasFinding && !interceptAuthenticatedArtifact && !interceptRespExempt && recoveryAssessment.InspectionCompleted() && !urlResult.IsAdaptiveNeutral() && !interceptPolicyObserved {
 			recordCleanForAdaptiveScope(ic.Recorder, interceptAdaptiveScope(ic), &ic.Config.AdaptiveEnforcement, true, adaptiveRecoveryContext{
 				assessment: recoveryAssessment,
 				sessionKey: sessionKeyFor(ic.Config, ic.Agent, ic.ClientIP, ic.ActorAuth),
@@ -3250,11 +3817,12 @@ func newInterceptHandler(
 		}
 
 		// Record response size for per-domain data budget tracking.
-		ic.Scanner.RecordRequest(strings.ToLower(ic.TargetHost), len(respBody))
+		ic.recordDomainBytes(len(respBody))
 
 		// Count intercepted request in stats so /stats reflects CONNECT traffic.
 		// Use agentAnonymous (bounded cardinality) since intercept handler
 		// doesn't resolve agent profiles - avoids Prometheus label explosion.
+		// Delivery can still be refused, so emitOutcome settles ic.activity.
 		ic.Metrics.RecordAllowed(time.Since(reqStart), agentAnonymous)
 		if !requiredIntentEmitted && interceptEmitReceiptOrBlock(ic, w, actx, allowReceipt) {
 			return
@@ -3271,19 +3839,41 @@ func newInterceptHandler(
 		// framing lets the client finish before outcome storage completes.
 		// Preserve upstream trailer framing. Intercept does not truncate
 		// buffered bodies to a byte budget.
-		if ic.Config.FlightRecorder.RequireReceipts && r.Method != http.MethodHead && resp.StatusCode >= http.StatusOK &&
+		if (ic.Config.FlightRecorder.RequireReceipts || ic.Proxy.v3ReceiptsEnabled()) && r.Method != http.MethodHead && resp.StatusCode >= http.StatusOK &&
 			resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusNotModified &&
 			!responseHasTrailers(resp) {
 			w.Header().Del("Transfer-Encoding")
 			w.Header().Set("Content-Length", strconv.Itoa(len(respBody)))
 		}
+		// A resource on another origin is declared only by a response that was
+		// scanned, allowed and fully delivered after an exchange that policy
+		// enforced without any audit or warn downgrade.
+		issuerProof.cleanEnforced = issuerExchangeEnforcedClean(ic, interceptCleanFacts{
+			urlResult:             urlResult,
+			receiptVerdict:        receiptVerdict,
+			hasFinding:            hasFinding,
+			responseWarned:        responseWarned,
+			policyObserved:        interceptPolicyObserved,
+			responseScanExempt:    interceptRespExempt,
+			authenticatedArtifact: interceptAuthenticatedArtifact,
+		})
+		delivery := memory.deliver(w, r, ic.Config)
+		resourceDelivery.begin(ic, resp, respBody, &issuerProof)
+		// Follow-ups can start when Location headers become visible, before
+		// body completion. Register notification before either is delivered.
 		if flushIssuedRedirect() {
 			return
 		}
-		written, writeErr := w.Write(respBody)
+		written, writeErr := delivery.Write(respBody)
+		// The client may half-close its request direction and still receive
+		// the complete response. Judge delivery by the write, not read-side EOF.
 		delivered := writeErr == nil && written == len(respBody)
+		if delivered && issuerProof.cleanEnforced && structured == nil && recoveryAssessment.InspectionCompleted() {
+			ic.rememberSlackIdentity(r, resp, respBody)
+		}
 		recordDeliveredIssuerCookies(ic, r, resp, delivered)
-		recordDeliveredIssuerQuery(ic, resp, respBody, delivered)
+		recordDeliveredIssuerQueryProof(ic, resp, respBody, delivered, issuerProof)
+		resourceDelivery.complete()
 		closeReason := "complete"
 		if !delivered {
 			closeReason = receiptReasonIncomplete
@@ -3352,7 +3942,7 @@ func (l *singleConnListener) Addr() net.Addr {
 // actorAuthContext returns a context carrying this interception's agent-label
 // provenance grade, so audit contexts built here report it instead of unknown.
 func (ic *InterceptContext) actorAuthContext() context.Context {
-	return withCorrelation(withActorAuth(context.Background(), ic.ActorAuth), ic.Correlation)
+	return withCorrelation(withAgentProvenance(context.Background(), ic.ActorAuth, ic.attribution), ic.Correlation)
 }
 
 // baseContext returns the http.Server BaseContext hook for the tunnel's inner
@@ -3373,13 +3963,12 @@ func (ic *InterceptContext) baseContext() func(net.Listener) context.Context {
 func (ic *InterceptContext) tunnelBaseContext(tunnel context.Context) func(net.Listener) context.Context {
 	base := ic.baseContext()
 	return func(ln net.Listener) context.Context {
-		return context.WithValue(base(ln), ctxKeyInterceptTunnel, tunnel)
+		ctx := context.WithValue(base(ln), ctxKeyInterceptTunnel, tunnel)
+		if a, ok := tunnel.Value(listenerActivityKey{}).(*ListenerActivity); ok {
+			return a.WithContext(ctx)
+		}
+		return ctx
 	}
-}
-
-// withActorAuth attaches an agent-label provenance grade to a context.
-func withActorAuth(parent context.Context, auth envelope.ActorAuth) context.Context {
-	return context.WithValue(parent, ctxKeyAgentAuth, string(auth))
 }
 
 // interceptTimingWriter records the status and body bytes an intercepted

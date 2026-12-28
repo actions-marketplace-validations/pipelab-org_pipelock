@@ -4,6 +4,9 @@
 package mcp
 
 import (
+	"bytes"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -13,9 +16,10 @@ import (
 	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/contract/proxydecision"
 	"github.com/luckyPipewrench/pipelock/internal/envelope"
-	"github.com/luckyPipewrench/pipelock/internal/hitl"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
+	"github.com/luckyPipewrench/pipelock/internal/recorder"
 	"github.com/luckyPipewrench/pipelock/internal/redact"
 	"github.com/luckyPipewrench/pipelock/internal/session"
 )
@@ -61,16 +65,22 @@ const (
 )
 
 type taintDecision struct {
-	Risk                session.SessionRisk
-	Task                session.TaskContext
-	ActionClass         session.ActionClass
-	Sensitivity         session.ActionSensitivity
-	Authority           session.AuthorityKind
-	Result              session.PolicyDecisionResult
-	ActionRef           string
-	OverrideRefs        []string
-	RequiresReauth      bool
-	TaskOverrideApplied bool
+	Risk                    session.SessionRisk
+	Task                    session.TaskContext
+	ActionClass             session.ActionClass
+	Sensitivity             session.ActionSensitivity
+	Authority               session.AuthorityKind
+	Result                  session.PolicyDecisionResult
+	ActionRef               string
+	OverrideRefs            []string
+	RequiresReauth          bool
+	AfterHostileOverride    bool
+	TaskOverrideApplied     bool
+	taskAction              session.TaskAction
+	taskRefusal             string
+	approvalUnavailable     bool
+	exactOverrideIneligible bool
+	refusalRemedy           session.TaintRefusalRemedy
 }
 
 func observeMCPResponseTaint(opts MCPProxyOpts, promptHit bool) {
@@ -97,11 +107,18 @@ func observeMCPResponseFindings(opts MCPProxyOpts, kinds []session.HostileFindin
 		return
 	}
 	observation := session.ClassifyMCPResponseFindings(mcpTaintSourceKind, opts.mcpResponseTaintExternal(), kinds)
+	if taintCfg.BalancedTaintPolicy() {
+		observation = observation.WithContentFindingsAsWarnings()
+	}
 	observation.MaxSources = taintCfg.RecentSources
 	rs.ObserveRisk(observation)
 }
 
 func evaluateMCPTaint(opts MCPProxyOpts, toolName, argsJSON string) taintDecision {
+	return evaluateMCPTaskTaint(opts, toolName, argsJSON, session.TaskAction{})
+}
+
+func evaluateMCPTaskTaint(opts MCPProxyOpts, toolName, argsJSON string, action session.TaskAction) taintDecision {
 	decision := taintDecision{
 		ActionClass: session.ActionClassRead,
 		Sensitivity: session.SensitivityNormal,
@@ -112,15 +129,28 @@ func evaluateMCPTaint(opts MCPProxyOpts, toolName, argsJSON string) taintDecisio
 	if taintCfg == nil || !taintCfg.Enabled {
 		return decision
 	}
-	if rs, ok := opts.Rec.(session.RiskState); ok {
-		decision.Risk = rs.RiskSnapshot()
+	var matched bool
+	if state, ok := opts.Rec.(session.TaskPermissionState); ok {
+		decision.Risk, decision.Task, matched = state.TaskPolicySnapshot(opts.taskSubject, action)
+	} else {
+		if rs, ok := opts.Rec.(session.RiskState); ok {
+			decision.Risk = rs.RiskSnapshot()
+		}
+		if tp, ok := opts.Rec.(session.TaskContextProvider); ok {
+			decision.Task = tp.TaskSnapshot()
+		}
 	}
 	classified := session.ClassifyMCPToolCallWithOptions(
 		toolName,
 		argsJSON,
 		taintCfg.ProtectedPaths,
 		taintCfg.ElevatedPaths,
-		session.ClassificationOptions{FailSafe: taintCfg.FailSafeClassification},
+		session.ClassificationOptions{
+			FailSafe:          taintCfg.FailSafeClassification,
+			HostileMCP:        decision.Risk.Level >= session.TaintExternalHostile,
+			ExternalMCPServer: opts.mcpActionExternal(),
+			MCPToolClasses:    taintCfg.MCPToolClasses,
+		},
 	)
 	decision.ActionClass = classified.Class
 	decision.Sensitivity = classified.Sensitivity
@@ -128,8 +158,38 @@ func evaluateMCPTaint(opts MCPProxyOpts, toolName, argsJSON string) taintDecisio
 	decision.ActionRef = mcpActionRef(toolName, decision.ActionRef)
 	decision.OverrideRefs = mcpOverrideRefs(toolName, classified.OverrideRefs, decision.ActionRef)
 	decision.ActionRef = mcpReportedActionRef(decision.OverrideRefs, decision.ActionRef)
+
+	decision.Result = session.PolicyMatrix{Profile: taintCfg.Policy}.EvaluateWithOptions(
+		decision.Risk.Level,
+		decision.ActionClass,
+		decision.Sensitivity,
+		decision.Authority,
+		session.PolicyEvaluateOptions{
+			FailSafeClassification:  taintCfg.FailSafeClassification,
+			ClassificationConfident: classified.Confident,
+			CheckTaskPermission:     true,
+			TaskPermissionMatched:   matched,
+		},
+	)
+	switch decision.Result.Reason {
+	case session.TaskPermissionRequired:
+		_, exactOK := session.MCPExactTaintTarget(argsJSON)
+		decision.exactOverrideIneligible = toolName == "" || !exactOK
+		if decision.ActionClass != session.ActionClassSecret && decision.ActionClass != session.ActionClassExec {
+			if ref := mcpExactOverrideRef(taintCfg, toolName, argsJSON); ref != "" {
+				decision.ActionRef = ref
+				decision.AfterHostileOverride = true
+				decision.Result = session.PolicyDecisionResult{Decision: session.PolicyAllow, Reason: session.TaintTrustOverrideAfterHostile}
+			}
+		}
+		decision.taskAction = action
+		return decision
+	case session.TaskPermissionGranted:
+		decision.taskAction = action
+		return decision
+	}
+
 	if tp, ok := opts.Rec.(session.TaskContextProvider); ok {
-		decision.Task = tp.TaskSnapshot()
 		if taintRuntimeTrustOverrideApplies(tp.RuntimeTrustOverrides(), decision.Task, decision.Risk, decision.OverrideRefs) {
 			decision.Result = session.PolicyDecisionResult{
 				Decision: session.PolicyAllow,
@@ -139,17 +199,18 @@ func evaluateMCPTaint(opts MCPProxyOpts, toolName, argsJSON string) taintDecisio
 			return decision
 		}
 	}
-	decision.Result = session.PolicyMatrix{Profile: taintCfg.Policy}.EvaluateWithOptions(
-		decision.Risk.Level,
-		decision.ActionClass,
-		decision.Sensitivity,
-		decision.Authority,
-		session.PolicyEvaluateOptions{
-			FailSafeClassification:  taintCfg.FailSafeClassification,
-			ClassificationConfident: classified.Confident,
-		},
-	)
 	if taintTrustOverrideApplies(taintCfg.TrustOverrides, decision.Risk, decision.OverrideRefs) {
+		decision.Result = session.PolicyDecisionResult{
+			Decision: session.PolicyAllow,
+			Reason:   "taint_trust_override",
+		}
+	} else if decision.Risk.Level < session.TaintExternalHostile &&
+		decision.Result.Decision != session.PolicyAllow &&
+		decision.Result.Decision != session.PolicyWarn &&
+		decision.ActionClass != session.ActionClassSecret &&
+		decision.ActionClass != session.ActionClassExec &&
+		mcpExactOverrideRef(taintCfg, toolName, argsJSON) != "" {
+		decision.AfterHostileOverride = true
 		decision.Result = session.PolicyDecisionResult{
 			Decision: session.PolicyAllow,
 			Reason:   "taint_trust_override",
@@ -158,32 +219,161 @@ func evaluateMCPTaint(opts MCPProxyOpts, toolName, argsJSON string) taintDecisio
 	return decision
 }
 
-func taintDecisionRequiresApproval(opts MCPProxyOpts, toolName, reason, preview string) (bool, bool) {
-	if opts.Approver == nil {
-		return false, false
+func mcpTaskAction(opts MCPProxyOpts, frame MCPFrame) session.TaskAction {
+	destination := opts.ServerBinding
+	if destination != "" && opts.ServerRevision != "" {
+		destination += "/" + opts.ServerRevision
 	}
-	decision := opts.Approver.Ask(buildHITLRequestForTaint(toolName, reason, preview))
-	return decision == hitl.DecisionAllow, true
+	var payload bytes.Buffer
+	if params := mcpFrameParams(frame); len(params) > 0 {
+		if err := json.Compact(&payload, params); err != nil {
+			return session.TaskAction{}
+		}
+	}
+	digest := fingerprint("task-action", payload.Bytes())
+	return session.TaskAction{
+		Method:      frame.Method,
+		Destination: destination,
+		Tool:        frame.ToolCallName,
+		Digest:      hex.EncodeToString(digest),
+	}
 }
 
-func approveTaintDecision(decision *taintDecision) {
-	if decision == nil {
-		return
+func resolveMCPTaskApproval(opts MCPProxyOpts, decision *taintDecision) {
+	reason, detail := session.TaskApprovalRefusal()
+	decision.Result = session.PolicyDecisionResult{Decision: session.PolicyBlock, Reason: reason}
+	decision.taskRefusal = detail
+	decision.approvalUnavailable = reason == "task_approval_unavailable"
+	switch {
+	case opts.taskOperatorAPI() && decision.taskAction.Valid() && opts.taskSubject != "":
+		decision.refusalRemedy = session.TaintRemedyOperatorGrant
+		decision.taskRefusal += "; an operator can grant this action using POST /api/v1/sessions/{key}/task"
+		decision.taskRefusal += "; destination " + decision.taskAction.Destination + ", digest " + decision.taskAction.Digest
+	case opts.taskSubject == "":
+		decision.refusalRemedy = session.TaintRemedyUnsupportedSurface
+	case decision.ActionClass == session.ActionClassSecret || decision.ActionClass == session.ActionClassExec ||
+		decision.exactOverrideIneligible ||
+		(decision.ActionRef == "" && len(decision.OverrideRefs) == 0):
+		// Action-scoped after_hostile trust overrides cannot match secret/exec
+		// classes, multi-target calls rejected by MCPExactTaintTarget, or calls
+		// without an extracted target, so do not advertise a scoped rule that
+		// would have no effect.
+		decision.refusalRemedy = session.TaintRemedyUnsupportedSurface
+	default:
+		decision.refusalRemedy = session.TaintRemedyConfigScope
 	}
-	decision.Authority = session.AuthorityOperatorOverride
-	decision.RequiresReauth = true
 }
 
-func buildHITLRequestForTaint(toolName, reason, preview string) *hitl.Request {
-	target := toolName
-	if target == "" {
-		target = "mcp-tools-call"
+func (d taintDecision) refusalMessage() string {
+	message := "pipelock: " + d.Result.Reason
+	if d.taskRefusal != "" {
+		message += " (" + d.taskRefusal + ")"
 	}
-	return &hitl.Request{
-		URL:     target,
-		Reason:  reason,
-		Preview: preview,
+	if d.approvalUnavailable {
+		message += "; " + session.TaintApprovalUnavailableHintFor(d.ActionClass, d.refusalRemedy)
 	}
+	return message
+}
+
+func (d taintDecision) refusalData() json.RawMessage {
+	if !d.approvalUnavailable {
+		return nil
+	}
+	data, _ := json.Marshal(struct {
+		Hint   string `json:"hint"`
+		Remedy string `json:"remedy"`
+	}{
+		Hint:   session.TaintApprovalUnavailableHintFor(d.ActionClass, d.refusalRemedy),
+		Remedy: d.refusalRemedy.String(),
+	})
+	return data
+}
+
+func (d *taintDecision) recordTaskReleaseRefusal(refusal string) string {
+	reason, _, _ := strings.Cut(refusal, " ")
+	d.Result = session.PolicyDecisionResult{Decision: session.PolicyBlock, Reason: reason}
+	return reason
+}
+
+func mcpTaskReleaseRefusal(opts MCPProxyOpts, frame MCPFrame, admitted taintDecision, redirected bool) string {
+	// A redirect replaces the action that was admitted, so a publish allowed
+	// only as an observed one after ordinary exposure does not carry over.
+	if redirected && admitted.Result.Reason == session.TaintPublishObservedReason {
+		return session.TaintExternalPublishAfterUntrustedReason + " (a tool-policy redirect changes the destination)"
+	}
+	if admitted.taskAction.Digest == "" && !admitted.AfterHostileOverride {
+		state, ok := opts.Rec.(session.RiskState)
+		if !ok || state.RiskSnapshot().Level < session.TaintExternalHostile {
+			return ""
+		}
+	}
+	identity := mcpFrameCollisionSafeCallableIdentity(frame, frame.Method)
+	if identity == "" {
+		if admitted.taskAction.Digest == "" {
+			// Non-callable protocol messages do not need a task permission.
+			if !frame.IsToolsCall() {
+				return ""
+			}
+			if cfg := opts.taintCfg(); cfg == nil || !cfg.Enabled {
+				return ""
+			}
+		}
+		return session.TaskPermissionRequired + " (the action has no callable identity)"
+	}
+	current := evaluateMCPTaskTaint(opts, identity, mcpFrameCallableArgs(frame), mcpTaskAction(opts, frame))
+	if admitted.taskAction.Digest != "" && current.Task.CurrentTaskID != admitted.Task.CurrentTaskID {
+		return session.TaskApprovalStale + " (the task changed before release)"
+	}
+	switch current.Result.Reason {
+	case session.TaskPermissionGranted, session.TaintTrustOverrideAfterHostile:
+		if !redirected {
+			return ""
+		}
+	case session.TaskPermissionRequired:
+		if !redirected && admitted.RequiresReauth && current.taskAction == admitted.taskAction {
+			return ""
+		}
+	default:
+		// Release only what the current policy still allows. A decision that
+		// now asks or blocks (for example a fail-safe read after the session
+		// turned hostile) is refused unless this exact action was approved.
+		switch current.Result.Decision {
+		case session.PolicyAllow, session.PolicyWarn:
+			if redirected && (admitted.AfterHostileOverride || current.AfterHostileOverride) {
+				break
+			}
+			return ""
+		case session.PolicyAsk:
+			if !redirected && admitted.RequiresReauth && current.taskAction == admitted.taskAction {
+				return ""
+			}
+		}
+	}
+	if redirected {
+		return session.TaskPermissionRequired + " (a tool-policy redirect changes the approved destination)"
+	}
+	if admitted.Result.Reason == session.TaintTrustOverrideAfterHostile || admitted.AfterHostileOverride {
+		return session.TaskApprovalStale + " (the after_hostile override expired or was removed before release)"
+	}
+	return session.TaskPermissionRequired + " (the action needs a current task permission or approval before release)"
+}
+
+func mcpExactOverrideRef(cfg *config.TaintConfig, toolName, argsJSON string) string {
+	if len(cfg.TrustOverrides) == 0 || toolName == "" {
+		return ""
+	}
+	target, ok := session.MCPExactTaintTarget(argsJSON)
+	if !ok {
+		return ""
+	}
+	ref := "mcp:" + toolName
+	if target != "" {
+		ref += ":" + target
+	}
+	if cfg.AllowsActionAfterHostile(ref, time.Now()) {
+		return ref
+	}
+	return ""
 }
 
 func mcpActionRef(toolName, target string) string {
@@ -220,6 +410,9 @@ func mcpReportedActionRef(refs []string, primary string) string {
 
 func taintTrustOverrideApplies(overrides []config.TaintTrustOverride, risk session.SessionRisk, actionRefs []string) bool {
 	for _, override := range overrides {
+		if override.AfterHostile {
+			continue
+		}
 		if !override.ExpiresAt.IsZero() && override.ExpiresAt.Before(time.Now().UTC()) {
 			continue
 		}
@@ -232,6 +425,9 @@ func taintTrustOverrideApplies(overrides []config.TaintTrustOverride, risk sessi
 }
 
 func taintOverrideMatches(override config.TaintTrustOverride, risk session.SessionRisk, actionRefs []string) bool {
+	if override.HasHTTPBodyConstraints() {
+		return false
+	}
 	switch override.Scope {
 	case taintScopeAction:
 		if override.ActionMatch == "" || !allTaintActionRefsMatch(actionRefs, override.ActionMatch) {
@@ -324,11 +520,9 @@ func taintWildcardMatch(value, pattern string) bool {
 	return true
 }
 
-func taintApprovalReason(decision taintDecision) string {
-	return fmt.Sprintf("%s after %s", decision.ActionClass.String(), decision.Result.Reason)
-}
-
 type mcpToolReceiptOpts struct {
+	denial  *mcpDenialAudit
+	Outcome *TrackedRequestOutcome
 	// ProxyOpts carries the scanner and policy snapshot that made this decision.
 	ProxyOpts        MCPProxyOpts
 	Shard            receipt.EmitOpts
@@ -373,6 +567,27 @@ func emitMCPToolReceipt(opts mcpToolReceiptOpts) error {
 		}
 		return nil
 	}
+	if _, err := opts.ProxyOpts.emitAdmittedReceiptDecision(MCPDecision{
+		denial:         opts.denial,
+		Receipt:        opts.receiptOptions(),
+		RequireReceipt: opts.RequireReceipt || (opts.ProxyOpts.ReceiptGroup != nil && opts.RequireReceipts),
+		RequiredMode:   opts.RequireReceipts,
+		Durable:        opts.Durable,
+		outcome:        opts.Outcome,
+	}); err != nil {
+		logReceiptEmitFailure(opts.Log, err, opts.RequireReceipts, opts.Verdict)
+		// RequireReceipt escalates v1 or v2 decision-receipt failures to a
+		// block (ErrReceiptRequired). A best-effort emit failure with require
+		// off stays non-blocking, preserving the default warn-and-forward
+		// posture.
+		if errors.Is(err, ErrReceiptRequired) {
+			return err
+		}
+	}
+	return nil
+}
+
+func (opts mcpToolReceiptOpts) receiptOptions() receipt.EmitOpts {
 	target := opts.Target
 	if target == "" {
 		target = opts.ToolName
@@ -406,28 +621,15 @@ func emitMCPToolReceipt(opts mcpToolReceiptOpts) error {
 		ResolutionSource:  opts.ResolutionSource,
 		SessionID:         opts.SessionID,
 		SessionIDOriginal: opts.SessionIDOriginal,
+		// A forwarded notification has no paired outcome, but a failed send
+		// records a result on the same action.
+		ReserveResult: opts.RequireReceipts && opts.Verdict == config.ActionForward,
 	}
-	emitOpts.ShardIndex = opts.Shard.ShardIndex
-	emitOpts.ShardSelected = opts.Shard.ShardSelected
+	emitOpts = emitOpts.InheritAdmission(opts.Shard)
 	if opts.ContractGate != nil {
 		emitOpts = mcpWithContractReceipt(emitOpts, *opts.ContractGate)
 	}
-	if _, err := opts.ProxyOpts.emitAdmittedReceiptDecision(MCPDecision{
-		Receipt:        emitOpts,
-		RequireReceipt: opts.RequireReceipt || (opts.ProxyOpts.ReceiptGroup != nil && opts.RequireReceipts),
-		RequiredMode:   opts.RequireReceipts,
-		Durable:        opts.Durable,
-	}); err != nil {
-		logReceiptEmitFailure(opts.Log, err, opts.RequireReceipts, opts.Verdict)
-		// RequireReceipt escalates v1 or v2 decision-receipt failures to a
-		// block (ErrReceiptRequired). A best-effort emit failure with require
-		// off stays non-blocking, preserving the default warn-and-forward
-		// posture.
-		if errors.Is(err, ErrReceiptRequired) {
-			return err
-		}
-	}
-	return nil
+	return emitOpts
 }
 
 func requiredReceiptFailureMessage(err error) string {
@@ -441,9 +643,41 @@ func logReceiptEmitFailure(logW io.Writer, err error, requireReceipts bool, verd
 	if logW == nil {
 		return
 	}
-	_, _ = fmt.Fprintf(logW, "pipelock: receipt emission failed: %v\n", err)
+	// Only repeated writer outages share a log window. Never coalesce an
+	// individual audit gap or use the error text as a map key.
+	var cause string
+	switch {
+	case errors.Is(err, receipt.ErrEmitterUnhealthy):
+		cause = "emitter_unhealthy"
+	case errors.Is(err, proxydecision.ErrEmitterUnhealthy) && receiptLogMetrics(logW) != nil:
+		cause = "v2_emitter_unhealthy"
+	case errors.Is(err, recorder.ErrBufferedRemainder) && receiptLogMetrics(logW) != nil:
+		cause = "recorder_buffered_remainder"
+	case errors.Is(err, recorder.ErrTornTail) && receiptLogMetrics(logW) != nil:
+		// A failed write that left a partial line refuses this way instead.
+		cause = "recorder_torn_tail"
+	}
+	logReceiptDiagnostic(logW, err, cause)
 	if requireReceipts && (verdict == config.ActionBlock || errors.Is(err, ErrReceiptRequired)) {
 		logBlockReceiptAuditGap(logW, err)
+	}
+}
+
+func logReceiptDiagnostic(logW io.Writer, err error, cause string) {
+	if logW == nil {
+		return
+	}
+	writer, _ := logW.(*syncWriter)
+	var limiter *receipt.FailureLog
+	if writer != nil && cause != "" {
+		limiter = &writer.receiptFailures
+	}
+	switch action, count := limiter.Observe(cause); action {
+	case receipt.LogFailureFull:
+		_, _ = fmt.Fprintf(logW, "pipelock: receipt emission failed: %v\n", err)
+	case receipt.LogFailureSummary:
+		_, _ = fmt.Fprintf(logW, "pipelock: repeated receipt emission failure cause=%s count=%d window=%s\n", cause, count, receipt.FailureSummaryInterval)
+	case receipt.SuppressFailure:
 	}
 }
 
@@ -485,6 +719,8 @@ func pickAttribution(eval MCPInputEvaluation) (layer, pattern, severity string) 
 		return mcpReceiptLayerDoW, firstNonEmpty(eval.DoWReason, blockingGateDoW), config.SeverityHigh
 	case blockingGateFrozenTool:
 		return mcpReceiptLayerToolInventory, firstNonEmpty(eval.FrozenToolName, blockingGateFrozenTool), config.SeverityHigh
+	case blockingGateToolDefinition:
+		return mcpReceiptLayerToolInventory, string(eval.DefinitionRefusal), config.SeverityHigh
 	case blockingGateChain:
 		return mcpReceiptLayerChain, firstNonEmpty(eval.ChainPatternName, eval.ChainReason), firstNonEmpty(eval.ChainSeverity, config.SeverityHigh)
 	case blockingGateParseError:
@@ -595,4 +831,27 @@ func decorateMCPToolMessage(msg []byte, emitter *envelope.Emitter, actionID, mcp
 		InboundMsg: msg,
 	})
 	return out, err
+}
+
+func (w *syncWriter) flushReceiptFailures() {
+	var summary strings.Builder
+	for cause, count := range w.receiptFailures.Drain() {
+		_, _ = fmt.Fprintf(&summary, "pipelock: repeated receipt emission failure cause=%s count=%d final=true\n", cause, count)
+	}
+	if summary.Len() > 0 {
+		logAsync(w, "%s", summary.String())
+	}
+}
+
+// An allowed call can lose its required outcome after it was forwarded.
+// Keep that gap separate from the diagnostic and from block failures.
+func logOutcomeReceiptFailure(logW io.Writer, err error, required bool, verdict string) {
+	if verdict == config.ActionBlock {
+		logReceiptEmitFailure(logW, err, required, verdict)
+		return
+	}
+	logReceiptEmitFailure(logW, err, false, verdict)
+	if required && logW != nil {
+		_, _ = fmt.Fprintf(logW, "pipelock: warning event=outcome_receipt_emit_failed audit_gap=true %v\n", err)
+	}
 }

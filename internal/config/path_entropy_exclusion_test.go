@@ -233,13 +233,17 @@ func TestPathEntropyExclusionDefaults(t *testing.T) {
 		{Host: "docs.google.com", PathPrefix: "/presentation/d/"},
 		{Host: "docs.google.com", PathPrefix: "/forms/d/e/"},
 		{Host: "drive.google.com", PathPrefix: "/file/d/"},
+		{Host: "graph.microsoft.com", PathPrefix: "/v1.0/drives/", GraphDriveID: true, GraphItemID: true},
+		{Host: "graph.microsoft.com", PathPrefix: "/beta/drives/", GraphDriveID: true, GraphItemID: true},
+		{Host: graphHost, PathPrefix: "/v1.0/me/drive/items/", GraphItemID: true},
+		{Host: graphHost, PathPrefix: "/beta/me/drive/items/", GraphItemID: true},
 		{Host: "challenges.cloudflare.com", PathPrefix: "/cdn-cgi/challenge-platform/"},
 	}
 	if len(got) != len(want) {
 		t.Fatalf("default path_entropy_exclusions has %d entries, want %d: %+v", len(got), len(want), got)
 	}
 	for i, w := range want {
-		if got[i].Host != w.Host || got[i].PathPrefix != w.PathPrefix {
+		if got[i].Host != w.Host || got[i].PathPrefix != w.PathPrefix || got[i].GraphDriveID != w.GraphDriveID || got[i].GraphItemID != w.GraphItemID {
 			t.Fatalf("entry %d = %s%s, want %s%s", i, got[i].Host, got[i].PathPrefix, w.Host, w.PathPrefix)
 		}
 		// Every shipped entry must stay narrow. A wildcard host or a bare "/"
@@ -302,5 +306,56 @@ func TestHostPatternNormalizationCollapsesEveryTrailingDot(t *testing.T) {
 		if err := HostPatternBreadthError(""); err == nil {
 			t.Error("HostPatternBreadthError(\"\") = nil, want an empty rejection")
 		}
+	}
+}
+
+func TestPathEntropyExclusionGoogleEditorIDYAML(t *testing.T) {
+	t.Parallel()
+	route := ShippedPathEntropyExclusions()[0]
+	const pathField = "google_editor_id"
+	for _, tt := range []struct {
+		name, scheme, host, prefix, field string
+		wantSlot, wantErr                 bool
+	}{
+		{name: "omitted"},
+		{name: "blank", field: pathField + ":"},
+		{name: "null", field: pathField + ": null"},
+		{name: "false", field: pathField + ": false"},
+		{name: "true", field: pathField + ": true", wantSlot: true},
+		{name: "other host", host: "docs.vendor.example", field: pathField + ": true", wantErr: true},
+		{name: "wrong route", prefix: "/document/", field: pathField + ": true", wantErr: true},
+		{name: "cleartext", scheme: "http", field: pathField + ": true", wantErr: true},
+		{name: "invalid value", field: pathField + ": invalid", wantErr: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			host, prefix, scheme := tt.host, tt.prefix, tt.scheme
+			if host == "" {
+				host = route.Host
+			}
+			if prefix == "" {
+				prefix = route.PathPrefix
+			}
+			if scheme == "" {
+				scheme = QueryEntropyParamDefaultScheme
+			}
+			yaml := "mode: balanced\nfetch_proxy:\n  monitoring:\n    path_entropy_exclusions:\n" +
+				"      - scheme: " + scheme + "\n        host: " + host + "\n        path_prefix: " + prefix + "\n        " + tt.field + "\n"
+			cfg, err := LoadBytes([]byte(yaml))
+			if tt.wantErr {
+				if err == nil {
+					t.Fatal("invalid Google editor ID rule loaded")
+				}
+				if tt.name != "invalid value" && !strings.Contains(err.Error(), pathField) {
+					t.Fatalf("error does not identify %s: %v", pathField, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if entry := cfg.FetchProxy.Monitoring.PathEntropyExclusions[0]; entry.GoogleEditorID != tt.wantSlot {
+				t.Fatalf("google_editor_id = %t, want %t", entry.GoogleEditorID, tt.wantSlot)
+			}
+		})
 	}
 }

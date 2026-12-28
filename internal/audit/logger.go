@@ -11,8 +11,10 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
+	"github.com/luckyPipewrench/pipelock/internal/edition"
 	"github.com/luckyPipewrench/pipelock/internal/envelope"
 
 	"github.com/luckyPipewrench/pipelock/internal/emit"
@@ -20,7 +22,7 @@ import (
 	"github.com/rs/zerolog"
 )
 
-const responseScanExemptFullTrustEffect = "response_scanning.exempt_domains is a full-trust valve: injection scanning is disabled for ALL responses from this host, including oversized over-cap responses that stream unscanned"
+const responseScanExemptFullTrustEffect = "response_scanning.exempt_domains is a full-trust valve: eligible complete forward and TLS-intercepted responses from this host, including oversized downloads, stream unscanned. Event streams and declared SVG stay on separate paths"
 
 // WebSocket frame direction constants used in audit log entries.
 const (
@@ -54,12 +56,14 @@ type Logger struct {
 	zl                 zerolog.Logger
 	includeAllowed     bool
 	includeBlocked     bool
+	explainFile        bool          // blocked events are appended as JSON to a file explain event can open
 	fileHandle         *os.File      // non-nil if logging to file
 	filePath           string        // non-empty if logging to file
 	fileCreated        bool          // true when this logger created filePath
 	emitter            *emit.Emitter // optional external event emitter
 	identifierRedactor *lazyIdentifierRedactor
-	correlation        CorrelationID // per-request tag for emitted events; see WithCorrelation
+	correlation        CorrelationID       // per-request tag for emitted events; see WithCorrelation
+	attribution        edition.Attribution // local diagnostics for a connection or launch
 }
 
 // New creates a new audit logger. The caller should call Close when done.
@@ -239,6 +243,7 @@ func newLogger(opts loggerOpts) (*Logger, error) {
 		zl:                 zl,
 		includeAllowed:     opts.IncludeAllowed,
 		includeBlocked:     opts.IncludeBlocked,
+		explainFile:        fileHandle != nil,
 		fileHandle:         fileHandle,
 		filePath:           filePath,
 		fileCreated:        fileCreated,
@@ -286,7 +291,7 @@ func (l *Logger) LogAllowed(ctx LogContext, statusCode, sizeBytes int, duration 
 		intField("status_code", statusCode).
 		intField("size_bytes", sizeBytes).
 		durMS(duration).
-		agentField(ctx.agent, ctx.agentAuth)
+		agentContext(l, ctx)
 	e.msg("request allowed")
 
 	if l.emitter != nil {
@@ -300,9 +305,9 @@ func (l *Logger) LogAllowed(ctx LogContext, statusCode, sizeBytes int, duration 
 // existing LogBlocked call shape (ClassThreat, no DNS kind, MITRE technique
 // drives off the scanner label as before).
 //
-// The only consumers today are the SSRF DNS resolution path (Class set to
-// "infrastructure_error", DNSErrorKind set to one of timeout / no_such_host /
-// resolver_error). Other Class values map onto display behavior the same way
+// DNS resolution failures and unfinished request scans without a finding
+// use "infrastructure_error". Only DNS failures set DNSErrorKind.
+// Other Class values map onto display behavior the same way
 // the canonical scanner package documents them: ClassProtective and
 // ClassConfigMismatch suppress the MITRE technique because the block is not
 // threat evidence, ClassThreat keeps it.
@@ -326,6 +331,13 @@ type BlockDetail struct {
 	// IssuerIDEvidence is fixed proxy-owned diagnostic metadata for a denied
 	// intercepted URL. It contains no ID, matched value or client-supplied text.
 	IssuerIDEvidence string
+	// MatchView names the scanner's inspected view without any matched bytes.
+	MatchView string
+	// RemediationHint overrides generic scanner guidance for a specific path.
+	RemediationHint string
+	// BodyBytes is the size of a refused request body as received. Zero omits
+	// the field for an empty body or a body that was not read to its end.
+	BodyBytes int
 }
 
 // Class string constants kept in lockstep with internal/scanner ResultClass.
@@ -337,6 +349,19 @@ const (
 	BlockClassInfrastructureError = "infrastructure_error"
 	BlockClassStructuralExemption = "structural_exemption"
 )
+
+// RecordsBlocked reports whether blocked events are enabled in the local audit stream.
+func (l *Logger) RecordsBlocked() bool {
+	return l != nil && l.includeBlocked
+}
+
+// RecordsBlockedJSON reports whether blocked events are appended to a JSON
+// file that explain event can open. A file sink is always JSON, including
+// when the console format is text. Console output alone is not that file,
+// even when the console format is JSON.
+func (l *Logger) RecordsBlockedJSON() bool {
+	return l.RecordsBlocked() && l.explainFile
+}
 
 // LogBlocked logs a blocked request with the reason. Equivalent to
 // LogBlockedDetail with a zero BlockDetail (threat class, no DNS kind).
@@ -378,6 +403,10 @@ func (l *Logger) LogBlockedDetail(ctx LogContext, scanner, reason string, detail
 	// audit stream. See contentScanners for the eligible sources.
 	loggedURL, loggedTarget, loggedResource := redactedContentFields(ctx, scanner)
 
+	hint := detail.RemediationHint
+	if hint == "" {
+		hint = scannerpkg.OperatorHintForResult(scanner, reason)
+	}
 	e := newLogEntry(l.zl.Warn(), EventBlocked).
 		str("method", ctx.method).
 		optStr("url", loggedURL).
@@ -386,19 +415,23 @@ func (l *Logger) LogBlockedDetail(ctx LogContext, scanner, reason string, detail
 		optStr("client_ip", ctx.clientIP).
 		optStr("request_id", ctx.requestID).
 		correlationField(ctx.correlation).
+		optStr("action_id", ctx.actionID).
+		optStr("policy_hash", ctx.policyHash).
 		str("scanner", scanner).
 		str("reason", reason).
 		optStr("header", detail.Header).
 		optStr("issuer_id_evidence", detail.IssuerIDEvidence).
-		agentField(ctx.agent, ctx.agentAuth).
+		optStr("match_view", detail.MatchView).
+		agentContext(l, ctx).
 		optStr("subject_discriminator", l.subjectDiscriminator(ctx.dowSubjectKey)).
 		optStr("subject_trust", ctx.dowSubjectTrust).
 		optStr("display_label", displayLabel).
-		optStr("remediation_hint", scannerpkg.OperatorHintForResult(scanner, reason)).
+		optStr("remediation_hint", hint).
 		optStr("mitre_technique", technique)
 	if detail.Class != "" {
 		e.optStr("block_class", detail.Class)
 	}
+	e.bodyBytes(detail.BodyBytes)
 	if ctx.mcp {
 		e.str("protocol", "mcp").optStr("transport", ctx.mcpTransport).optStr("direction", ctx.mcpDirection)
 	}
@@ -433,7 +466,7 @@ func (l *Logger) LogRequestCanceled(ctx LogContext, reason string) {
 		optStr("client_ip", ctx.clientIP).
 		optStr("request_id", ctx.requestID).
 		correlationField(ctx.correlation).
-		agentField(ctx.agent, ctx.agentAuth).
+		agentContext(l, ctx).
 		str("reason", reason)
 	e.msg("request canceled")
 	if l.emitter != nil {
@@ -451,7 +484,7 @@ func (l *Logger) LogError(ctx LogContext, err error) {
 		optStr("client_ip", ctx.clientIP).
 		optStr("request_id", ctx.requestID).
 		correlationField(ctx.correlation).
-		agentField(ctx.agent, ctx.agentAuth).
+		agentContext(l, ctx).
 		errField(err)
 	e.msg("request error")
 
@@ -482,7 +515,7 @@ func (l *Logger) LogAnomaly(ctx LogContext, scanner, reason string, score float6
 		optStr("client_ip", ctx.clientIP).
 		optStr("request_id", ctx.requestID).
 		correlationField(ctx.correlation).
-		agentField(ctx.agent, ctx.agentAuth).
+		agentContext(l, ctx).
 		optStr("subject_discriminator", l.subjectDiscriminator(ctx.dowSubjectKey)).
 		optStr("subject_trust", ctx.dowSubjectTrust).
 		optStr("scanner", scanner).
@@ -528,7 +561,7 @@ func (l *Logger) LogAgentIdentityCollision(ctx LogContext, reservedAgent string)
 		optStr("client_ip", ctx.clientIP).
 		optStr("request_id", ctx.requestID).
 		correlationField(ctx.correlation).
-		agentField(ctx.agent, ctx.agentAuth).
+		agentContext(l, ctx).
 		str("scanner", scanner).
 		optStr("mitre_technique", technique).
 		optStr("remediation_hint", scannerpkg.OperatorHintForResult(scannerpkg.AuditAgentIdentity, "reserved control actor")).
@@ -551,7 +584,7 @@ func (l *Logger) LogResponseScanExempt(ctx LogContext, hostname string) {
 }
 
 // LogResponseScanExemptFullTrust logs when response_scanning.exempt_domains
-// causes a response body to stream without injection scanning.
+// causes a response body to stream without response-body scanning.
 func (l *Logger) LogResponseScanExemptFullTrust(ctx LogContext, hostname string) {
 	l.logResponseScanExempt(ctx, hostname, responseScanExemptFullTrustEffect)
 }
@@ -595,7 +628,7 @@ func (l *Logger) logResponseScanExempt(ctx LogContext, hostname, effect string) 
 	if ctx.agent != "" {
 		event = event.Str("agent", sanitizeString(ctx.agent)).Str("agent_auth", ctx.agentAuthOrUnknown())
 	}
-	event.Msg(msg)
+	localAttribution(event, l.attributionFor(ctx)).Msg(msg)
 
 	if l.emitter != nil {
 		fields := map[string]any{
@@ -634,7 +667,7 @@ func (l *Logger) logResponseScanExempt(ctx LogContext, hostname, effect string) 
 }
 
 // LogResponseScanExemptOverCapUnscanned logs when a response_scanning.exempt_domains
-// host streams a body larger than the scan cap without injection scanning.
+// host streams a body larger than the scan cap without response-body scanning.
 // This is observability only; enforcement remains controlled by the existing
 // broad exemption behavior.
 func (l *Logger) LogResponseScanExemptOverCapUnscanned(ctx LogContext, hostname, transport string, bytesWritten, scanCapBytes int64) {
@@ -667,7 +700,7 @@ func (l *Logger) LogResponseScanExemptOverCapUnscanned(ctx LogContext, hostname,
 	if ctx.agent != "" {
 		event = event.Str("agent", sanitizeString(ctx.agent)).Str("agent_auth", ctx.agentAuthOrUnknown())
 	}
-	event.Msg("response scan exempt over-cap response streamed unscanned")
+	localAttribution(event, l.attributionFor(ctx)).Msg("response scan exempt over-cap response streamed unscanned")
 
 	if l.emitter != nil {
 		fields := map[string]any{
@@ -728,8 +761,8 @@ type MediaExposureInfo struct {
 // LogMediaExposure emits a dedicated media_exposure audit event with the
 // structured fields taint/authority and SIEM consumers need to correlate
 // media reaching an agent with downstream sensitive actions. Severity is
-// SeverityWarn (set in internal/emit via EventSeverity map). Both the
-// zerolog stream and the emitter sink receive the same field set.
+// SeverityWarn (set in internal/emit via EventSeverity map). Both sinks
+// receive the media fields. Routing diagnostics stay in the local log.
 //
 // Unlike LogAnomaly this is not a suspicion marker - it is an exposure
 // provenance signal. Every media response that reaches the agent (allowed
@@ -743,7 +776,7 @@ func (l *Logger) LogMediaExposure(ctx LogContext, info MediaExposureInfo) {
 		optStr("client_ip", ctx.clientIP).
 		optStr("request_id", ctx.requestID).
 		correlationField(ctx.correlation).
-		agentField(ctx.agent, ctx.agentAuth).
+		agentContext(l, ctx).
 		str("transport", info.Transport).
 		str("content_type", MediaContentType(info.ContentType)).
 		optStr("format", info.Format).
@@ -776,8 +809,59 @@ func (l *Logger) LogMediaExposure(ctx LogContext, info MediaExposureInfo) {
 // LogResponseScan logs a response content scan that found prompt injection patterns.
 // When bundleRules is non-empty, bundle provenance is included in the audit event
 // and webhook payload so SIEM consumers can identify which community rules matched.
+// matchCount counts wording matches, so a positive count labels the event as
+// prompt-injection wording. A caller whose pattern list also carries credential
+// or other non-wording names states the kind explicitly through
+// LogResponseScanFinding.
 func (l *Logger) LogResponseScan(ctx LogContext, action string, matchCount int, patternNames []string, bundleRules []BundleRuleHit) {
+	l.LogResponseScanFinding(ctx, action, matchCount, matchCount > 0, patternNames, bundleRules)
+}
+
+// LogResponseScanFinding is LogResponseScan with the finding kind stated by the
+// caller. matchCount is the number of patterns reported (wording or not) and
+// wording says whether any of them is prompt-injection wording. Only wording
+// may be described as prompt injection: a response stopped by an inbound
+// credential finding, or an informational card note, is not.
+func (l *Logger) LogResponseScanFinding(ctx LogContext, action string, matchCount int, wording bool, patternNames []string, bundleRules []BundleRuleHit) {
+	l.logResponseScan(ctx, action, matchCount, responseScanLogDetail{patterns: patternNames, bundleRules: bundleRules, wording: wording})
+}
+
+// MCPResponseScanDetail describes a non-blocking finding on the MCP response path.
+type MCPResponseScanDetail struct {
+	MatchCount int
+	Wording    bool
+	Patterns   []string
+	Reason     string
+	MatchView  string
+}
+
+// LogMCPResponseScan records a non-blocking response finding on the MCP path.
+func (l *Logger) LogMCPResponseScan(ctx LogContext, action string, finding MCPResponseScanDetail) {
+	l.logResponseScan(ctx, action, finding.MatchCount, responseScanLogDetail{
+		patterns: finding.Patterns, reason: finding.Reason, matchView: finding.MatchView, wording: finding.Wording,
+	})
+}
+
+type responseScanLogDetail struct {
+	patterns    []string
+	bundleRules []BundleRuleHit
+	reason      string
+	matchView   string
+	wording     bool
+}
+
+func (l *Logger) logResponseScan(ctx LogContext, action string, matchCount int, detail responseScanLogDetail) {
 	const scanner = scannerpkg.AuditResponseScan
+	message := "response scan finding"
+	var hint string
+	if detail.reason == "" {
+		hint = scannerpkg.OperatorHintForPatterns(scanner, detail.patterns)
+	} else {
+		message = "MCP response scan found content"
+	}
+	if detail.wording {
+		message = "response scan matched prompt-injection wording"
+	}
 	technique := TechniqueForScanner(scanner)
 	loggedURL, loggedTarget, loggedResource := redactedContentFields(ctx, scanner)
 
@@ -794,14 +878,16 @@ func (l *Logger) LogResponseScan(ctx LogContext, action string, matchCount int, 
 		str("scanner", scanner).
 		str("action", action).
 		intField("match_count", matchCount).
-		strs("patterns", patternNames).
+		strs("patterns", detail.patterns).
+		optStr("reason", detail.reason).
+		optStr("match_view", detail.matchView).
 		str("mitre_technique", technique).
-		optStr("remediation_hint", scannerpkg.OperatorHintForPatterns(scannerpkg.AuditResponseScan, patternNames)).
-		agentField(ctx.agent, ctx.agentAuth)
-	if len(bundleRules) > 0 {
-		e.bundleRulesField(bundleRules)
+		optStr("remediation_hint", hint).
+		agentContext(l, ctx)
+	if len(detail.bundleRules) > 0 {
+		e.bundleRulesField(detail.bundleRules)
 	}
-	e.msg("response scan detected prompt injection")
+	e.msg(message)
 
 	if l.emitter != nil {
 		l.emitEvent(string(EventResponseScan), e.fields)
@@ -829,7 +915,7 @@ func (l *Logger) LogResponseScanSuppressed(ctx LogContext, patternName, surface,
 		str("surface", surface).
 		str("reason", reason).
 		str("mitre_technique", technique).
-		agentField(ctx.agent, ctx.agentAuth)
+		agentContext(l, ctx)
 	e.msg("response scan finding suppressed by policy")
 
 	if l.emitter != nil {
@@ -879,7 +965,7 @@ func (l *Logger) LogCoreResponseObserved(ctx LogContext, patternName, surface st
 		optStr("observe_expires", auth.Expires).
 		optStr("observe_reason", auth.Reason).
 		str("mitre_technique", technique).
-		agentField(ctx.agent, ctx.agentAuth)
+		agentContext(l, ctx)
 	e.msg("core response finding observed under a declared operator exception")
 
 	if l.emitter != nil {
@@ -903,20 +989,24 @@ type TaintDecision struct {
 
 // LogTaintDecision logs a taint-aware policy evaluation for a sensitive action.
 func (l *Logger) LogTaintDecision(ctx LogContext, d TaintDecision) {
+	var hint string
+	if d.Decision != "allow" {
+		hint = scannerpkg.OperatorHintForResult(scannerpkg.AuditTaintPolicy, d.Reason)
+	}
 	e := newLogEntry(l.zl.Warn(), EventTaintDecision).
 		optStr("method", ctx.method).
 		str("url", dropURLContentSegments(ctx.url, false)).
 		optStr("client_ip", ctx.clientIP).
 		optStr("request_id", ctx.requestID).
 		correlationField(ctx.correlation).
-		agentField(ctx.agent, ctx.agentAuth).
+		agentContext(l, ctx).
 		str("session_taint_level", d.TaintLevel).
 		str("action_class", d.ActionClass).
 		str("action_sensitivity", d.Sensitivity).
 		str("authority_kind", d.Authority).
 		str("decision", d.Decision).
 		str("reason", d.Reason).
-		optStr("remediation_hint", scannerpkg.OperatorHintForResult(scannerpkg.AuditTaintPolicy, d.Reason)).
+		optStr("remediation_hint", hint).
 		optStr("source_url", dropURLContentSegments(d.SourceURL, false)).
 		optStr("source_kind", d.SourceKind)
 	e.msg("taint policy decision")
@@ -1067,7 +1157,7 @@ func copyRemediationHint(dst, src map[string]any) {
 func (l *Logger) LogMCPUnknownTool(toolName, action string) {
 	technique := TechniqueForScanner("mcp_unknown_tool")
 
-	e := newLogEntry(l.zl.Warn(), EventMCPUnknownTool).
+	e := newLogEntry(localAttribution(l.zl.Warn(), l.attribution), EventMCPUnknownTool).
 		str("tool", toolName).
 		str("action", action).
 		optStr("remediation_hint", scannerpkg.OperatorHintForResult(scannerpkg.AuditMCPSessionBinding, "unknown tool")).
@@ -1085,7 +1175,7 @@ func (l *Logger) LogMCPUnknownTool(toolName, action string) {
 func (l *Logger) LogSNIMismatch(connectHost, sniHost, clientIP, requestID, agent, category string) {
 	technique := TechniqueForScanner("sni_mismatch")
 
-	e := newLogEntry(l.zl.Warn(), EventSNIMismatch).
+	e := newLogEntry(localAttribution(l.zl.Warn(), l.attribution), EventSNIMismatch).
 		str("connect_host", connectHost).
 		str("sni_host", sniHost).
 		str("client_ip", clientIP).
@@ -1128,6 +1218,15 @@ func (l *Logger) LogBodyDLP(ctx LogContext, action string, matchCount int, patte
 	})
 }
 
+// LogIncompleteBodyInspection keeps the body_dlp observation without
+// attributing an exfiltration technique to an inspection limit.
+func (l *Logger) LogIncompleteBodyInspection(ctx LogContext, action string, count int, names []string) {
+	l.logRequestDLP(ctx, requestDLPLog{
+		action: action, matchCount: count, patternNames: names, incomplete: true,
+		guidanceLabel: scannerpkg.ScannerBodyDLP, message: "request body inspection incomplete",
+	})
+}
+
 // LogReverseURLDLP preserves the historical body_dlp event while selecting
 // guidance for the reverse proxy's URL text scan rather than its body scan.
 func (l *Logger) LogReverseURLDLP(ctx LogContext, action string, matchCount int, patternNames []string, bundleRules []BundleRuleHit, mismatches ...scannerpkg.CredentialAudienceMismatch) {
@@ -1139,6 +1238,7 @@ func (l *Logger) LogReverseURLDLP(ctx LogContext, action string, matchCount int,
 }
 
 type requestDLPLog struct {
+	incomplete    bool
 	action        string
 	matchCount    int
 	patternNames  []string
@@ -1150,6 +1250,9 @@ type requestDLPLog struct {
 
 func (l *Logger) logRequestDLP(ctx LogContext, info requestDLPLog) {
 	technique := TechniqueForScanner(ScannerDLP)
+	if info.incomplete {
+		technique = ""
+	}
 	loggedURL, loggedTarget, loggedResource := redactedContentFields(ctx, string(EventBodyDLP))
 
 	e := newLogEntry(l.zl.Warn(), EventBodyDLP).
@@ -1161,11 +1264,14 @@ func (l *Logger) logRequestDLP(ctx LogContext, info requestDLPLog) {
 		optStr("client_ip", ctx.clientIP).
 		optStr("request_id", ctx.requestID).
 		correlationField(ctx.correlation).
-		agentField(ctx.agent, ctx.agentAuth).
+		agentContext(l, ctx).
 		intField("match_count", info.matchCount).
 		strs("patterns", info.patternNames).
 		optStr("remediation_hint", scannerpkg.OperatorHintForPatterns(info.guidanceLabel, info.patternNames)).
-		str("mitre_technique", technique)
+		optStr("mitre_technique", technique)
+	if info.incomplete && info.action == actionBlock {
+		e.str("block_class", BlockClassInfrastructureError)
+	}
 	if len(info.bundleRules) > 0 {
 		e.bundleRulesField(info.bundleRules)
 	}
@@ -1194,7 +1300,7 @@ func (l *Logger) LogBodyScan(ctx LogContext, eventType EventType, action string,
 		optStr("client_ip", ctx.clientIP).
 		optStr("request_id", ctx.requestID).
 		correlationField(ctx.correlation).
-		agentField(ctx.agent, ctx.agentAuth).
+		agentContext(l, ctx).
 		intField("match_count", matchCount).
 		strs("findings", findingNames).
 		optStr("remediation_hint", scannerpkg.OperatorHintForPatterns(string(eventType), findingNames)).
@@ -1209,6 +1315,48 @@ func (l *Logger) LogBodyScan(ctx LogContext, eventType EventType, action string,
 // LogHeaderDLP logs a request header DLP scan detection.
 // When bundleRules is non-empty, bundle provenance is included in the audit event.
 func (l *Logger) LogHeaderDLP(ctx LogContext, headerName, action string, patternNames []string, bundleRules []BundleRuleHit, mismatches ...scannerpkg.CredentialAudienceMismatch) {
+	l.logHeaderDLP(ctx, headerDLPHit{
+		headerName:  headerName,
+		action:      action,
+		patterns:    patternNames,
+		hint:        scannerpkg.OperatorHintForPatterns(scannerpkg.AuditHeaderDLP, patternNames),
+		bundleRules: bundleRules,
+		mismatches:  mismatches,
+	})
+}
+
+// LogHeaderDLPMatches logs a header DLP hit from its matches. The remediation
+// hint also uses the scanner's inspection detail (for example an unsupported
+// compressed format), which pattern names alone do not carry.
+func (l *Logger) LogHeaderDLPMatches(ctx LogContext, headerName, action string, matches []scannerpkg.TextDLPMatch, bundleRules []BundleRuleHit, mismatches ...scannerpkg.CredentialAudienceMismatch) {
+	names := make([]string, 0, len(matches))
+	seen := make(map[string]struct{}, len(matches))
+	for _, m := range matches {
+		if _, ok := seen[m.PatternName]; !ok {
+			seen[m.PatternName] = struct{}{}
+			names = append(names, m.PatternName)
+		}
+	}
+	reason := scannerpkg.WithCompressionInspectionDetail(strings.Join(names, ", "), matches)
+	guidance, _ := scannerpkg.GuidanceForResultWithPatterns(scannerpkg.AuditHeaderDLP, reason, names)
+	l.logHeaderDLP(ctx, headerDLPHit{
+		headerName:  headerName,
+		action:      action,
+		patterns:    names,
+		hint:        guidance.OperatorKnob,
+		bundleRules: bundleRules,
+		mismatches:  mismatches,
+	})
+}
+
+type headerDLPHit struct {
+	headerName, action, hint string
+	patterns                 []string
+	bundleRules              []BundleRuleHit
+	mismatches               []scannerpkg.CredentialAudienceMismatch
+}
+
+func (l *Logger) logHeaderDLP(ctx LogContext, hit headerDLPHit) {
 	technique := TechniqueForScanner(ScannerDLP)
 
 	e := newLogEntry(l.zl.Warn(), EventHeaderDLP).
@@ -1216,21 +1364,21 @@ func (l *Logger) LogHeaderDLP(ctx LogContext, headerName, action string, pattern
 		optStr("url", dropURLContentSegments(ctx.url, false)).
 		optStr("target", dropURLContentSegments(ctx.target, false)).
 		optStr("resource", ctx.resource).
-		str("header", headerName).
-		str("action", action).
+		str("header", hit.headerName).
+		str("action", hit.action).
 		optStr("client_ip", ctx.clientIP).
 		optStr("request_id", ctx.requestID).
 		correlationField(ctx.correlation).
-		agentField(ctx.agent, ctx.agentAuth).
-		strs("patterns", patternNames).
-		optStr("remediation_hint", scannerpkg.OperatorHintForPatterns(scannerpkg.AuditHeaderDLP, patternNames)).
+		agentContext(l, ctx).
+		strs("patterns", hit.patterns).
+		optStr("remediation_hint", hit.hint).
 		str("mitre_technique", technique)
-	if len(bundleRules) > 0 {
-		e.bundleRulesField(bundleRules)
+	if len(hit.bundleRules) > 0 {
+		e.bundleRulesField(hit.bundleRules)
 	}
-	if len(mismatches) > 0 {
-		e.event = e.event.Interface("credential_audience_mismatches", mismatches)
-		e.fields["credential_audience_mismatches"] = mismatches
+	if len(hit.mismatches) > 0 {
+		e.event = e.event.Interface("credential_audience_mismatches", hit.mismatches)
+		e.fields["credential_audience_mismatches"] = hit.mismatches
 	}
 	e.msg("request header DLP scan hit")
 
@@ -1395,13 +1543,34 @@ func (l *Logger) LogShieldRewrite(category string, hits int, transport, targetUR
 // log entry. The sub-logger shares the parent's file handle and config but
 // does NOT own the file - only the root logger should be Close()'d.
 func (l *Logger) With(key, value string) *Logger {
+	child := l.subLogger()
+	child.zl = l.zl.With().Str(key, value).Logger()
+	return child
+}
+
+// WithAttribution scopes diagnostics for events without a request context,
+// such as WebSocket frames or messages on a single MCP launch.
+func (l *Logger) WithAttribution(a edition.Attribution) *Logger {
+	if l == nil || a == l.attribution {
+		return l
+	}
+	child := l.subLogger()
+	child.attribution = a
+	return child
+}
+
+// Copy immutable fields only. Copying *l would race Close on fileHandle.
+// A child shares sinks and never owns the parent's file.
+func (l *Logger) subLogger() *Logger {
 	return &Logger{
-		zl:                 l.zl.With().Str(key, value).Logger(),
+		zl:                 l.zl,
 		includeAllowed:     l.includeAllowed,
 		includeBlocked:     l.includeBlocked,
+		explainFile:        l.explainFile,
 		emitter:            l.emitter,
 		identifierRedactor: l.identifierRedactor,
 		correlation:        l.correlation,
+		attribution:        l.attribution,
 	}
 }
 

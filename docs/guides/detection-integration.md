@@ -77,8 +77,8 @@ about the decision:
 | `layer` | Which scanner triggered (`mcp_response_scan`, `dlp_header`, `response_scan`, `airlock`, `dlp_credential_audience_allow`, etc.). |
 | `pattern` | Named rule inside the layer (e.g., `Prompt Injection`, `aws_access_key`). |
 | `transport` | `fetch`, `forward`, `reverse`, `websocket`, `mcp_stdio`, `mcp_http_upstream`, `mcp_http_listener`, `connect`, `intercept`. |
-| `session_id` | Groups receipts from the same agent session. |
-| `principal` / `actor` | Who initiated the action and who enforced it. |
+| `session_id` | Groups records in one session. A session can include several callers. |
+| `principal` / `actor` | Configured principal and recorded actor label. Neither field establishes caller authentication in v1. |
 | `policy_hash` | SHA-256 of the canonical policy config at decision time. Changes whenever the policy changes. |
 | `side_effect_class` / `reversibility` | Classification of the attempted action. |
 | `chain_prev_hash` / `chain_seq` | Hash-chain linkage to the prior receipt in the stream. |
@@ -157,7 +157,7 @@ of input. Raw reasoning tokens are not.
 
 ## Worked example
 
-The [`tool-response-injection`](/examples/tool-response-injection/)
+The [`tool-response-injection`](../../examples/tool-response-injection/)
 example ships with Pipelock and runs the whole loop end-to-end. It
 uses a deliberately malicious MCP server that returns a prompt-
 injection payload disguised as a game result.
@@ -179,7 +179,7 @@ The harness produces three artifacts worth looking at:
 3. **`signing.key.pub` hex output**: the public key printed to
    stdout, the only thing a third party needs to verify the stream.
 
-The harness verifies the stream inline with Python. For an independent v1-only integrity check, install the Python verifier below. This check doesn't prove that the recording is complete; the detector example uses the Go verifier for that.
+The harness verifies the stream inline with Python. For an independent v1/v2 receipt-chain integrity check, install the Python verifier below. This check doesn't prove that the recording is complete; the detector example uses the Go verifier for that.
 
 Choose the run chain being checked, for example the first JSONL file in the example's evidence directory. This checks that one shard, which is the whole run for this short example. For a run with several shards or restarts, verify the full chain with `pipelock verify-receipt --chain evidence --session <session> --whole-recorder --key <public-key-hex>` (see [One chain per process run](flight-recorder.md#one-chain-per-process-run)):
 
@@ -188,7 +188,7 @@ EVIDENCE_FILE="$(find evidence -maxdepth 1 -type f -name 'evidence-proxy.run.*-0
 ```
 
 ```bash
-pip install pipelock-verify
+pip install 'pipelock-verify>=0.5.0'
 python -m pipelock_verify "$EVIDENCE_FILE" --key <public-key-hex>
 ```
 
@@ -198,9 +198,9 @@ Or use the Go CLI that ships with Pipelock:
 pipelock verify-receipt "$EVIDENCE_FILE" --whole-recorder --key <public-key-hex>
 ```
 
-`pipelock-verify` checks only ActionReceipt v1 integrity. It exits 1 on a signature failure, chain break, or reordering in that chain, and exits 0 when that chain verifies. It doesn't prove that the recording is complete.
+`pipelock-verify` checks ActionReceipt v1 and EvidenceReceipt v2 receipt-chain integrity (0.5.0 also adds `pipelock-verify v3` for v3-core evidence), not the recorder outer hash chain or end proof. It exits 1 on a signature failure, chain break, or reordering in a checked receipt chain, and exits 0 when those chains verify. It doesn't prove that the recording is complete.
 
-`pipelock verify-receipt` also checks the recorder hash chain and the EvidenceReceipt v2 chain. Handle its exit 3 (valid prefix, end unproven) separately from exit 1 (invalid evidence). The Python and Go commands aren't interchangeable completeness checks. The Go command above uses `--whole-recorder`.
+`pipelock verify-receipt` also checks the recorder hash chain and endpoint proof. Handle its exit 3 (valid prefix, end unproven) separately from exit 1 (invalid evidence). The Python and Go commands aren't interchangeable completeness checks. The Go command above uses `--whole-recorder`.
 For an intact single-file run in the per-run session format, with trusted keys,
 its outcomes are:
 
@@ -321,8 +321,8 @@ decision. If a scanner pattern is wrong, the signed record is a
 signed wrong answer.
 
 **Real-time gateways still miss multi-week attacks.** The worked
-example above catches a prompt-injection payload in a single tool
-response because that payload is visible in flight. A slow-boiling
+example above blocks a listed phrase in a single tool
+response because that phrase is visible in flight. A slow-boiling
 attack where each individual step looks benign needs a long-window
 detector running on the receipt stream, not a faster gateway.
 
@@ -352,7 +352,7 @@ deployment-level fix, not a product-level one.
 - **Verification mechanics:** [`receipt-verification.md`](receipt-verification.md)
 - **SIEM transport options:** [`siem-integration.md`](siem-integration.md)
 - **Transport coverage matrix:** [`receipt-transports.md`](receipt-transports.md)
-- **Worked example:** [`examples/tool-response-injection/`](/examples/tool-response-injection/)
+- **Worked example:** [`examples/tool-response-injection/`](../../examples/tool-response-injection/)
 - **PyPI verifier:** <https://pypi.org/project/Pipelock-verify/>
 
 If you are integrating Pipelock receipts into a detection pipeline

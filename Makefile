@@ -17,7 +17,7 @@ LDFLAGS := -ldflags "-s -w \
 	-X $(MODULE)/internal/rules.KeyringHex=$(RULES_KEYRING_HEX) \
 	-X $(MODULE)/internal/release.PublicKeyringHex=$(RELEASE_KEYRING_HEX)"
 
-.PHONY: all build build-verifier verify-examples test test-wasm-verifier bench bench-smoke bench-baseline bench-regression bench-egress bench-egress-long bench-egress-release lint test-stability-check clean docker install fmt vet tidy-check fuzz stats docs-check brand-assets brand-check source-header-check reproducible-build-check \
+.PHONY: all build build-verifier verify-examples test test-wasm-verifier bench bench-smoke bench-baseline bench-regression bench-egress bench-egress-long bench-egress-release lint preflight test-stability-check clean docker install fmt vet tidy-check fuzz stats docs-check brand-assets brand-check source-header-check reproducible-build-check \
 	test-runtime-critical test-replay-harness test-sharded test-sharded-enterprise release-audit runtime-policy-audit debt-check release-check hermes-e2e test-liveproof
 
 all: build
@@ -51,15 +51,15 @@ test-wasm-verifier:
 test-runtime-critical:
 	scripts/run-race-test.sh --packages "./internal/config ./internal/cli ./internal/mcp ./internal/proxy"
 
-# Test shards mirror CI (scripts/ci_test_packages.py): the four heavy package
-# trees (proxy, scanner, mcp and cli/runtime, each split by measured test time
-# into sub-shards) plus three balanced rest shards. Their union is the same test set as
+# Test shards mirror CI (scripts/ci_test_packages.py): the five heavy package
+# scopes (proxy, scanner, MCP root, MCP subpackages, and cli/runtime, split by measured test time
+# into sub-shards) plus eight balanced rest shards. Their union is the same test set as
 # `make test`. The proxy sub-shards run their two packages sequentially to match
 # CI's peak-memory cap. Use these to reproduce one CI shard locally, or
 # to run the full suite in scoped chunks instead of the single monolithic
 # `go test ./...` invocation that becomes a long pole if reused in one CI step.
 # `make test` stays the canonical full local run.
-TEST_SHARDS := proxy-0 proxy-1 proxy-2 proxy-3 proxy-4 proxy-5 proxy-6 proxy-7 proxy-8 scanner-0 scanner-1 scanner-2 scanner-3 scanner-4 mcp-0 mcp-1 mcp-2 mcp-3 mcp-4 mcp-5 mcp-6 mcp-7 runtime-0 runtime-1 rest-0 rest-1 rest-2 rest-3 rest-4 rest-5 rest-6 rest-7
+TEST_SHARDS := proxy-0 proxy-1 proxy-2 proxy-3 proxy-4 proxy-5 proxy-6 proxy-7 proxy-8 scanner-0 scanner-1 scanner-2 scanner-3 scanner-4 mcp-0 mcp-1 mcp-2 mcp-3 mcp-4 mcp-5 mcpsub-0 mcpsub-1 runtime-0 runtime-1 rest-0 rest-1 rest-2 rest-3 rest-4 rest-5 rest-6 rest-7
 .PHONY: FORCE
 FORCE:
 
@@ -154,9 +154,17 @@ fmt: check-lint-version
 vet:
 	go vet ./...
 
+preflight:
+	python3 scripts/ci_preflight.py
+
+.PHONY: install-hooks
+install-hooks:
+	sh scripts/install-git-hooks.sh
+
 lint: check-lint-version vet
 	golangci-lint run ./...
 	./scripts/check-test-stability.sh
+	./scripts/check-test-deadline-scaling.sh
 
 test-stability-check:
 	./scripts/check-test-stability.sh
@@ -192,7 +200,7 @@ fuzz:
 	@python3 scripts/fuzz-targets.py
 
 stats: ## Print canonical stats
-	@go test -race -count=1 -run TestCanonicalStats -v ./internal/config/ 2>&1 | grep -E 'DLP patterns|Response patterns|Chain patterns|Preset files|Direct deps|PASS|FAIL|---'
+	@bash -c 'out="$$(go test -race -count=1 -run "^TestCanonicalStats$$" -v ./internal/config/ 2>&1)"; status=$$?; if [ "$$status" -ne 0 ]; then printf "%s\n" "$$out" >&2; exit "$$status"; fi; for pattern in "^--- PASS: TestCanonicalStats([[:space:]]|$$)" "^[[:space:]]+stats_test\.go:[0-9]+:[[:space:]]+DLP patterns:[[:space:]]+[0-9]+[[:space:]]*$$" "^[[:space:]]+stats_test\.go:[0-9]+:[[:space:]]+Response patterns:[[:space:]]+[0-9]+[[:space:]]*$$" "^[[:space:]]+stats_test\.go:[0-9]+:[[:space:]]+Chain patterns:[[:space:]]+[0-9]+[[:space:]]*$$" "^[[:space:]]+stats_test\.go:[0-9]+:[[:space:]]+Preset files:[[:space:]]+[0-9]+[[:space:]]*$$" "^[[:space:]]+stats_test\.go:[0-9]+:[[:space:]]+Direct deps:[[:space:]]+[0-9]+[[:space:]]*$$"; do if ! printf "%s\n" "$$out" | grep -Eq -- "$$pattern"; then printf "%s\n" "$$out" >&2; echo "stats: TestCanonicalStats did not produce expected output (missing pattern: $$pattern)" >&2; exit 1; fi; done; printf "%s\n" "$$out" | grep -E "^[[:space:]]+stats_test\.go:[0-9]+:[[:space:]]+(DLP patterns|Response patterns|Chain patterns|Preset files|Direct deps):|^--- (PASS|FAIL): TestCanonicalStats|^(PASS|FAIL)$$"'
 
 docs-check: ## Check public docs, release surfaces and local links
 	@./scripts/docs-check.sh

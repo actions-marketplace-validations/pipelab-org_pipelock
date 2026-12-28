@@ -225,29 +225,44 @@ const maxResponseScanningScore = 10
 func scoreResponseScanning(cfg *config.Config, findings *[]ScoreFinding) ScoreCategory {
 	score := 0
 	if cfg.ResponseScanning.Enabled {
-		score += 4
-		if len(cfg.ResponseScanning.Patterns) >= 10 {
-			score += 3
-		} else if len(cfg.ResponseScanning.Patterns) > 0 {
-			score += 1
-		}
+		score += 7 // inspection on; wording rules are optional and not scored
 		if cfg.ResponseScanning.Action == config.ActionBlock || cfg.ResponseScanning.Action == config.ActionAsk {
-			score += 3 // blocking or HITL on injection
+			score += 3 // findings are enforced (legacy ask fails closed as block)
 		} else {
+			// States the score only. What block would change depends on the wording
+			// policy and each MCP server's trust, which this line can't sum up.
 			*findings = append(*findings, ScoreFinding{
 				Severity: scoreSevWarning,
 				Category: "Response Scanning",
-				Message:  fmt.Sprintf("Response scanning action is %q — consider 'block' or 'ask' for enforcement", cfg.ResponseScanning.Action),
+				Message:  fmt.Sprintf("Response scanning action is %q, not \"block\", so this category doesn't get its last 3 points", cfg.ResponseScanning.Action),
+			})
+		}
+		switch cfg.PromptInjectionMode() {
+		case config.ActionWarn:
+			*findings = append(*findings, ScoreFinding{
+				Severity: scoreSevInfo,
+				Category: CategoryPhraseCheck,
+				Message:  "prompt_injection_detection.action is warn, so phrase matches are logged and never stopped, whatever response_scanning.action says. This doesn't change the score.",
+			})
+		case config.ActionAllow:
+			bundles := " unless an installed bundle adds a rule"
+			if cfg.OperatorLanguageMode() == config.ActionAllow {
+				bundles = "" // enabled: false turns those off too
+			}
+			*findings = append(*findings, ScoreFinding{
+				Severity: scoreSevInfo,
+				Category: CategoryPhraseCheck,
+				Message:  "This config has no wording rule on, so ordinary web pages aren't checked for prompt-injection phrases" + bundles + ". Other configured checks still run. This doesn't change the score.",
 			})
 		}
 	} else {
 		*findings = append(*findings, ScoreFinding{
 			Severity: scoreSevCritical,
 			Category: "Response Scanning",
-			Message:  "Response scanning is disabled — prompt injection in tool results won't be detected",
+			Message:  "Response scanning is disabled",
 		})
 	}
-	return ScoreCategory{Name: "Response Scanning", Score: min(score, maxResponseScanningScore), MaxScore: maxResponseScanningScore, Detail: fmt.Sprintf("%d patterns, action=%s", len(cfg.ResponseScanning.Patterns), cfg.ResponseScanning.Action)}
+	return ScoreCategory{Name: "Response Scanning", Score: min(score, maxResponseScanningScore), MaxScore: maxResponseScanningScore, Detail: "action=" + cfg.ResponseScanning.Action}
 }
 
 // maxMCPToolScanningScore is the maximum points for tool scanning.
@@ -267,14 +282,14 @@ func scoreMCPToolScanning(cfg *config.Config, findings *[]ScoreFinding) ScoreCat
 			*findings = append(*findings, ScoreFinding{
 				Severity: scoreSevWarning,
 				Category: "MCP Tool Scanning",
-				Message:  fmt.Sprintf("Tool scanning action is %q — poisoned tool descriptions won't be blocked", cfg.MCPToolScanning.Action),
+				Message:  fmt.Sprintf("Tool scanning action is %q, not \"block\", so this category doesn't get its last 3 points", cfg.MCPToolScanning.Action),
 			})
 		}
 	} else {
 		*findings = append(*findings, ScoreFinding{
 			Severity: scoreSevCritical,
 			Category: "MCP Tool Scanning",
-			Message:  "MCP tool scanning is disabled — tool poisoning and rug-pull attacks won't be detected",
+			Message:  "MCP tool scanning is disabled — changed tool definitions (rug pulls) won't be detected",
 		})
 	}
 	return ScoreCategory{Name: "MCP Tool Scanning", Score: min(score, maxMCPToolScanningScore), MaxScore: maxMCPToolScanningScore, Detail: fmt.Sprintf("action=%s", cfg.MCPToolScanning.Action)}
@@ -344,10 +359,14 @@ func scoreMCPToolPolicy(cfg *config.Config) (ScoreCategory, []ScoreFinding) {
 			})
 		}
 	} else {
+		message := "MCP tool policy is disabled — no pre-execution rules on tool calls"
+		if cfg.MCPToolPolicy.BuiltInRules {
+			message = "MCP tool policy sets an action but no rules — the MCP proxy and listener add the built-in rules; add your own to cover agent hooks"
+		}
 		findings = append(findings, ScoreFinding{
 			Severity: scoreSevWarning,
 			Category: "MCP Tool Policy",
-			Message:  "MCP tool policy is disabled — no pre-execution rules on tool calls",
+			Message:  message,
 		})
 	}
 
@@ -397,7 +416,7 @@ func scoreMCPInputScanning(cfg *config.Config, findings *[]ScoreFinding) ScoreCa
 		*findings = append(*findings, ScoreFinding{
 			Severity: scoreSevInfo,
 			Category: "MCP Input Scanning",
-			Message:  "MCP input scanning is disabled — agent-to-server DLP and injection checks are off",
+			Message:  "MCP input scanning is disabled — agent-to-server DLP checks are off",
 		})
 	}
 	return ScoreCategory{Name: "MCP Input Scanning", Score: min(score, maxMCPInputScanningScore), MaxScore: maxMCPInputScanningScore}
@@ -414,7 +433,7 @@ func scoreMCPSessionBinding(cfg *config.Config, findings *[]ScoreFinding) ScoreC
 		*findings = append(*findings, ScoreFinding{
 			Severity: scoreSevInfo,
 			Category: "MCP Session Binding",
-			Message:  "MCP session binding is disabled — tool inventory changes mid-session won't be detected",
+			Message:  "MCP session binding is disabled — calls to tools missing from the session's recorded list won't be flagged",
 		})
 	}
 	return ScoreCategory{Name: "MCP Session Binding", Score: min(score, maxMCPSessionBindingScore), MaxScore: maxMCPSessionBindingScore}

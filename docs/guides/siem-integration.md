@@ -9,7 +9,9 @@ platforms, detection rule examples, and automated kill switch response.
 
 ## Event Schema
 
-All three sinks default to the same JSON envelope (OTLP wraps it as an OTLP LogRecord); the webhook and syslog sinks can also emit CEF (`format: cef`) or OCSF (`format: ocsf`) instead of JSON (see the format options below):
+Webhook and syslog default to the JSON envelope below. Both also support
+CEF (`format: cef`) and OCSF (`format: ocsf`). OTLP sends a protobuf LogRecord
+with the event type as its body and the event fields as attributes.
 
 ```json
 {
@@ -19,10 +21,10 @@ All three sinks default to the same JSON envelope (OTLP wraps it as an OTLP LogR
   "pipelock_instance": "prod-node-1",
   "fields": {
     "method": "GET",
-    "url": "https://attacker.com/steal?key=AKIA...",
-    "scanner": "dlp",
-    "reason": "AWS access key pattern detected",
-    "client_ip": "10.0.0.50",
+    "url": "https://blocked.example/",
+    "scanner": "blocklist",
+    "reason": "domain is on the blocklist",
+    "client_ip": "192.0.2.50",
     "request_id": "req-abc-123"
   }
 }
@@ -35,6 +37,44 @@ All three sinks default to the same JSON envelope (OTLP wraps it as an OTLP LogR
 | `timestamp` | string | RFC 3339, nanosecond precision, UTC. Trailing zeros are trimmed. Use ISO 8601 parsing, not fixed-width extraction. |
 | `pipelock_instance` | string | Hostname, `emit.instance_id` config override, or `"pipelock"` fallback |
 | `fields` | object | Event-specific key-value pairs (vary by type) |
+
+## From alert to case to offline signed proof
+
+1. **Alert.** Keep the instance, timestamp, scanner and `request_id`. MCP
+   denials reuse the listener's request ID or generate one for the decision,
+   including on stdio. The client JSON-RPC ID is unsuitable for this join.
+2. **Case.** An `action_id` links a recorded decision to the alert. Mark it
+   **linked, unverified**. Save the ID and the decision's `policy_hash` (the
+   SHA-256 digest in hex) and retrieve the matching receipt from the recorder.
+   With **no receipt link**, keep the request ID. Recording may be disabled,
+   skipped or unsuccessful, or the event may have no receipt mapping. A policy
+   hash alone cannot establish that a receipt exists.
+3. **Offline signed proof.** Mark a receipt **verified** only after checking
+   the signature against an independently pinned public key and matching the
+   signed action ID and policy digest to the case.
+   - Legacy extracted ActionReceipt (v1/v2): `pipelock verify-receipt receipt.json --key <pinned-pubkey>`.
+   - Legacy recorder directory: `pipelock verify-receipt --chain DIR --whole-recorder --key <pinned-pubkey>`.
+   - Receipt v3 stream or recorder directory: `pipelock verify-receipt --format v3 --chain DIR --key <pinned-pubkey>` or `pipelock verify-receipt --format v3 <stream-file> --key <pinned-pubkey>`. v3 does not support `--whole-recorder`, and a standalone record requires its v3 stream/chain context (plus `--format v3` when the filename does not identify a v3 stream) to verify.
+   A valid signature authenticates the signed record. It does not authenticate
+   the SIEM alert or establish that every event reached the sink.
+   See [receipt verification](receipt-verification.md) for scope and exit codes.
+
+| Format | Case fields |
+|---|---|
+| JSON | `fields.request_id`, `fields.action_id`, `fields.policy_hash` |
+| CEF | `dvchost` and `pipelockInstance` identify the instance. `externalId` intentionally prefers `pipelockActionId` when linked and falls back to `request_id` when unlinked; linked events retain `pipelockRequestId` so SIEM rules joining strictly on request ID should read `pipelockRequestId` when present and fall back to `externalId`. The digest is `pipelockPolicyHash`. |
+| OCSF Detection Finding | `finding_info.uid` uses the receipt ID or falls back to a deterministic event hash. Read `unmapped.pipelock.action_id`, `unmapped.pipelock.policy_hash` and `unmapped.pipelock.fields.request_id`. Top-level `action_id` is the numeric OCSF action code. |
+| OTLP | LogRecord attributes `request_id`, `action_id`, `policy_hash` and `pipelock.instance` |
+
+Receipt links cover URL scanner blocks on fetch, forward proxy, CONNECT and
+WebSocket handshakes (including adaptive-escalation URL blocks on fetch and
+WebSocket handshakes), and MCP input blocks where the action receipt is written
+before denial logging on stdio and HTTP (including A2A, airlock, DoW, frozen
+tool, chain, parse error, taint, and content/policy gates).
+Do not infer a link from a WebSocket frame, an SSE response, CONNECT/forward
+adaptive-escalation blocks without a direct URL receipt, a request ID, or
+a fallback finding ID. Sink delivery is best effort and cannot change the
+block decision.
 
 ## Event Types
 
@@ -59,13 +99,13 @@ on a sink to receive the info events as well.
 
 | Type | Description | Key Fields |
 |------|-------------|------------|
-| `blocked` | Request blocked by scanner pipeline | `method`, `url`, `scanner`, `reason`, `client_ip`, `request_id` |
+| `blocked` | Request blocked by scanner pipeline | `method`, `scanner`, `reason`, `request_id`, and where applicable `url`, `target`, `resource`, `client_ip`, `action_id`, `policy_hash`. For blocks logged by the request body scanner, `body_bytes` gives the received size before decompression when the full body was read and has a nonzero length |
 | `anomaly` | Behavioral anomaly detected | `method`, `url`, `reason`, `client_ip`, `request_id`, `score` |
 | `session_anomaly` | Session-level anomaly | `session`, `anomaly_type`, `detail`, `client_ip`, `request_id`, `score` |
 | `mcp_unknown_tool` | Unregistered MCP tool call attempted | `tool`, `action` |
-| `ws_blocked` | WebSocket frame blocked | `target`, `direction`, `scanner`, `reason`, `client_ip`, `request_id` |
-| `response_scan` | Prompt injection detected in response | `url`, `client_ip`, `request_id`, `action`, `match_count`, `patterns` |
-| `ws_scan` | Prompt injection in WebSocket frame | `target`, `direction`, `client_ip`, `request_id`, `action`, `match_count`, `patterns` |
+| `ws_blocked` | WebSocket frame blocked | `target`, `direction`, `scanner`, `reason`, `client_ip`, `request_id`, and `body_bytes` when the request body scanner refuses a nonempty client message that it read in full. A message over its size limit has no `body_bytes` |
+| `response_scan` | A wording finding (including warn-only matches in MCP tool definitions), a warning about a secret in an MCP result, an event-stream secret finding, or an uninspectable response. MCP response refusals are logged as `blocked` | `url`, `client_ip`, `request_id`, `action`, `match_count`, `patterns` |
+| `ws_scan` | WebSocket scan event, such as a wording match, a secret, a suspicious crypto address, high entropy, or an inspection warning with the pattern `cross_message_inspection_incomplete` | `target`, `direction`, `client_ip`, `request_id`, `action`, `scanner`, `match_count`, `patterns` |
 | `adaptive_escalation`* | Session threat score escalated (not to block level) | `session`, `from`, `to`, `client_ip`, `request_id`, `score` |
 | `dlp_warn` | Warn-mode DLP match, or a finding deliberately not enforced | `mode` (`warn` or `informational`), `pattern`, `severity`, `transport`, `reason` (informational only: `suppressed`, `disabled`, or `low_confidence`), `client_ip`, `request_id` |
 | `response_scan_suppressed` | Response-scan finding withheld from enforcement | `mode`, `pattern`, `surface`, `reason` (`suppressed` or `core_observed`), `observe_host`, `observe_owner`, `observe_expires`, `observe_reason` (`core_observed` only), `client_ip`, `request_id` |
@@ -73,7 +113,7 @@ on a sink to receive the info events as well.
 
 MCP `blocked` events use `fields.scanner` for the gate that denied the call.
 The labels below are checked against the MCP denial catalog by a test. `block_class` separates content findings from
-protective, configuration, and inspection refusals. HTTP `blocked` events carry the same field for session-capacity, request-policy, and git-protection refusals (`protective`) and for URL-scan refusals the scanner classes as something other than a threat. Other HTTP `blocked` events omit it, including threat findings, so filter HTTP events on `block_class` only for the classes named here.
+protective, configuration, and inspection refusals. HTTP `blocked` events carry the same field for session-capacity, request-policy, and git-protection refusals (`protective`) and for URL-scan refusals the scanner classes as something other than a threat. When a request body, header, reverse proxy path, or WebSocket message scan stops without a finding and logs `scanner=context`, the `blocked` or `ws_blocked` event carries `block_class=infrastructure_error`. Body blocks for an encoded content or JSON number limit alone also carry this class under `body_dlp` or `dlp`. A companion `body_dlp` event with action `block` carries the class when it reports only an inspection limit. A redirect refused because its request header scan stopped without a finding logs `scanner=header_dlp` with this class. Other HTTP `blocked` events omit it, including threat findings, so filter HTTP events on `block_class` only for the classes named here.
 
 <!-- BEGIN MCP blocked scanner labels -->
 | Scanner | MCP denial |
@@ -114,7 +154,7 @@ protective, configuration, and inspection refusals. HTTP `blocked` events carry 
 | `mcp_redirect_output_dlp` | Credential in redirect handler output |
 | `mcp_redirect_output_injection` | Instruction in redirect handler output |
 | `mcp_response_inspection` | Uninspectable upstream response |
-| `mcp_session_binding` | Session inventory mismatch |
+| `mcp_session_binding` | Session binding refused a tool call or an A2A call |
 | `mcp_tool_policy` | Matched tool rule |
 | `media_policy` | Response media policy or inspection refusal |
 | `mediation_envelope` | Mediation envelope injection failure |
@@ -137,11 +177,13 @@ protective, configuration, and inspection refusals. HTTP `blocked` events carry 
 <!-- END MCP blocked scanner labels -->
 
 Listener header DLP scans selected request header names and values as text.
-Decoded `Mcp-Param-*` values receive response injection scanning too.
+Decoded `Mcp-Param-*` values are also checked against wording rules that are on.
 `Last-Event-ID`, `Mcp-Param-*`, and `Mcp-Session-Id` are always selected;
-`Authorization` is selected by default. The other selections follow
+`Authorization` is selected by default. Full DLP on other headers follows
 `request_body_scanning.scan_headers`, `header_mode`, `sensitive_headers`, and
-`ignore_headers`. A tools/list capacity refusal under `tool_scanning` and
+`ignore_headers`, while forwarded listener headers retain the immutable core
+DLP floor whenever `request_body_scanning.enabled` and `scan_headers` are on.
+A tools/list capacity refusal under `tool_scanning` and
 an uninspectable response under `mcp_response_inspection` use
 `block_class: infrastructure_error`, carry no MITRE technique, and omit
 agent-threat attributes. MCP operational blocks retain their native OTLP
@@ -199,9 +241,9 @@ and `ws_close` are also gated by `logging.include_allowed` (default `true`). Whe
 | `ws_close` | WebSocket connection closed | `target`, `client_ip`, `request_id`, `agent`, `client_to_server_bytes`, `server_to_client_bytes`, `text_frames`, `binary_frames`, `duration_ms` |
 | `config_reload` | Config file reloaded (also emitted) | `status`, `detail` |
 | `redirect` | HTTP redirect observed before target admission; not proof the target was contacted | `original_url`, `redirect_url`, `client_ip`, `request_id`, `hop` |
-| `request_canceled` | The request was canceled while scanning was still unfinished, normally because the client disconnected, and also when the proxy is shutting down. Fetch, forward proxy, CONNECT, TLS-intercepted requests, and submit-profile reverse admission log this event, do not send the request on, and do not count it as a block. A WebSocket handshake still records the same unfinished admission as `blocked`. A scan that already found a secret or injection, that timed out, or that Pipelock itself stopped (a revoked license, or an airlock ending the connection) remains a block | `method`, `url`, `target`, `client_ip`, `request_id`, `reason` |
+| `request_canceled` | The request was canceled while scanning was still unfinished, normally because the client disconnected, and also when the proxy is shutting down. Fetch, forward proxy, CONNECT, TLS-intercepted requests, and submit-profile reverse admission log this event, do not send the request on, and do not count it as a block. A WebSocket handshake still records the same unfinished admission as `blocked`. An unfinished scan that already produced a finding, including a match from an active wording rule, remains a block. So does a scan that timed out or that Pipelock itself stopped (a revoked license or an airlock ending the connection) | `method`, `url`, `target`, `client_ip`, `request_id`, `reason` |
 | `forward_http` | Forward proxy request completed | `method`, `url`, `client_ip`, `request_id`, `status_code`, `size_bytes`, `duration_ms` |
-| `intercept_http` | TLS-intercepted request finished, allowed or blocked. `url` is the destination only, never a path or query. `upstream_ms` is the wait for the destination's response headers. It starts when the request has finished sending; in the rare case where the response arrives before the send is reported complete, it starts when the connection was ready and so also includes sending. It appears only when the request was sent. The rest of `duration_ms` covers Pipelock's checks before sending, DNS lookup and connecting, sending the request when `upstream_ms` does not already include it, and reading, scanning and delivering the response body. `request_canceled` is true when the request was canceled before it finished, normally because the client gave up, and also when the proxy is shutting down | `method`, `url`, `client_ip`, `request_id`, `status_code`, `size_bytes`, `duration_ms`, `upstream_ms`, `request_canceled` |
+| `intercept_http` | TLS-intercepted request finished, allowed or blocked. `request_body_ms` measures elapsed time reading, parsing and inspecting the request body; it's absent when body inspection wasn't attempted. `url` is the destination only, never a path or query. `upstream_ms` is the wait for the destination's response headers. It starts when the request has finished sending; in the rare case where the response arrives before the send is reported complete, it starts when the connection was ready and so also includes sending. It appears only when the request was sent. The rest of `duration_ms` covers Pipelock's checks before sending, DNS lookup and connecting, sending the request when `upstream_ms` does not already include it, and reading, scanning and delivering the response body. `request_canceled` is true when the request was canceled before it finished, normally because the client gave up, and also when the proxy is shutting down | `method`, `url`, `client_ip`, `request_id`, `status_code`, `size_bytes`, `duration_ms`, `request_body_ms`, `upstream_ms`, `request_canceled` |
 
 > **Note:** Chain detection events (`chain_detection`) are both counted in
 > Prometheus (`pipelock_chain_detections_total`) and emitted to the sinks, at

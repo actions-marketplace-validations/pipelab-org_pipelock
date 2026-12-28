@@ -4,11 +4,14 @@
 package scanner
 
 import (
+	"crypto/sha256"
 	"sync"
 )
 
-// Fingerprints use the FNV-1a recurrence published by hash/fnv. They are only
-// an index: exact projection comparison below is required before reusing work.
+// Fingerprints use a polynomial rolling hash (hash*B + (v+1)) so arena windows
+// can compute exact range fingerprints in O(1) via prefix subtraction. They are
+// only an index: exact projection comparison, or equality of SHA-256 projection
+// digests for a replayed payload, is required before reusing work.
 type (
 	assembledProjection struct {
 		hash    uint64
@@ -24,29 +27,71 @@ type (
 )
 
 func assembledFingerprint(text string) (out [5]assembledProjection) {
-	for i := range out {
-		out[i].hash = 14695981039346656037
-	}
-	for at := range len(text) {
-		b := text[at]
-		if !reassemblyAlphabet[b] {
+	// Keep independent accumulators for the five RFC alphabets so their
+	// hash updates can overlap. The symbol order within each lane is unchanged.
+	for i := range len(text) {
+		x := text[i]
+		if decoderAlphabetClasses[x] == 0 {
 			continue
 		}
-		for i := range reassemblyCodecs {
-			v := reassemblyCodecs[i].values[b]
-			if v >= 0 {
-				out[i].hash = (out[i].hash ^ uint64(v)) * 1099511628211
-				out[i].symbols++
-			}
-		}
+		out[0].add(reassemblyCodecs[0].values[x])
+		out[1].add(reassemblyCodecs[1].values[x])
+		out[2].add(reassemblyCodecs[2].values[x])
+		out[3].add(reassemblyCodecs[3].values[x])
+		out[4].add(reassemblyCodecs[4].values[x])
 	}
 	return out
 }
 
+func (p *assembledProjection) add(v int16) {
+	if v >= 0 {
+		p.hash = p.hash*polyHashBase + uint64(v+1)
+		p.symbols++
+	}
+}
+
+// assembledProjectionDigest is the SHA-256 of text's symbol values in one
+// codec. Two texts have equal digests exactly when assembledSameProjection
+// holds for them, barring a SHA-256 collision.
+func assembledProjectionDigest(text string, codec int) [sha256.Size]byte {
+	alphabet := &reassemblyCodecs[codec]
+	h := sha256.New()
+	var block [sha256.BlockSize]byte
+	n := 0
+	for i := range len(text) {
+		v := alphabet.values[text[i]]
+		if v < 0 {
+			continue
+		}
+		// Values are int16; both bytes keep distinct values distinct.
+		block[n], block[n+1] = byte(v), byte(uint16(v)>>8) // #nosec G115 -- v is non-negative here; both bytes are kept.
+		n += 2
+		if n == len(block) {
+			_, _ = h.Write(block[:])
+			n = 0
+		}
+	}
+	_, _ = h.Write(block[:n])
+	var digest [sha256.Size]byte
+	h.Sum(digest[:0])
+	return digest
+}
+
 func assembledSameProjection(a, b string, codec int) bool {
+	if a == b {
+		return true
+	}
 	alphabet := &reassemblyCodecs[codec]
 	i, j := 0, 0
 	for {
+		for i+8 <= len(a) && j+8 <= len(b) && a[i:i+8] == b[j:j+8] {
+			i += 8
+			j += 8
+		}
+		for i < len(a) && j < len(b) && a[i] == b[j] {
+			i++
+			j++
+		}
 		for i < len(a) && alphabet.values[a[i]] < 0 {
 			i++
 		}
@@ -97,6 +142,7 @@ func (m *decodingMemo) releaseProjection() {
 	m.reassemblyPendingReplay = nil
 	m.reassemblyReplayParents = nil
 	m.reassemblyReplayPayloadCount = 0
+	m.reassemblyOrigins = assembledOrigins{}
 	if storage := m.assembledProjectionStorage; storage != nil {
 		clear(m.assembledProjectionTable)
 		storage.table = m.assembledProjectionTable
@@ -196,12 +242,54 @@ func (m *decodingMemo) assembledSkip(view int) uint8 {
 		m.markIncomplete()
 		return 31
 	}
+	text := m.pendingText(view)
+	bind, isArena := m.lookupArenaWindow(text)
+	return m.assembledSkipWithText(view, text, m.pendingTextual(view, text), bind, isArena)
+}
+
+func (m *decodingMemo) assembledSkipWithText(view int, text string, textual bool, bind arenaWindowBinding, isArena bool) uint8 {
+	if view < 0 || view >= len(m.reassemblyPending) {
+		m.markIncomplete()
+		return 31
+	}
 	// Once full, bypass reuse entirely: the caller inspects the whole view.
 	if m.assembledProjectionEntries >= maxDecodeCandidates {
 		return 0
 	}
-	text := m.pendingText(view)
-	fingerprint := assembledFingerprint(text)
+	// compactTextDLPWhitespace only strips Unicode whitespace and repairs
+	// malformed non-ASCII bytes; every RFC 4648 / hex symbol is printable
+	// non-whitespace ASCII, so all five codec projections are mathematically
+	// identical to its source view.
+	if m.compactReady && text == m.compactText {
+		if srcID, ok := m.findView(m.compactSource); ok && srcID < view &&
+			(!textual || m.textualView(m.compactSource)) {
+			for codec := range reassemblyCodecs {
+				m.replayKeywords(view, srcID, codec)
+			}
+			return 31
+		}
+	}
+	// Stripping only ASCII C0/DEL control bytes leaves every RFC 4648 / hex
+	// symbol untouched, so all five codec projections are identical to source.
+	if m.asciiStripText != "" && text == m.asciiStripText && m.asciiStripSource != text {
+		if srcID, ok := m.findView(m.asciiStripSource); ok && srcID < view &&
+			(!textual || m.textualView(m.asciiStripSource)) {
+			for codec := range reassemblyCodecs {
+				m.replayKeywords(view, srcID, codec)
+			}
+			return 31
+		}
+	}
+	var fingerprint [5]assembledProjection
+	if isArena {
+		if fp, fpOK := bind.arena.AssembledFingerprint(bind.rawL, bind.rawR); fpOK {
+			fingerprint = fp
+		} else {
+			fingerprint = assembledFingerprint(text)
+		}
+	} else {
+		fingerprint = assembledFingerprint(text)
+	}
 	var skip uint8
 	for codec, key := range fingerprint {
 		first := &m.assembledProjectionFirst[codec]
@@ -210,7 +298,7 @@ func (m *decodingMemo) assembledSkip(view int) uint8 {
 				m.markIncomplete()
 				return false
 			}
-			if m.textualView(text) && !entry.textual {
+			if textual && !entry.textual {
 				return false
 			}
 			return assembledSameProjection(text, m.pendingText(entry.view), codec)
@@ -239,7 +327,7 @@ func (m *decodingMemo) assembledSkip(view int) uint8 {
 		if skip&(1<<uint(codec)) != 0 || m.assembledProjectionEntries >= maxDecodeCandidates {
 			continue
 		}
-		entry := assembledProjectionEntry{key: key, view: view, ready: true, codec: uint8(codec), textual: m.textualView(text)}
+		entry := assembledProjectionEntry{key: key, view: view, ready: true, codec: uint8(codec), textual: textual}
 		if !first.ready {
 			*first = entry
 		} else {

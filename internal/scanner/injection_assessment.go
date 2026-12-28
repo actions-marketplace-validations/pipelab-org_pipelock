@@ -15,11 +15,14 @@ import (
 // assessment: callers must preserve findings, failures and disabled coverage.
 //
 // The scanner itself uses this answer to decide whether text was assessed, so
-// an early "not blank" can grant credit and must be exact. Only ASCII letters
+// an early "not blank" can grant credit and must be exact. ASCII letters
 // and digits take the shortcut: matching normalization never removes them.
-// Other letters do not qualify (Hangul fillers are letters that it strips),
-// so any other text takes the full pass.
+// A leading non-space scalar proven inert by the matching pipeline also
+// survives. Unicode letter status alone is insufficient.
 func IsBlankInjectionView(content string) bool {
+	if normalize.StartsWithMatchingText(content) {
+		return false
+	}
 	for i := 0; i < len(content); i++ {
 		if c := content[i]; c >= '0' && c <= '9' || c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' {
 			return false
@@ -44,7 +47,7 @@ type AssessmentStatus string
 const (
 	// AssessmentNotAssessed means no wording view was evaluated.
 	AssessmentNotAssessed AssessmentStatus = "not_assessed"
-	// AssessmentOff means the operator disabled wording assessment.
+	// AssessmentOff means no wording rule was on, so nothing read the wording.
 	AssessmentOff AssessmentStatus = "off"
 	// AssessmentBenign means the basic checker completed without wording findings.
 	AssessmentBenign AssessmentStatus = "benign"
@@ -67,10 +70,26 @@ type InjectionAssessment struct {
 	Status  AssessmentStatus `json:"status"`
 }
 
-// IsBenign requires an explicit assessment from the selected checker. Empty,
-// unknown and partial statuses never authorize clean-request recovery.
+// IsBenign requires an explicit assessment from the selected checker. It
+// states wording coverage: text no rule read is never benign.
 func (a InjectionAssessment) IsBenign() bool {
 	return a.Checker != "" && a.Status == AssessmentBenign
+}
+
+// InspectionCompleted reports that inspection finished without a finding,
+// whether or not any wording rule was on. Decisions about traffic, such as
+// clean-request recovery, use it: they must not depend on an optional phrase
+// check. With wording off nothing reads the words, so what the content says, or
+// whether it says anything, is no evidence either way. Failed, incomplete and
+// missing inspection never qualify, and callers still withhold credit for
+// findings of other controls.
+func (a InjectionAssessment) InspectionCompleted() bool {
+	switch a.Status {
+	case AssessmentBenign, AssessmentPartial, AssessmentOff:
+		return a.Checker != ""
+	default:
+		return false
+	}
 }
 
 // Merge combines assessments of required views or items from one checker.
@@ -80,15 +99,22 @@ func (a InjectionAssessment) Merge(b InjectionAssessment) InjectionAssessment {
 	if a.Checker == "" || a.Checker != b.Checker {
 		return InjectionAssessment{Status: AssessmentNotAssessed}
 	}
-	for _, status := range []AssessmentStatus{AssessmentIncomplete, AssessmentFinding, AssessmentOff, AssessmentPartial} {
+	for _, status := range []AssessmentStatus{AssessmentIncomplete, AssessmentFinding} {
 		if a.Status == status || b.Status == status {
 			return InjectionAssessment{Checker: a.Checker, Status: status}
 		}
 	}
-	if a.IsBenign() && b.IsBenign() {
-		return a
+	// A view that was withheld, or whose status is unknown, must not be hidden
+	// by one whose inspection completed.
+	if !a.InspectionCompleted() || !b.InspectionCompleted() {
+		return InjectionAssessment{Checker: a.Checker, Status: AssessmentNotAssessed}
 	}
-	return InjectionAssessment{Checker: a.Checker, Status: AssessmentNotAssessed}
+	for _, status := range []AssessmentStatus{AssessmentOff, AssessmentPartial} {
+		if a.Status == status || b.Status == status {
+			return InjectionAssessment{Checker: a.Checker, Status: status}
+		}
+	}
+	return a
 }
 
 // RecoveryAssessment excludes delivery-only success and retained findings,

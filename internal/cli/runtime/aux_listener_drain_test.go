@@ -154,7 +154,7 @@ func drainReceiptConfig(t *testing.T, chains int) (string, string) {
 	if err := signing.SavePrivateKey(priv, keyPath); err != nil {
 		t.Fatal(err)
 	}
-	return dir, writeServerTestConfig(t, fmt.Sprintf("mode: balanced\nflight_recorder:\n  enabled: true\n  dir: %s\n  signing_key_path: %s\n  sign_checkpoints: true\n  receipt_chains: %d\n", strconv.Quote(dir), strconv.Quote(keyPath), chains))
+	return dir, writeServerTestConfig(t, fmt.Sprintf("mode: balanced\nprompt_injection_detection: {enabled: true}\nflight_recorder:\n  enabled: true\n  dir: %s\n  signing_key_path: %s\n  sign_checkpoints: true\n  receipt_chains: %d\n", strconv.Quote(dir), strconv.Quote(keyPath), chains))
 }
 
 func drainListenerAddress(t *testing.T, log *syncBuffer, prefix string) string {
@@ -203,11 +203,15 @@ func startDrainRequest(t *testing.T, address string, mcp bool) <-chan error {
 	return done
 }
 
+// drainWait outlasts a held handler, which uses up two 5-second grace periods
+// before shutdown gives up on it.
+const drainWait = 20 * time.Second
+
 func awaitDrainSignal(t *testing.T, signal <-chan struct{}, what string) {
 	t.Helper()
 	select {
 	case <-signal:
-	case <-time.After(testwait.Deadline(10 * time.Second)):
+	case <-time.After(testwait.Deadline(drainWait)):
 		t.Fatal("timed out waiting for " + what)
 	}
 }
@@ -217,7 +221,7 @@ func awaitDrainResult(t *testing.T, done <-chan error) error {
 	select {
 	case err := <-done:
 		return err
-	case <-time.After(testwait.Deadline(10 * time.Second)):
+	case <-time.After(testwait.Deadline(drainWait)):
 		t.Fatal("listener lifecycle did not return")
 		return nil
 	}
@@ -309,6 +313,14 @@ func TestServer_AuxiliaryUnreadConnectionsSeal(t *testing.T) {
 	for _, listener := range []string{"reverse proxy", "MCP", "scan API"} {
 		t.Run(listener, func(t *testing.T) {
 			dir, cfgPath := drainReceiptConfig(t, 1)
+			var reverseUpstream string
+			if listener == "reverse proxy" {
+				upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					w.WriteHeader(http.StatusNoContent)
+				}))
+				t.Cleanup(upstream.Close)
+				reverseUpstream = upstream.URL
+			}
 			s, log := newTestServerForStart(t, func(o *ServerOpts) {
 				o.ConfigFile = cfgPath
 				o.Listen = serverTestEphemeralListen
@@ -321,7 +333,7 @@ func TestServer_AuxiliaryUnreadConnectionsSeal(t *testing.T) {
 				if listener == "reverse proxy" {
 					o.ReverseProxy = true
 					o.ReverseListen = serverTestEphemeralListen
-					o.ReverseUpstream = serverTestUpstreamURL
+					o.ReverseUpstream = reverseUpstream
 				}
 			})
 			prefix := "pipelock: reverse proxy listening on "

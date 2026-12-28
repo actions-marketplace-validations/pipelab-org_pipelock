@@ -21,7 +21,7 @@
 #   7. Run `pipelock cline remove --path <fixture>`.
 #   8. Assert the restored config matches the seed file byte-for-byte.
 #
-# Usage: bash tests/e2e/cline-install.sh
+# Usage: bash scripts/e2e/cline-install.sh
 # Exit:  0 if all assertions pass, 1 on first failure.
 
 set -euo pipefail
@@ -140,30 +140,30 @@ skip() {
 # invocation actually did rather than by probing the host: a separate probe
 # races the invocation, and reproducing discovery's regular-file and
 # permission predicate in shell would be a second copy of a security check
-# that is free to drift from the real one. The command reports exactly one of
-# the two outcomes on stderr, so the outcome itself says whether the branch
-# ran.
+# that is free to drift from the real one. Check each stderr outcome
+# against the config flag in the wrapper the invocation actually wrote.
 assert_no_discovery_warning() {
   local stderr_file="$1"
   local desc="install stderr warns when no pipelock config is discoverable"
-  local warned discovered config
-  # Anchored whole-line matches against the two documented outcomes. A
-  # substring match would accept the phrase inside unrelated output, and
-  # matching only a line prefix would accept a truncated or malformed line.
-  warned=$(grep -c '^warning: no pipelock config found at PIPELOCK_CONFIG, .*to enable scanning\.$' "$stderr_file" || true)
-  discovered=$(grep -c '^Using config .* for the wrapped MCP proxy\.$' "$stderr_file" || true)
-  # Exactly one outcome is the only readable result. Both means the run
-  # contradicted itself and neither means the command said something we do not
-  # recognise; either way the outcome is unknown, and an unknown outcome fails
-  # rather than skipping, because a skip would record it as deliberately
-  # uncovered when in fact it was not understood.
-  if [ "$warned" -eq 1 ] && [ "$discovered" -eq 0 ]; then
-    assert "$desc" true
-  elif [ "$discovered" -eq 1 ] && [ "$warned" -eq 0 ]; then
-    config=$(sed -n 's/^Using config \(.*\) for the wrapped MCP proxy\.$/\1/p' "$stderr_file")
-    skip "$desc" "$config was discoverable on this host"
+  local outcomes warned discovered config
+  # Count malformed or stale discovery lines too. They must fail even when
+  # stderr also contains a valid outcome.
+  outcomes=$(grep -Ec '^(warning: no pipelock config found|Using config |pipelock: using config )' "$stderr_file" || true)
+  warned=$(grep -Fxc 'warning: no pipelock config found. The wrapped MCP proxy will run with built-in defaults. MCP input scanning, tool scanning, and tool policy still run, but no receipts are recorded. Pass --config PATH to use your own settings.' "$stderr_file" || true)
+  discovered=$(grep -Ec '^pipelock: using config .+ for the wrapped MCP proxy\.$' "$stderr_file" || true)
+  if [ "$outcomes" -eq 1 ] && [ "$warned" -eq 1 ]; then
+    assert "$desc" jq -e 'all(.mcpServers[]; .args | index("--config") == null)' "$CONFIG"
+  elif [ "$outcomes" -eq 1 ] && [ "$discovered" -eq 1 ]; then
+    config=$(sed -n 's/^pipelock: using config \(.*\) for the wrapped MCP proxy\.$/\1/p' "$stderr_file")
+    if jq -e --arg expected "$config" \
+      'all(.mcpServers[]; .args | index("--config") as $i | $i != null and .[$i+1] == $expected)' \
+      "$CONFIG" >/dev/null; then
+      skip "$desc" "$config was discoverable on this host"
+    else
+      assert "$desc (reported config missing from wrapped argv)" false
+    fi
   else
-    echo "    unreadable discovery outcome: warned=$warned discovered=$discovered" >&2
+    echo "    unreadable discovery outcome: outcomes=$outcomes warned=$warned discovered=$discovered" >&2
     assert "$desc" false
   fi
 }
@@ -268,13 +268,13 @@ echo ""
 echo "[1b] install honors auto-discovery"
 DISCOVER_HOME="$WORKDIR/discover-home"
 mkdir -p "$DISCOVER_HOME/.config/pipelock"
-echo "mode: balanced" >"$DISCOVER_HOME/.config/pipelock/pipelock.yaml"
+(umask 077; echo "mode: balanced" >"$DISCOVER_HOME/.config/pipelock/pipelock.yaml")
 DISCOVER_CFG="$WORKDIR/discover-cline.json"
 cp "$SEED" "$DISCOVER_CFG"
 PIPELOCK_CONFIG="" XDG_CONFIG_HOME="" HOME="$DISCOVER_HOME" \
   "$PIPELOCK" cline install --path "$DISCOVER_CFG" >"$WORKDIR/install-discover.stdout" 2>"$WORKDIR/install-discover.stderr"
 assert "install-discover stderr notes the discovered config" \
-  grep -q "Using config $DISCOVER_HOME/.config/pipelock/pipelock.yaml" "$WORKDIR/install-discover.stderr"
+  grep -Fxq "pipelock: using config $DISCOVER_HOME/.config/pipelock/pipelock.yaml for the wrapped MCP proxy." "$WORKDIR/install-discover.stderr"
 assert "install-discover stdio args carry --config" \
   jq -e --arg expected "$DISCOVER_HOME/.config/pipelock/pipelock.yaml" \
     '.mcpServers["fixture-stdio"].args | index("--config") as $i | .[$i+1] == $expected' "$DISCOVER_CFG"
@@ -402,8 +402,8 @@ echo "[5] idempotence: re-run install on already-installed config (no double-wra
 
 # Re-run install on the (restored) config; should wrap both servers exactly
 # once. Then re-run on the wrapped config; should skip both.
-HOME="$E2E_HOME" "$PIPELOCK" cline install --path "$CONFIG" >/dev/null 2>&1
-HOME="$E2E_HOME" "$PIPELOCK" cline install --path "$CONFIG" >"$WORKDIR/install2.stdout" 2>&1
+PIPELOCK_CONFIG="" XDG_CONFIG_HOME="$WORKDIR/empty-xdg" HOME="$E2E_HOME" "$PIPELOCK" cline install --path "$CONFIG" >/dev/null 2>&1
+PIPELOCK_CONFIG="" XDG_CONFIG_HOME="$WORKDIR/empty-xdg" HOME="$E2E_HOME" "$PIPELOCK" cline install --path "$CONFIG" >"$WORKDIR/install2.stdout" 2>&1
 assert "second install skipped both servers" grep -q "Wrapped 0 server(s).*(2 already wrapped)" "$WORKDIR/install2.stdout"
 
 echo ""

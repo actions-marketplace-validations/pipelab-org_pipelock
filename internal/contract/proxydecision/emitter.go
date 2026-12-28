@@ -91,6 +91,7 @@ func SanitizeFromRedactor(rf recorder.RedactFunc) SanitizeFunc {
 // The proxy derives it from its receipt.EmitOpts; this package is transport
 // agnostic and never sees agent-controlled structs directly.
 type Decision struct {
+	Storage recorder.StorageRequest `json:"-"`
 	// ActionType labels the action class: "http_request", "mcp_tool_call",
 	// or "websocket_frame".
 	ActionType string
@@ -169,10 +170,17 @@ type Emitter struct {
 	eventID func() (string, error)
 	session string
 
+	// Durable appends share the gate until confirmation. Handoff, chain state
+	// and synchronous writes need the confirmed prefix and take it exclusively.
+	gate          sync.RWMutex
 	mu            sync.Mutex
 	chainSeq      uint64
 	chainPrevHash string
-	healthErr     error
+
+	// The first failure is latched under mu. It has its own lock so a health
+	// check never waits for storage while an append holds mu.
+	healthMu  sync.RWMutex
+	healthErr error
 }
 
 // NewEmitter returns nil when recorder or signer is missing, matching the
@@ -230,6 +238,8 @@ func (e *Emitter) ChainState() (seq uint64, prevHash string) {
 	if e == nil {
 		return 0, recorder.GenesisHash
 	}
+	e.gate.Lock()
+	defer e.gate.Unlock()
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return e.chainSeq, e.chainPrevHash
@@ -237,17 +247,33 @@ func (e *Emitter) ChainState() (seq uint64, prevHash string) {
 
 // HealthError reports an uncertain write. A new emitter must not
 // resume from this chain head without reconciling the recorder's on-disk log.
+// It never waits for storage: the caller of an unconfirmed append gets that
+// append's result itself.
 func (e *Emitter) HealthError() error {
 	if e == nil {
 		return nil
 	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
+	e.healthMu.RLock()
+	defer e.healthMu.RUnlock()
 	return e.healthErr
+}
+
+// latchLocked records the first health failure. Callers hold mu.
+func (e *Emitter) latchLocked(err error) {
+	e.healthMu.Lock()
+	defer e.healthMu.Unlock()
+	if e.healthErr == nil {
+		e.healthErr = err
+	}
 }
 
 // ErrEmitterRetired marks an emitter whose chain head was handed to a successor.
 var ErrEmitterRetired = errors.New("proxydecision: emitter retired")
+
+// ErrEmitterUnhealthy marks a refusal because an earlier failure latched the
+// emitter. The latched cause is wrapped alongside it, so callers can tell a
+// repeat of that failure apart from a fresh one.
+var ErrEmitterUnhealthy = errors.New("proxy_decision emitter unhealthy")
 
 // evidenceStamper is this package's capability to record the v2 receipts it
 // builds and signs. It never leaves the package.
@@ -270,12 +296,14 @@ func (e *Emitter) Retire() (seq uint64, prevHash string, err error) {
 	if e == nil {
 		return 0, recorder.GenesisHash, nil
 	}
+	e.gate.Lock()
+	defer e.gate.Unlock()
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if e.healthErr != nil {
-		return 0, "", e.healthErr
+	if healthErr := e.HealthError(); healthErr != nil {
+		return 0, "", healthErr
 	}
-	e.healthErr = ErrEmitterRetired
+	e.latchLocked(ErrEmitterRetired)
 	return e.chainSeq, e.chainPrevHash, nil
 }
 
@@ -285,6 +313,8 @@ func (e *Emitter) ResumeAt(seq uint64, prevHash string) {
 	if e == nil {
 		return
 	}
+	e.gate.Lock()
+	defer e.gate.Unlock()
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.chainSeq = seq
@@ -292,10 +322,9 @@ func (e *Emitter) ResumeAt(seq uint64, prevHash string) {
 }
 
 // Emit builds, signs, and records one v2 proxy_decision receipt. It is a no-op
-// on a nil receiver. The mutex spans the whole build→sign→hash→persist→advance
-// sequence so concurrent calls produce a well-ordered chain; chain state is
-// advanced only after a successful record, so a failed write leaves the chain
-// at its previous position. The v1 emitter advances before persistence.
+// on a nil receiver. The chain lock orders appends.
+// Only accepted appends advance the chain. A failed confirmation makes
+// the appended head unusable for handoff.
 func (e *Emitter) Emit(d Decision) error {
 	return e.emit(d, false)
 }
@@ -376,10 +405,17 @@ func (e *Emitter) emit(d Decision, durable bool) error {
 	}
 	prescan, prescanErr := e.contentStamper().Prescan(context.Background(), e.recorder, template)
 
+	if durable {
+		e.gate.RLock()
+		defer e.gate.RUnlock()
+	} else {
+		e.gate.Lock()
+		defer e.gate.Unlock()
+	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if e.healthErr != nil {
-		return fmt.Errorf("proxy_decision emitter unhealthy: %w", e.healthErr)
+	if healthErr := e.HealthError(); healthErr != nil {
+		return fmt.Errorf("%w: %w", ErrEmitterUnhealthy, healthErr)
 	}
 	if prescanErr != nil {
 		// A content rejection is deterministic for its input and consumes no
@@ -425,24 +461,47 @@ func (e *Emitter) emit(d Decision, durable bool) error {
 	if err != nil {
 		return fmt.Errorf("hash proxy_decision receipt: %w", err)
 	}
-	recordErr := e.contentStamper().RecordPrescanned(context.Background(), e.recorder, e.session, rcpt, durable, prescan)
+	prescan.Storage = d.Storage
+	advanced := false
+	ticket, recordErr := e.contentStamper().AppendPrescannedPreAdvance(context.Background(), e.recorder, e.session, rcpt, durable, prescan, func() {
+		advanced = true
+	})
 	if errors.Is(recordErr, contractreceipt.ErrNoDurableRecorder) {
 		return errors.New("proxy_decision recorder does not support durable writes")
 	}
 	if err := recordErr; err != nil {
-		// The recorder rejects an oversized serialized line, and the content
-		// boundary rejects refused content, before opening or writing a file.
-		// Neither consumed a chain position, and both are deterministic for
-		// their input, so a later clean decision may still be recorded.
-		// Durability and other write failures remain sticky because their
-		// on-disk outcome can be uncertain.
-		if !errors.Is(err, recorder.ErrSerializedEntryTooLarge) && !errors.Is(err, receiptcontent.ErrRejected) {
-			e.healthErr = err
+		// Only a pre-write refusal before the recorder advanced may be
+		// forgotten without latching unhealthy. An already-owed outcome or any
+		// post-write/maintenance failure (advanced == true) latches.
+		refused := errors.Is(err, recorder.ErrSerializedEntryTooLarge) || errors.Is(err, receiptcontent.ErrRejected) ||
+			(!advanced && !d.Storage.Outcome() && errors.Is(err, recorder.ErrReservation))
+		if !refused {
+			e.latchLocked(err)
 		}
 		return fmt.Errorf("record proxy_decision receipt: %w", err)
 	}
 	e.chainPrevHash = rcptHash
 	e.chainSeq++
+	if ticket == nil {
+		return nil
+	}
+	// An append that makes a checkpoint or rotation due keeps the chain lock,
+	// so that work never covers a later decision of this emitter, and its
+	// failure refuses this one. Others wait unlocked. They fail only by their
+	// own confirmation, which needs every earlier entry confirmed, so a later
+	// failure cannot turn a confirmed receipt into a refusal.
+	due := ticket.MaintenanceDue()
+	if !due {
+		e.mu.Unlock()
+	}
+	waitErr := ticket.Wait()
+	if !due {
+		e.mu.Lock()
+	}
+	if waitErr != nil {
+		e.latchLocked(waitErr)
+		return fmt.Errorf("record proxy_decision receipt: %w", waitErr)
+	}
 	return nil
 }
 

@@ -1,19 +1,20 @@
 # Using Pipelock with LangGraph
 
-Pipelock wraps LangGraph's MCP servers as a stdio proxy, scanning every request
-and response for credential leaks, prompt injection, and tool description
-poisoning. This guide covers `langchain-mcp-adapters` integration and Docker
+Pipelock wraps LangGraph's MCP servers as a stdio proxy. It checks requests
+and responses for credential leaks and for wording rules that are on, and it
+checks tool definitions for changes. Built-in phrase rules are off unless you
+opt in. This guide covers `langchain-mcp-adapters` integration and Docker
 deployment.
 
 ## Quick Start
 
 ```bash
 # 1. Install pipelock
-git clone --branch v3.8.0 --depth 1 https://github.com/pipelab-org/pipelock.git
+git clone --branch v3.9.0 --depth 1 https://github.com/pipelab-org/pipelock.git
 make -C pipelock install
 
 # 2. Generate a config (or copy a preset)
-pipelock generate config --preset generic-agent > pipelock.yaml
+pipelock generate config --preset generic-agent -o pipelock.yaml
 
 # 3. Install the MCP adapter
 pip install langchain-mcp-adapters langgraph
@@ -65,8 +66,8 @@ LangGraph Agent  <-->  pipelock mcp proxy  <-->  MCP Server
 Pipelock scans three things:
 
 1. **Outbound requests.** Catches credentials leaking through tool arguments.
-2. **Inbound responses.** Catches prompt injection in tool results.
-3. **Tool descriptions.** Catches poisoned definitions and mid-session changes.
+2. **Inbound responses.** Checks tool results for secrets and for wording rules that are on. Built-in phrase rules are off unless you opt in.
+3. **Tool descriptions.** Catches mid-session changes and lookalike names.
 
 ## Integration Patterns
 
@@ -109,7 +110,7 @@ async def main():
 asyncio.run(main())
 ```
 
-Each server gets its own Pipelock proxy instance. A poisoned response from one
+Each server gets its own Pipelock proxy instance. A blocked response from one
 server doesn't affect the other.
 
 ### Pattern B: Custom `StateGraph`
@@ -204,16 +205,16 @@ asyncio.run(main())
 
 ### LangGraph Docker image with Pipelock
 
-Download and verify the v3.8.0 [Linux amd64 archive](https://github.com/pipelab-org/pipelock/releases/download/v3.8.0/pipelock_3.8.0_linux_amd64.tar.gz) in the build directory.
+Download and verify the v3.9.0 [Linux amd64 archive](https://github.com/pipelab-org/pipelock/releases/download/v3.9.0/pipelock_3.9.0_linux_amd64.tar.gz) in the build directory.
 
 Use GitHub CLI v2.102.0 or later for attestation verification; this release fixes a [workflow signer-matching vulnerability](https://github.com/cli/cli/security/advisories/GHSA-wjmr-j3rp-mh2g).
 
 Run these commands in a fresh directory. If verification fails or provenance cannot be retrieved, stop without extracting the archive or building the image. Use another fresh directory before retrying so an existing download does not prevent the commands from running.
 
 ```bash
-gh release download v3.8.0 --repo pipelab-org/pipelock --pattern pipelock_3.8.0_linux_amd64.tar.gz &&
-  gh attestation verify pipelock_3.8.0_linux_amd64.tar.gz --repo pipelab-org/pipelock --signer-workflow pipelab-org/pipelock/.github/workflows/release.yaml &&
-  tar xzf pipelock_3.8.0_linux_amd64.tar.gz pipelock
+gh release download v3.9.0 --repo pipelab-org/pipelock --pattern pipelock_3.9.0_linux_amd64.tar.gz &&
+  gh attestation verify pipelock_3.9.0_linux_amd64.tar.gz --repo pipelab-org/pipelock --signer-workflow pipelab-org/pipelock/.github/workflows/release.yaml &&
+  tar xzf pipelock_3.9.0_linux_amd64.tar.gz pipelock
 ```
 
 Then use `dockerfile_lines` in `langgraph.json` to copy the verified binary into the image:
@@ -278,7 +279,7 @@ networks:
 
 services:
   pipelock:
-    image: ghcr.io/pipelab-org/pipelock:3.8.0
+    image: ghcr.io/pipelab-org/pipelock:3.9.0
     networks:
       - pipelock-internal
       - pipelock-external
@@ -359,8 +360,8 @@ pipelock generate docker-compose --agent generic
 When using pipelock as an HTTP forward proxy (`HTTPS_PROXY`), CONNECT tunnels
 are opaque by default: pipelock only sees the hostname, not the request body or
 response content. Enabling TLS interception closes this gap by performing a MITM
-on HTTPS connections, giving you full DLP on request bodies and response
-injection detection through CONNECT tunnels.
+on HTTPS connections, giving you DLP on request bodies and wording rules that
+are on through CONNECT tunnels.
 
 To enable it:
 
@@ -385,7 +386,8 @@ traffic in both directions without certificates.
 | `claude-code` | block | Claude Code, unattended agents |
 | `strict` | block | High-security, production |
 
-Start with `generic-agent` to log detections without blocking. Review the
+Start with `generic-agent`. It logs many findings without blocking, but still refuses
+matching MCP tool results and credentials (see [False positives](#false-positives)). Review the
 logs, then switch to `strict` for production.
 
 ## Troubleshooting
@@ -415,16 +417,20 @@ echo '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | \
 
 ### False positives
 
-Switch to `warn` mode to see what's being flagged:
+If you enabled the built-in wording rules, you can log their matches while
+you investigate a refusal:
 
 ```yaml
-response_scanning:
-  action: warn
-mcp_input_scanning:
-  action: warn
-mcp_tool_scanning:
+prompt_injection_detection:
   action: warn
 ```
+
+This setting opts into the built-in rules even if you leave `enabled` unset.
+It logs matches across wording checks, including tool arguments and descriptions.
+A secret in an untrusted server's result still blocks. If only a rule you wrote
+is matching, narrow that rule to keep the built-in list off. For a match in a
+server's response, you can also [scope a suppression to the server](../mcp/per-server-false-positives.md).
+Suppressions don't change checks on tool arguments or descriptions.
 
 ### Environment variable leakage
 

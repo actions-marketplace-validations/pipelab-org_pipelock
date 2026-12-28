@@ -44,6 +44,7 @@ func v2DecisionFromOpts(opts receipt.EmitOpts) (proxydecision.Decision, bool) {
 	}
 
 	d := proxydecision.Decision{
+		Storage:    opts.StorageRequest(),
 		ActionType: v2ActionType(opts),
 		Transport:  opts.Transport,
 		Target:     opts.Target, // raw; the emitter sanitizes before signing (#676)
@@ -86,7 +87,7 @@ func withReceiptPolicyHash(opts receipt.EmitOpts, canonicalHash string) receipt.
 
 func withReceiptConfig(opts receipt.EmitOpts, cfg *config.Config) receipt.EmitOpts {
 	opts = withReceiptPolicyHash(opts, cfg.CanonicalPolicyHash())
-	return receipt.WithPromptInjectionMode(opts, cfg.PromptInjectionMode())
+	return receipt.WithPromptInjectionMode(opts, cfg.OperatorLanguageMode())
 }
 
 // killSwitchLayer is the EmitOpts.Layer label used by kill-switch block sites
@@ -149,10 +150,13 @@ func emitV2(ptr *atomic.Pointer[proxydecision.Emitter], opts receipt.EmitOpts, l
 		return nil
 	}
 	if err := e.Emit(d); err != nil {
+		// Wrap before logging so the logged class sees the same error the
+		// caller does.
+		wrapped := fmt.Errorf("%w: %w", errV2ReceiptEmit, err)
 		if logErr != nil {
-			logErr(err)
+			logErr(wrapped)
 		}
-		return fmt.Errorf("%w: %w", errV2ReceiptEmit, err)
+		return wrapped
 	}
 	return nil
 }
@@ -178,10 +182,11 @@ func emitRequiredV2(ptr *atomic.Pointer[proxydecision.Emitter], opts receipt.Emi
 		return err
 	}
 	if err := e.EmitDurable(d); err != nil {
+		wrapped := fmt.Errorf("%w: %w", errV2ReceiptEmit, err)
 		if logErr != nil {
-			logErr(err)
+			logErr(wrapped)
 		}
-		return fmt.Errorf("%w: %w", errV2ReceiptEmit, err)
+		return wrapped
 	}
 	return nil
 }
@@ -192,13 +197,40 @@ func recordV2ReceiptEmitFailure(metrics receipt.MetricsSink) {
 	}
 }
 
-func logV2EmitFailure(logger *audit.Logger, opts receipt.EmitOpts, err error) {
+// logV2EmitFailure logs a v2 emit failure at error level. A failure that only
+// repeats an already-latched emitter goes through limiter (nil logs every one).
+// Every other failure is a fresh event and is always logged.
+func logV2EmitFailure(logger *audit.Logger, limiter *receipt.FailureLog, opts receipt.EmitOpts, err error) {
 	if logger == nil {
 		return
 	}
-	logger.LogError(audit.NewRequestLogContext(opts.RequestID),
-		fmt.Errorf("emit v2 proxy_decision verdict=%s phase=%s layer=%s failure=%s",
-			receiptVerdictLabel(opts.Verdict), receiptPhaseLabel(opts.DecisionPhase), receiptLayerLabel(opts.Layer), receiptFailureClass(err)))
+	ctx := audit.NewRequestLogContext(opts.RequestID)
+	class := receiptFailureClass(err)
+	if !errors.Is(err, proxydecision.ErrEmitterUnhealthy) {
+		logger.LogError(ctx,
+			fmt.Errorf("emit v2 proxy_decision verdict=%s phase=%s layer=%s failure=%s",
+				receiptVerdictLabel(opts.Verdict), receiptPhaseLabel(opts.DecisionPhase), receiptLayerLabel(opts.Layer), class))
+		return
+	}
+	// The latch refuses everything, so the class of the refusal is the class
+	// of the failure that latched it; when that has no label of its own the
+	// classifier reports the latch itself.
+	cause := class
+	if cause == receiptFailureEmitterUnhealthy {
+		cause = receiptLabelOther
+	}
+	switch verdict, count := limiter.Observe(cause); verdict {
+	case receipt.SuppressFailure:
+	case receipt.LogFailureSummary:
+		logger.LogError(ctx,
+			fmt.Errorf("emit v2 proxy_decision repeated failure=%s cause=%s suppressed=%d window=%s",
+				receiptFailureEmitterUnhealthy, cause, count, receipt.FailureSummaryInterval))
+	default:
+		logger.LogError(ctx,
+			fmt.Errorf("emit v2 proxy_decision verdict=%s phase=%s layer=%s failure=%s cause=%s; repeats are summarized every %s",
+				receiptVerdictLabel(opts.Verdict), receiptPhaseLabel(opts.DecisionPhase), receiptLayerLabel(opts.Layer),
+				receiptFailureEmitterUnhealthy, cause, receipt.FailureSummaryInterval))
+	}
 }
 
 // emitV2Receipt dual-emits the v2 proxy_decision for opts on the main proxy.
@@ -208,7 +240,7 @@ func (p *Proxy) emitV2Receipt(opts receipt.EmitOpts) error {
 	}
 	return emitV2(&p.v2EmitterPtr, opts, func(err error) {
 		recordV2ReceiptEmitFailure(p.metrics)
-		logV2EmitFailure(p.logger, opts, err)
+		logV2EmitFailure(p.logger, &p.v2EmitFailLog, opts, err)
 	})
 }
 
@@ -218,7 +250,7 @@ func (p *Proxy) emitRequiredV2Receipt(opts receipt.EmitOpts) error {
 	}
 	return emitRequiredV2(&p.v2EmitterPtr, opts, func(err error) {
 		recordV2ReceiptEmitFailure(p.metrics)
-		logV2EmitFailure(p.logger, opts, err)
+		logV2EmitFailure(p.logger, &p.v2EmitFailLog, opts, err)
 	})
 }
 
@@ -240,9 +272,10 @@ func (p *Proxy) emitGroupV2Receipt(group *receiptGroupRuntime, opts receipt.Emit
 		}
 	}
 	if err != nil {
+		wrapped := fmt.Errorf("%w: %w", errV2ReceiptEmit, err)
 		recordV2ReceiptEmitFailure(p.metrics)
-		logV2EmitFailure(p.logger, opts, err)
-		return fmt.Errorf("%w: %w", errV2ReceiptEmit, err)
+		logV2EmitFailure(p.logger, &p.v2EmitFailLog, opts, wrapped)
+		return wrapped
 	}
 	return nil
 }

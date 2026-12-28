@@ -7,6 +7,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/luckyPipewrench/pipelock/internal/carddlp"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 )
 
@@ -59,7 +60,38 @@ func dlpEncodedViewLabel(encoding string) string {
 }
 
 func dlpViewLabel(provenance string) string {
-	return spanViewLabel(ViewDLPNormalized, provenance)
+	switch provenance {
+	case "":
+		return ViewDLPNormalized
+	case encodingUnicodeTags:
+		return ViewDLPNormalized + ":" + encodingUnicodeTags
+	case encodingHex:
+		return ViewDLPNormalized + ":" + encodingHex
+	case encodingBase64:
+		return ViewDLPNormalized + ":" + encodingBase64
+	case encodingBase32:
+		return ViewDLPNormalized + ":" + encodingBase32
+	case encodingURL:
+		return ViewDLPNormalized + ":" + encodingURL
+	case encodingHTML:
+		return ViewDLPNormalized + ":" + encodingHTML
+	case encodingDecimal:
+		return ViewDLPNormalized + ":" + encodingDecimal
+	case encodingJSONUnicode:
+		return ViewDLPNormalized + ":" + encodingJSONUnicode
+	case encodingOctal:
+		return ViewDLPNormalized + ":" + encodingOctal
+	case encodingBinary:
+		return ViewDLPNormalized + ":" + encodingBinary
+	case encodingQuotedPrintable:
+		return ViewDLPNormalized + ":" + encodingQuotedPrintable
+	case "percent_decoded":
+		return ViewDLPNormalized + ":percent_decoded"
+	case "url_decoded":
+		return ViewDLPNormalized + ":url_decoded"
+	default:
+		return spanViewLabel(ViewDLPNormalized, provenance)
+	}
 }
 
 func lowerViewLabel(base string) string {
@@ -116,17 +148,24 @@ func (p *compiledPattern) admitsView(text string) bool {
 // candidate is suppressed only when that same candidate genuinely existed
 // mid-word in source; otherwise the scanner manufactured the adjacency.
 func (p *compiledPattern) matchSpanInView(text, source string) (start, end int, ok bool) {
+	return p.matchSpanInPositionedView(text, source, nil)
+}
+
+func (p *compiledPattern) matchSpanInPositionedView(text, source string, view *matchingView) (start, end int, ok bool) {
 	if p.keywords != nil && p.keywordContext == nil {
 		pattern := *p
 		logical := config.DLPKeywordContext(source)
 		pattern.keywordContext = &keywordCandidateContext{logical: logical}
-		return pattern.matchSpanInView(text, source)
+		return pattern.matchSpanInPositionedView(text, source, view)
+	}
+	if p.cardPrefixRetry {
+		return p.firstAcceptedPositionedSpan(text, nil, view)
 	}
 	if !p.admitsView(text) {
 		return 0, 0, false
 	}
 	if p.withoutLeftBoundary == nil {
-		return p.firstAcceptedSpan(text, nil)
+		return p.firstAcceptedPositionedSpan(text, nil, view)
 	}
 	if source == text {
 		return p.firstBoundaryOrGluedSpan(text)
@@ -187,7 +226,7 @@ func (p *compiledPattern) firstBoundaryOrGluedSpan(text string) (int, int, bool)
 }
 
 func (p *compiledPattern) firstBoundedBodySpan(text string) (int, int, bool) {
-	for _, loc := range p.re.FindAllStringIndex(text, -1) {
+	for _, loc := range p.regexpWindows.screened(p.screen, p.re, p.re, text, text, nil) {
 		bodyLoc := p.withoutLeftBoundary.FindStringIndex(text[loc[0]:loc[1]])
 		if bodyLoc == nil {
 			continue
@@ -344,13 +383,21 @@ func (p *compiledPattern) exactlyOneGluedRune(source string, loc [2]int) (rune, 
 // joined-view validator must also pass it; a rejected candidate never hides a
 // later genuine one. Patterns without one behave exactly as in matchSpanInView.
 func (p *compiledPattern) matchSpanInJoinedView(text, source string, offsets []int) (start, end int, ok bool) {
+	return p.matchSpanInPositionedJoin(text, source, offsets, nil)
+}
+
+func (p *compiledPattern) matchSpanInPositionedJoin(text, source string, offsets []int, view *matchingView) (start, end int, ok bool) {
+	return p.matchSpanInPositionedJoinLazy(text, source, offsets, nil, view)
+}
+
+func (p *compiledPattern) matchSpanInPositionedJoinLazy(text, source string, offsets []int, ensureOffsets func() []int, view *matchingView) (start, end int, ok bool) {
 	if p.keywords != nil && p.keywordContext == nil {
 		pattern := *p
-		pattern.keywordContext = &keywordCandidateContext{logical: source, offsets: offsets}
-		return pattern.matchSpanInJoinedView(text, source, offsets)
+		pattern.keywordContext = &keywordCandidateContext{logical: source, offsets: offsets, ensureOffsets: ensureOffsets}
+		return pattern.matchSpanInPositionedJoinLazy(text, source, offsets, ensureOffsets, view)
 	}
 	if p.validateJoined == nil || p.withoutLeftBoundary != nil {
-		return p.matchSpanInView(text, source)
+		return p.matchSpanInPositionedView(text, source, view)
 	}
 	if p.requiresEquals && strings.IndexByte(text, '=') < 0 {
 		return 0, 0, false
@@ -361,9 +408,12 @@ func (p *compiledPattern) matchSpanInJoinedView(text, source string, offsets []i
 	if !p.shapeGate.admits(text) {
 		return 0, 0, false
 	}
-	return p.firstAcceptedSpan(text, func(start, end int) bool {
+	return p.firstAcceptedPositionedSpan(text, func(start, end int) bool {
+		if offsets == nil && ensureOffsets != nil {
+			offsets = ensureOffsets()
+		}
 		return p.validateJoined(text, start, end, source, offsets)
-	})
+	}, view)
 }
 
 func sameProviderCandidate(candidate, sourceCandidate string) bool {
@@ -397,7 +447,7 @@ func (p *compiledPattern) invalidLeadingCandidates(source string) []string {
 // a later reconstructed key and mask it from enforcement.
 func (p *compiledPattern) providerCandidateSpans(text string) [][2]int {
 	if p.providerPrefixRE == nil {
-		locs := p.withoutLeftBoundary.FindAllStringIndex(text, -1)
+		locs := p.bodyRegexpWindows.screened(p.bodyScreen, p.withoutLeftBoundary, p.withoutLeftBoundary, text, text, nil)
 		spans := make([][2]int, len(locs))
 		for i, loc := range locs {
 			spans[i] = [2]int{loc[0], loc[1]}
@@ -411,7 +461,7 @@ func (p *compiledPattern) providerCandidateSpans(text string) [][2]int {
 // provider-key match without rerunning the regex over the remaining text. All
 // three canonical bodies share the existing 20-character opaque-suffix minimum.
 func (p *compiledPattern) canonicalProviderCandidateSpans(text string) [][2]int {
-	outer := p.withoutLeftBoundary.FindAllStringIndex(text, -1)
+	outer := p.bodyRegexpWindows.screened(p.bodyScreen, p.withoutLeftBoundary, p.withoutLeftBoundary, text, text, nil)
 	spans := make([][2]int, 0, len(outer))
 	for _, loc := range outer {
 		spans = append(spans, [2]int{loc[0], loc[1]})
@@ -479,18 +529,108 @@ func (p *compiledPattern) candidateHasLeftBoundary(source string, candidateLoc [
 // hit can hide a valid key that starts inside it; WIF candidates are therefore
 // enumerated at every start rather than at the regex's non-overlapping hits.
 func (p *compiledPattern) firstAcceptedSpan(text string, joined func(int, int) bool) (int, int, bool) {
-	if !p.wifOverlapRetry {
-		for _, loc := range p.re.FindAllStringIndex(text, -1) {
-			start, end, ok := p.acceptedSpan(text, loc[0], loc[1])
-			if ok && (joined == nil || joined(start, end)) {
-				return start, end, true
+	return p.firstAcceptedPositionedSpan(text, joined, nil)
+}
+
+func (p *compiledPattern) firstAcceptedPositionedSpan(text string, joined func(int, int) bool, view *matchingView) (int, int, bool) {
+	if p.cardPrefixRetry {
+		var start, end int
+		accept := func(c carddlp.Candidate) bool {
+			if c.PublicExample && p.skipSpan == nil {
+				return false
+			}
+			if p.accepts(text, c.Start, c.End) && (joined == nil || joined(c.Start, c.End)) {
+				start, end = c.Start, c.End
+				return true
+			}
+			return false
+		}
+		// Receipt checks keep the traffic grammar for this view and add the
+		// strict floor. Reconstructed URL punctuation is not a strict extra,
+		// so a receipt URL still uses Visit's all-groups pass.
+		var found bool
+		switch {
+		case p.cardReceipt && p.cardURL:
+			found = carddlp.Visit(text, true, accept) || carddlp.VisitStrict(text, accept)
+		case p.cardReceipt:
+			found = carddlp.VisitStrict(text, accept)
+		default:
+			found = carddlp.Visit(text, p.cardURL, accept)
+		}
+		return start, end, found
+	}
+
+	if p.wifOverlapRetry {
+		return firstWIFCandidate(text, func(start, end int) bool {
+			return p.accepts(text, start, end) && (joined == nil || joined(start, end))
+		})
+	}
+	if p.xprvOverlapRetry {
+		return firstXprvCandidate(text, func(start, end int) bool {
+			return p.accepts(text, start, end) && (joined == nil || joined(start, end))
+		})
+	}
+	return p.firstAcceptedLocations(text, p.regexpWindows.screened(p.screen, p.re, p.re, text, text, view), joined)
+}
+
+// firstAcceptedLocations applies original-view validation to candidate spans.
+func (p *compiledPattern) firstAcceptedLocations(text string, locations [][]int, joined func(int, int) bool) (int, int, bool) {
+	for _, loc := range locations {
+		start, end, ok := p.acceptedSpan(text, loc[0], loc[1])
+		if ok && (joined == nil || joined(start, end)) {
+			return start, end, true
+		}
+	}
+	return 0, 0, false
+}
+
+// firstXprvCandidate visits each canonical BIP-32/49/84/SLIP-132 extended
+// private key start once inside maximal Base58 runs. Every valid key for the
+// supported 4-byte version prefixes has fixed Base58 width xprvLen (111), so
+// exact-width enumeration catches valid keys even when glued to trailing text
+// or preceded by an invalid decoy prefix inside the same run.
+func firstXprvCandidate(text string, accept func(start, end int) bool) (int, int, bool) {
+	run := func(runStart, runEnd int) (int, int, bool) {
+		for start := runStart; runEnd-start >= xprvLen; start++ {
+			if isXprvPrefix(text[start:]) && accept(start, start+xprvLen) {
+				return start, start + xprvLen, true
 			}
 		}
 		return 0, 0, false
 	}
-	return firstWIFCandidate(text, func(start, end int) bool {
-		return p.accepts(text, start, end) && (joined == nil || joined(start, end))
-	})
+	runStart := 0
+	for i := range len(text) {
+		if isBase58Byte(text[i]) {
+			continue
+		}
+		if start, end, ok := run(runStart, i); ok {
+			return start, end, true
+		}
+		runStart = i + 1
+	}
+	return run(runStart, len(text))
+}
+
+// VisitValidatedXprvSpans calls fn for every validated 111-character extended
+// private key span inside maximal Base58 runs so offline redactors can mask
+// overlapping valid keys that non-overlapping regex scans would miss.
+func VisitValidatedXprvSpans(text string, fn func(start, end int)) {
+	run := func(runStart, runEnd int) {
+		for start := runStart; runEnd-start >= xprvLen; start++ {
+			if isXprvPrefix(text[start:]) && validateXprv(text[start:start+xprvLen]) {
+				fn(start, start+xprvLen)
+			}
+		}
+	}
+	runStart := 0
+	for i := range len(text) {
+		if isBase58Byte(text[i]) {
+			continue
+		}
+		run(runStart, i)
+		runStart = i + 1
+	}
+	run(runStart, len(text))
 }
 
 // firstWIFCandidate visits each canonical WIF start once in one pass over

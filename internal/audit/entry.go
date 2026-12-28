@@ -18,6 +18,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/luckyPipewrench/pipelock/internal/edition"
 	"github.com/luckyPipewrench/pipelock/internal/envelope"
 	"github.com/rs/zerolog"
 	"golang.org/x/net/http2"
@@ -50,6 +51,32 @@ func (e *logEntry) str(key, value string) *logEntry {
 	e.event = e.event.Str(key, sanitized)
 	e.fields[key] = sanitized
 	return e
+}
+
+// localAttribution writes only to zerolog. The parallel emitter fields feed
+// webhooks, OCSF and CEF and must retain their existing identity contract.
+func localAttribution(event *zerolog.Event, a edition.Attribution) *zerolog.Event {
+	if a == (edition.Attribution{}) {
+		return event
+	}
+	method, policy, caller := a.Fields()
+	return event.Str("selection_method", method).
+		Str("policy_binding", policy).
+		Str("caller_authentication", caller)
+}
+
+// Choose a single source for the event. A request context takes precedence
+// over a connection- or launch-scoped logger, including for anonymous events.
+func (l *Logger) attributionFor(ctx LogContext) edition.Attribution {
+	if ctx.attribution != (edition.Attribution{}) {
+		return ctx.attribution
+	}
+	return l.attribution
+}
+
+func (e *logEntry) agentContext(l *Logger, ctx LogContext) *logEntry {
+	e.event = localAttribution(e.event, l.attributionFor(ctx))
+	return e.agentField(ctx.agent, ctx.agentAuth)
 }
 
 // agentField emits the agent label together with its provenance grade. Use
@@ -85,6 +112,15 @@ func (e *logEntry) int64Field(key string, value int64) *logEntry {
 	e.event = e.event.Int64(key, value)
 	e.fields[key] = value
 	return e
+}
+
+// bodyBytes adds the size of a refused request body. An unknown size is left
+// out, so it never reads as an empty body.
+func (e *logEntry) bodyBytes(size int) *logEntry {
+	if size <= 0 {
+		return e
+	}
+	return e.intField("body_bytes", size)
 }
 
 func (e *logEntry) scoreField(value float64) *logEntry {
@@ -135,6 +171,16 @@ func (e *logEntry) errField(err error) *logEntry {
 	}
 	e.fields["error"] = errStr
 	return e
+}
+
+// RedactedErrorText returns err's text with the same URL redaction LogError
+// applies, for callers that record an error as a reason string instead of an
+// error field. It returns "" for a nil error.
+func RedactedErrorText(err error) string {
+	if err == nil {
+		return ""
+	}
+	return redactURLErrors(err).Error()
 }
 
 // redactURLErrors summarizes URL-bearing trees from typed fields only. Neither

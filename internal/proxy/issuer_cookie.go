@@ -19,6 +19,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -29,6 +30,8 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/atomicfile"
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/egressobserve"
+	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
@@ -56,7 +59,7 @@ const issuerCookieMaxLoggedName = 256
 // must treat as fail-closed. With require_receipts off it always returns nil
 // and emission stays best-effort.
 func (p *Proxy) recordIssuerCookieAllow(cfg *config.Config, ctx audit.LogContext, pattern, cookieName, target, requestID, agent, method string, selected ...receipt.EmitOpts) error {
-	requireReceipts := cfg != nil && cfg.FlightRecorder.RequireReceipts
+	requireReceipts := p.legacyReceiptsRequired(cfg)
 	fail := func(err error) error {
 		if requireReceipts {
 			return err
@@ -89,16 +92,44 @@ func (p *Proxy) recordIssuerCookieAllow(cfg *config.Config, ctx audit.LogContext
 	if len(selected) > 0 {
 		shard = selected[0]
 	}
-	emitErr := p.emitCredentialAudienceReceipt(cfg, withReceiptShard(receipt.EmitOpts{
+	options := receipt.EmitOpts{
 		ActionID: receipt.NewActionID(), Verdict: config.ActionAllow,
 		Layer: issuerCookieReceiptExtensionKey, Pattern: pattern,
 		Transport: "intercept", Method: method, Target: target,
 		RequestID: requestID, Agent: agent, Extension: extension,
-	}, shard))
+	}
+	collectReceiptUpstreamEvidence(receiptEffectContext(shard), options)
+	emitErr := p.emitCredentialAudienceReceipt(cfg, withReceiptShard(options, shard))
 	if emitErr != nil {
 		return fail(emitErr)
 	}
 	return nil
+}
+
+// Reserve the exact pattern count before confirming any returned cookie.
+func (ic *InterceptContext) recordIssuerCookieAllows(ctx audit.LogContext, r *http.Request, target string, allows []issuerCookieAllowance) error {
+	var count int
+	for _, allow := range allows {
+		count += len(allow.Patterns)
+	}
+	if count == 0 {
+		return nil
+	}
+	reserved, err := ic.receiptShard.ReserveNativeChild(count)
+	reserved, err = ic.Proxy.resolveNativeAdmission(ic.Config, reserved, err)
+	if err != nil {
+		return err
+	}
+	defer reserved.ReleaseNativeAdmission()
+	var firstErr error
+	for _, allow := range allows {
+		for _, pattern := range allow.Patterns {
+			if err := ic.Proxy.recordIssuerCookieAllow(ic.Config, ctx, pattern, allow.Name, target, ic.RequestID, ic.Agent, r.Method, withReceiptCredentialContext(reserved, r.Context())); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
+	}
+	return firstErr
 }
 
 // Limits come from the cookie specifications, not from observed traffic.
@@ -146,9 +177,81 @@ type issuerBoundCookieStore struct {
 // An enabled reload retains the store; disabling a prerequisite resets it.
 // The query store's negative ID ledger is kept across every reload.
 type issuerCookieRuntime struct {
-	cfg   *config.Config
-	store *issuerBoundCookieStore
-	query *issuerQueryStore
+	cfg    *config.Config
+	store  *issuerBoundCookieStore
+	query  *issuerQueryStore
+	replay *issuerQueryReplayStore
+	// Changed identity settings invalidate older tunnels without dropping
+	// shared evidence needed by newly admitted requests.
+	identityGeneration uint64
+}
+
+// sameEvidenceGeneration reports whether two runtimes hold one evidence
+// window: the same cookie store and the same query store, with issuer
+// evidence enabled under both policies and no intervening change to
+// identity settings, which decide who can use each session's evidence.
+// A reload that leaves the
+// prerequisites on carries both stores forward, so a tunnel opened before it
+// keeps its relief. A reload that disables a prerequisite installs a fresh
+// cookie store and a next-generation query store, so every older snapshot,
+// including one from before a later re-enable, stops matching.
+func (r *issuerCookieRuntime) sameEvidenceGeneration(other *issuerCookieRuntime) bool {
+	if r == nil || other == nil {
+		return false
+	}
+	if r == other {
+		return true
+	}
+	return r.store != nil && r.store == other.store && r.query != nil && r.query == other.query &&
+		issuerCookieEnabled(r.cfg) && issuerCookieEnabled(other.cfg) &&
+		r.identityGeneration == other.identityGeneration
+}
+
+// issuerIdentitySettingsChanged covers the configured sources of trusted
+// identity that a CONNECT session snapshots. Profile policy changes leave
+// its binding in place.
+func issuerIdentitySettingsChanged(before, after *config.Config) bool {
+	if before.DefaultAgentIdentity != after.DefaultAgentIdentity || before.BindDefaultAgentIdentity != after.BindDefaultAgentIdentity {
+		return true
+	}
+	for name, previous := range before.Agents {
+		next := after.Agents[name]
+		if !slices.Equal(previous.SourceCIDRs, next.SourceCIDRs) || !slices.Equal(previous.Listeners, next.Listeners) {
+			return true
+		}
+	}
+	for name, next := range after.Agents {
+		if _, exists := before.Agents[name]; !exists && (len(next.SourceCIDRs) > 0 || len(next.Listeners) > 0) {
+			return true
+		}
+	}
+	return false
+}
+
+// currentIssuerRuntime returns the live issuer runtime when this request's
+// snapshot still belongs to its evidence generation, and nil otherwise. The
+// live runtime's policy is authoritative for enablement.
+func (ic *InterceptContext) currentIssuerRuntime() *issuerCookieRuntime {
+	if ic == nil || ic.Proxy == nil {
+		return nil
+	}
+	runtime := ic.Proxy.issuerCookieRuntime.Load()
+	if !ic.matchesIssuerRuntime(runtime) {
+		return nil
+	}
+	return runtime
+}
+
+// matchesIssuerRuntime checks a caller's snapshot against one observation of
+// the live runtime, including when a diagnostic also needs that same runtime.
+func (ic *InterceptContext) matchesIssuerRuntime(runtime *issuerCookieRuntime) bool {
+	if runtime == nil || !issuerCookieEnabled(runtime.cfg) {
+		return false
+	}
+	if ic.IssuerRuntime != nil {
+		return ic.IssuerRuntime.sameEvidenceGeneration(runtime)
+	}
+	return runtime.cfg == ic.Config
 }
 
 // issuerCookieEnabled reports whether a policy can produce issuance evidence.
@@ -173,9 +276,8 @@ func (ic *InterceptContext) issuerCookieStore() *issuerBoundCookieStore {
 	if ic == nil || ic.Proxy == nil || !issuerCookieEnabled(ic.Config) || !ic.stateTrusted() {
 		return nil
 	}
-	runtime := ic.Proxy.issuerCookieRuntime.Load()
-	if runtime == nil || (ic.IssuerRuntime != nil && ic.IssuerRuntime != runtime) ||
-		(ic.IssuerRuntime == nil && runtime.cfg != ic.Config) {
+	runtime := ic.currentIssuerRuntime()
+	if runtime == nil {
 		return nil
 	}
 	return runtime.store
@@ -772,8 +874,9 @@ func issuerCookiePathMatches(cookiePath, requestPath string) bool {
 // issuerCookieAllowance names one returned cookie pair left out of header DLP
 // and the patterns it would have matched. It never carries the value.
 type issuerCookieAllowance struct {
-	Name     string
-	Patterns []string
+	incomplete bool
+	Name       string
+	Patterns   []string
 }
 
 // issuerCookieScanHeaders returns the headers header DLP should scan. The
@@ -815,7 +918,14 @@ func issuerCookieScanHeaders(ctx context.Context, headers http.Header, sc *scann
 				allowance := issuerCookieAllowance{Name: name}
 				if sc != nil {
 					allowance.Name = loggableCookieName(ctx, pair, sc)
-					for _, match := range sc.ScanTextForDLP(ctx, pair).Matches {
+					m, _ := ctx.Value(issuerObservationKey{}).(*metrics.Metrics)
+					cookieCheck := m.BeginEgressCheck()
+					pairResult := sc.ScanTextForDLP(ctx, pair)
+					allowance.incomplete = pairResult.Incomplete || scanner.HasInspectionLimit(pairResult.Matches) || scanner.HasInspectionLimit(pairResult.InformationalMatches) || ctx.Err() != nil
+					// The issuer allowance is itself an observation even if no
+					// pattern would have required enforcement on this pair.
+					cookieCheck.Finish(egressobserve.Result(true, pairResult.Incomplete || scanner.HasInspectionLimit(pairResult.Matches)))
+					for _, match := range pairResult.Matches {
 						allowance.Patterns = append(allowance.Patterns, match.PatternName)
 					}
 				}

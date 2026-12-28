@@ -11,10 +11,12 @@ import (
 	"io"
 	"net/url"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/luckyPipewrench/pipelock/internal/ael"
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/capture"
 	"github.com/luckyPipewrench/pipelock/internal/cli/runtimeconfig"
@@ -25,7 +27,6 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/deferred"
 	"github.com/luckyPipewrench/pipelock/internal/emit"
 	"github.com/luckyPipewrench/pipelock/internal/envelope"
-	"github.com/luckyPipewrench/pipelock/internal/hitl"
 	"github.com/luckyPipewrench/pipelock/internal/killswitch"
 	"github.com/luckyPipewrench/pipelock/internal/license"
 	"github.com/luckyPipewrench/pipelock/internal/mcp"
@@ -36,6 +37,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/posturebinding"
 	"github.com/luckyPipewrench/pipelock/internal/proxy"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
+	"github.com/luckyPipewrench/pipelock/internal/receipt/v3"
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
 	"github.com/luckyPipewrench/pipelock/internal/rules"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
@@ -80,13 +82,17 @@ type ServerOpts struct {
 	// harnesses. It is unexported so CLI/operator input cannot enable it.
 	allowEphemeralListenersForTesting bool
 
-	// listenerShutdownTimeout overrides auxiliary receipt-listener grace periods in tests.
+	// listenerShutdownTimeout overrides receipt-listener grace periods in tests.
 	listenerShutdownTimeout time.Duration
+
+	nativeAELCapacityLimit int64
 
 	// expireForTesting overrides the retention pass. Unexported and threaded
 	// through opts rather than a package-level variable so parallel tests do
 	// not share mutable state.
 	expireForTesting expireFunc
+
+	openReceiptV3ForTesting runtimeReceiptV3Opener
 
 	// AgentArgs is the command+args that followed "--" on the CLI, or nil
 	// when "--" was absent. Used only for the Phase 2 "Agent: ..." note
@@ -129,11 +135,11 @@ type Server struct {
 	// did not drain. Their handlers may have lost receipts, so the run must
 	// not be sealed as complete even if the final shutdown drains cleanly.
 	agentDrainIncomplete atomic.Bool
+	listeners            listenerInventory
 
 	runtimeMode        config.RuntimeMode
 	hasMCPListen       bool
 	apiOnSeparatePort  bool
-	hasApprover        bool
 	containmentManaged bool
 	metricsDisabled    bool
 	// containmentMetricsDenied is set when a containment reload presents an
@@ -161,14 +167,21 @@ type Server struct {
 	emitter                *emit.Emitter
 	emitSinks              []emit.Sink
 	scanner                *scanner.Scanner
+	detectorStartupConfig  *config.Config
+	detectorLocalConfig    *config.Config // latest operator-loaded config; Conductor transitions leave it
 	scannerConstructor     func(*config.Config) (*scanner.Scanner, error)
 	metrics                *metrics.Metrics
 	killswitch             *killswitch.Controller
 	ksAPI                  *killswitch.APIHandler
 	proxy                  *proxy.Proxy
 	receiptEmitter         *receipt.Emitter
+	receiptWriter          *v3.StreamWriter
 	receiptShardSet        *receipt.ReceiptShardSet
+	egressEvidence         *egressEvidenceManager
+	wsEgressEvidence       *egressEvidenceManager
+	httpEgressEvidence     *egressEvidenceManager
 	receiptGroupFailure    atomic.Pointer[error]
+	startupRequireReceipts bool
 	envelopeEmitter        *envelope.Emitter
 	captureWriter          *capture.Writer
 	mcpListenerBearerToken string
@@ -228,8 +241,6 @@ type Server struct {
 	// conductor invariant (a reload cannot re-activate it).
 	conductorDown atomic.Bool
 
-	approver *hitl.Approver
-
 	// lastReloadHash / lastReloadAt dedup fsnotify + SIGHUP stacking
 	// inside Reload. Two stacked Changes() events with the same hash
 	// within 2s skip silently; a single no-op SIGHUP still logs.
@@ -259,6 +270,7 @@ type Server struct {
 	// pointer publication; the server-level gates also depend on s.stateMu-backed
 	// mirrors such as mcpToolExtraPoison.
 	reloadMu             sync.Mutex
+	shuttingDown         atomic.Bool         // set under reloadMu on shutdown so reloads never race teardown
 	reloadOutcome        proxy.ReloadOutcome // guarded by reloadMu
 	reloadDurablePending bool                // Conductor owns final success until durable activation
 
@@ -397,10 +409,14 @@ func NewServer(opts ServerOpts) (*Server, error) {
 
 	s := &Server{
 		opts:                      opts,
+		startupRequireReceipts:    cfg.FlightRecorder.RequireReceipts,
 		hasMCPListen:              hasMCPListen,
 		containmentManaged:        containmentManagedRuntime(),
 		containmentMetricsDenyLog: rate.NewLimiter(rate.Every(time.Second), 5),
 		scannerConstructor:        scanner.New,
+	}
+	if cfg.MCPDoor.Enabled {
+		return nil, errors.New("mcp_door requires pipelock mcp proxy --listen; run does not support door mode")
 	}
 	s.mcpListenerBearerToken = mcpAuthToken
 	if cfg.EvidenceProvenance.CommitmentKeyringPath != "" {
@@ -476,6 +492,8 @@ func NewServer(opts ServerOpts) (*Server, error) {
 		return nil, fmt.Errorf("create scanner: %w", err)
 	}
 	s.scanner = sc
+	s.detectorStartupConfig = cfg.Clone()
+	s.detectorLocalConfig = s.detectorStartupConfig
 	// License gate for the follower-side Conductor runtime. When
 	// conductor.enabled is true the operator has explicitly opted into
 	// central governance (remote kill, audit ingest, policy distribution);
@@ -538,12 +556,6 @@ func NewServer(opts ServerOpts) (*Server, error) {
 	}
 
 	var proxyOpts []proxy.Option
-	s.hasApprover = needsHITLApprover(cfg)
-	if s.hasApprover {
-		approver := newRuntimeApprover(cfg)
-		s.approver = approver
-		proxyOpts = append(proxyOpts, proxy.WithApprover(approver))
-	}
 	proxyOpts = append(proxyOpts, proxy.WithKillSwitch(ks))
 
 	s.apiOnSeparatePort = cfg.KillSwitch.APIListen != ""
@@ -577,6 +589,15 @@ func NewServer(opts ServerOpts) (*Server, error) {
 	// separate code path (capture.Writer above). This path wires the
 	// YAML-config-driven recorder into the proxy so enforcement decisions
 	// are hash-chained to disk.
+	useV3 := false
+	if !cfg.FlightRecorder.Enabled || strings.TrimSpace(cfg.FlightRecorder.Dir) == "" {
+		var err error
+		useV3, err = receiptV3Selected(cfg)
+		if err != nil {
+			s.cleanup()
+			return nil, err
+		}
+	}
 	var recPrivKey ed25519.PrivateKey
 	if cfg.FlightRecorder.Enabled && cfg.FlightRecorder.Dir != "" {
 		recCfg := recorder.Config{
@@ -602,15 +623,26 @@ func NewServer(opts ServerOpts) (*Server, error) {
 			recPrivKey = k
 		}
 
-		rec, recErr := recorder.NewWithScanner(recCfg, sc, recPrivKey)
+		rec, recV3, recErr := openRuntimeRecorder(cfg, recCfg, sc, recPrivKey)
 		if recErr != nil {
 			s.cleanup()
-			return nil, fmt.Errorf("creating flight recorder: %w", recErr)
+			return nil, recErr
 		}
-		runFlightRecorderExpiryOnce(rec, opts.Stderr, opts.expiry())
+		useV3 = recV3
+		startupExpire := opts.expireForTesting
+		if startupExpire == nil {
+			startupExpire = defaultStartupExpire
+		}
+		runFlightRecorderExpiryOnce(rec, opts.Stderr, startupExpire)
 		s.recorder = rec
 		var runSession string
-		if cfg.FlightRecorder.ReceiptChainCount() == 1 {
+		if !useV3 && cfg.FlightRecorder.ReceiptChainCount() == 1 {
+			if len(recPrivKey) != 0 {
+				if err := verifyPredecessorAEL(rec, startupVerification, opts.Stderr); err != nil {
+					s.cleanup()
+					return nil, err
+				}
+			}
 			var sessErr error
 			runSession, sessErr = acquireRunSession(rec)
 			if sessErr != nil {
@@ -630,23 +662,47 @@ func NewServer(opts ServerOpts) (*Server, error) {
 			return nil, fmt.Errorf("loading posture binding: %w", bindErr)
 		}
 
-		if cfg.FlightRecorder.ReceiptChainCount() > 1 {
+		if useV3 {
+			openCtx := startupVerification.Context
+			if openCtx == nil {
+				openCtx = context.Background()
+			}
+			openReceipt := opts.openReceiptV3ForTesting
+			if openReceipt == nil {
+				openReceipt = openRuntimeReceiptV3
+			}
+			logger := s.logger
+			writer, openErr := openReceipt(openCtx, cfg, recPrivKey, rec, postureResult,
+				runtimeReceiptStreamOptions{
+					surfaces:           serverReceiptSurfaces(cfg, hasMCPListen, opts.ReverseProxy),
+					onFatalError:       s.receiptGroupFailureHandler(logger),
+					onDelayedSyncError: func(err error) { logDelayedReceiptSync(logger, err) },
+				})
+			if openErr != nil {
+				s.cleanup()
+				return nil, fmt.Errorf("open v3 receipt writer: %w", openErr)
+			}
+			s.receiptWriter = writer
+			proxyOpts = append(proxyOpts, proxy.WithV3ReceiptWriter(writer))
+			_, _ = fmt.Fprintln(opts.Stderr, "  Receipts: v3 stream opened")
+		} else if cfg.FlightRecorder.ReceiptChainCount() > 1 {
 			if len(recPrivKey) == 0 {
 				s.cleanup()
 				return nil, errors.New("multiple receipt chains require a signing key")
 			}
 			shards, groupOpts, groupErr := buildServerReceiptShardGroup(receipt.EmitterConfig{
 				StartupVerification: startupVerification,
+				NativeCapacity:      ael.NewCapacity(opts.nativeAELCapacityLimit),
 				Recorder:            rec, PrivKey: recPrivKey, ConfigHash: cfg.Hash(),
 				Principal: "local", Actor: "pipelock", Metrics: m,
 				PriorSignerKeys:     cfg.FlightRecorder.ReceiptGroupPriorSignerKeys,
 				PostureBinding:      postureResult.Binding,
 				PostureAvailability: string(postureResult.Availability),
 				HeartbeatSeconds:    cfg.FlightRecorder.HeartbeatIntervalSecondsForReceipt(),
-			}, cfg.FlightRecorder.ReceiptChainCount(), cfg.FlightRecorder.SigningKeyPath, false, s.failRequiredReceiptGroup)
+			}, cfg.FlightRecorder.ReceiptChainCount(), cfg.FlightRecorder.SigningKeyPath, false, s.receiptGroupFailureHandler(s.logger))
 			if groupErr != nil {
 				s.cleanup()
-				return nil, fmt.Errorf("opening receipt shard group: %w", groupErr)
+				return nil, fmt.Errorf("opening receipt shard group: %w", withNativePredecessorRestartHint(groupErr))
 			}
 			s.receiptShardSet = shards
 			s.receiptEmitter = shards.ProcessEmitter()
@@ -665,6 +721,7 @@ func NewServer(opts ServerOpts) (*Server, error) {
 			// effective policy should produce identical envelope ph
 			// regardless of YAML formatting.
 			s.receiptEmitter = receipt.NewEmitter(receipt.EmitterConfig{
+				NativeCapacity:      ael.NewCapacity(opts.nativeAELCapacityLimit),
 				Recorder:            rec,
 				PrivKey:             recPrivKey,
 				ConfigHash:          cfg.Hash(),
@@ -726,7 +783,7 @@ func NewServer(opts ServerOpts) (*Server, error) {
 		}
 
 		_, _ = fmt.Fprintf(opts.Stderr, "  Recorder: %s (flight recorder enabled)\n", cfg.FlightRecorder.Dir)
-		printFlightRecorderEvidenceWarning(opts.Stderr, cfg.FlightRecorder.Dir, cfg.FlightRecorder.RetentionDays)
+		printFlightRecorderEvidenceWarning(opts.Stderr, rec.Dir(), cfg.FlightRecorder.RetentionDays)
 	} else if cfg.FlightRecorder.Enabled {
 		// Flight recorder is on by default, but no dir is configured, so no
 		// recorder is built and no receipts are written. Surface this once so an
@@ -745,9 +802,104 @@ func NewServer(opts ServerOpts) (*Server, error) {
 	// instead of as an all-403 outage at runtime. (Restart-only recorder
 	// fields are preserved across reload, so a live emitter built here stays
 	// live; this check intentionally lives at build time, not in Validate.)
-	if cfg.FlightRecorder.RequireReceipts && !receiptEmitterReady(s.receiptEmitter) {
+	if cfg.FlightRecorder.RequireReceipts && useV3 && s.receiptWriter == nil {
+		s.cleanup()
+		return nil, errors.New("flight_recorder.require_receipts is enabled but no v3 receipt writer is active")
+	}
+	if cfg.FlightRecorder.RequireReceipts && !useV3 && !receiptEmitterReady(s.receiptEmitter) {
 		s.cleanup()
 		return nil, fmt.Errorf("flight_recorder.require_receipts is enabled but no healthy signed receipt emitter is active: set flight_recorder.enabled, flight_recorder.dir, and flight_recorder.signing_key_path (run 'pipelock init'), fix any receipt-chain resume error, or disable require_receipts")
+	}
+	// V3 owns its directory exclusively. The reverse evidence adapter emits
+	// EvidenceReceipt v2 and cannot share or extend a v3 stream.
+	activeRecDir := ""
+	if s.recorder != nil {
+		activeRecDir = s.recorder.Dir()
+	}
+	var egressMgr *egressEvidenceManager
+	var egressErr error
+	if !useV3 {
+		egressMgr, egressErr = newEgressEvidenceManager(cfg, recPrivKey, sc, m, activeRecDir)
+	}
+	if egressErr != nil {
+		if cfg.FlightRecorder.RequireReceipts {
+			s.cleanup()
+			return nil, fmt.Errorf("initializing reverse-proxy egress evidence writer: %w", egressErr)
+		}
+		_, _ = fmt.Fprintf(opts.Stderr, "WARNING: reverse-proxy egress evidence unavailable (best-effort): %v\n", egressErr)
+	}
+	s.egressEvidence = egressMgr
+	if egressMgr != nil {
+		egressMgr.faultW = opts.Stderr
+	}
+	if s.egressEvidence != nil {
+		m.SetEgressEvidenceStatsFunc(s.egressEvidence.Stats)
+		m.SetEgressEvidenceScopeStatsFunc(proxy.ReverseProxyEgressScope, s.egressEvidence.Stats)
+	} else if cfg.ReverseProxy.Enabled {
+		unverifiedReverse := func() (metrics.EgressEvidenceStats, bool) {
+			return metrics.EgressEvidenceStats{
+				Scope:      proxy.ReverseProxyEgressScope,
+				CurrentRun: unrecordedEgressRun(egressErr != nil),
+			}, true
+		}
+		m.SetEgressEvidenceStatsFunc(unverifiedReverse)
+		m.SetEgressEvidenceScopeStatsFunc(proxy.ReverseProxyEgressScope, unverifiedReverse)
+	}
+	var wsEgressMgr *egressEvidenceManager
+	var wsEgressErr error
+	if !useV3 {
+		wsEgressMgr, wsEgressErr = newWebSocketEgressEvidenceManager(cfg, recPrivKey, sc, m, activeRecDir)
+	}
+	if wsEgressErr != nil {
+		if cfg.FlightRecorder.RequireReceipts {
+			s.cleanup()
+			return nil, fmt.Errorf("initializing websocket egress evidence writer: %w", wsEgressErr)
+		}
+		_, _ = fmt.Fprintf(opts.Stderr, "WARNING: websocket egress evidence unavailable (best-effort): %v\n", wsEgressErr)
+	}
+	s.wsEgressEvidence = wsEgressMgr
+	if wsEgressMgr != nil {
+		wsEgressMgr.faultW = opts.Stderr
+	}
+	if s.wsEgressEvidence != nil {
+		m.SetEgressEvidenceScopeStatsFunc(proxy.WebSocketEgressScope, s.wsEgressEvidence.Stats)
+	} else if cfg.WebSocketProxy.Enabled {
+		m.SetEgressEvidenceScopeStatsFunc(proxy.WebSocketEgressScope, func() (metrics.EgressEvidenceStats, bool) {
+			return metrics.EgressEvidenceStats{
+				Scope:      proxy.WebSocketEgressScope,
+				CurrentRun: unrecordedEgressRun(wsEgressErr != nil),
+			}, true
+		})
+	}
+	var httpEgressMgr *egressEvidenceManager
+	var httpEgressErr error
+	if !useV3 {
+		httpEgressMgr, httpEgressErr = newHTTPProxyEgressEvidenceManager(cfg, recPrivKey, sc, m, activeRecDir)
+	}
+	if httpEgressErr != nil {
+		if cfg.FlightRecorder.RequireReceipts {
+			s.cleanup()
+			return nil, fmt.Errorf("initializing http proxy egress evidence writer: %w", httpEgressErr)
+		}
+		_, _ = fmt.Fprintf(opts.Stderr, "WARNING: http proxy egress evidence unavailable (best-effort): %v\n", httpEgressErr)
+	}
+	s.httpEgressEvidence = httpEgressMgr
+	if httpEgressMgr != nil {
+		httpEgressMgr.faultW = opts.Stderr
+	}
+	if s.httpEgressEvidence != nil {
+		m.SetEgressEvidenceScopeStatsFunc(proxy.HTTPProxyEgressScope, s.httpEgressEvidence.Stats)
+	} else if cfg.FlightRecorder.Enabled && strings.TrimSpace(cfg.FlightRecorder.Dir) != "" {
+		// Fetch is always served, so a configured recorder that cannot sign
+		// HTTP evidence (missing key, v3 receipt mode, or a best-effort open
+		// failure) is an operator-visible gap rather than an absent surface.
+		// The default recorder has no directory and stays out of /stats.
+		m.SetEgressEvidenceScopeStatsFunc(proxy.HTTPProxyEgressScope, func() (metrics.EgressEvidenceStats, bool) {
+			return metrics.EgressEvidenceStats{
+				Scope:      proxy.HTTPProxyEgressScope,
+				CurrentRun: unrecordedEgressRun(httpEgressErr != nil),
+			}, true
+		})
 	}
 	if err := s.initConductorProducer(cfg, m, recPrivKey, opts.Stderr); err != nil {
 		s.cleanup()
@@ -768,12 +920,28 @@ func NewServer(opts ServerOpts) (*Server, error) {
 		_, _ = fmt.Fprintf(opts.Stderr, "  Envelope: enabled (mediation envelopes injected)\n")
 	}
 
+	proxyOpts = append(proxyOpts, proxy.WithShutdownGrace(opts.listenerShutdownTimeout))
 	p, pErr := proxy.New(cfg, logger, sc, m, proxyOpts...)
 	if pErr != nil {
 		s.cleanup()
 		return nil, fmt.Errorf("creating proxy: %w", pErr)
 	}
 	s.proxy = p
+	if s.receiptWriter == nil && cfg.WebSocketProxy.Enabled {
+		p.SetWSEgressEvidenceRun(s.wsEgressEvidence.RunPtr())
+		if s.wsEgressEvidence != nil {
+			p.SetWSEgressEvidenceRotate(s.wsEgressEvidence.RotateOnCapacity)
+		}
+	}
+	if s.receiptWriter == nil {
+		// Attach even without a manager: a nil run under a best-effort policy
+		// leaves HTTP traffic untouched, and reload refuses to require receipts
+		// until a restart opens a writer.
+		p.SetHTTPEgressEvidenceRun(s.httpEgressEvidence.RunPtr())
+		if s.httpEgressEvidence != nil {
+			p.SetHTTPEgressEvidenceRotate(s.httpEgressEvidence.RotateOnCapacity)
+		}
+	}
 	s.initReloadIdentity()
 	if api := p.SessionAPI(); api != nil {
 		api.SetConfigControl(s.ReloadStatus, s.ReloadFile)
@@ -827,17 +995,31 @@ func (s *Server) Shutdown(_ context.Context) error {
 	return nil
 }
 
+// receiptGroupFailureHandler binds the audit logger when the receipt writer
+// is opened. Its callbacks can run asynchronously while cleanup clears
+// s.logger, so they never read the field.
+func (s *Server) receiptGroupFailureHandler(logger *audit.Logger) func(error) {
+	return func(err error) { s.failRequiredReceiptGroupWith(logger, err) }
+}
+
 func (s *Server) failRequiredReceiptGroup(err error) {
+	s.failRequiredReceiptGroupWith(s.logger, err)
+}
+
+func (s *Server) failRequiredReceiptGroupWith(logger *audit.Logger, err error) {
 	if err == nil {
 		return
 	}
-	live := s.currentConfig()
-	if live == nil || !live.FlightRecorder.RequireReceipts {
+	required := s.startupRequireReceipts
+	if live := s.currentConfig(); live != nil {
+		required = live.FlightRecorder.RequireReceipts
+	}
+	if !required {
 		return
 	}
 	if s.receiptGroupFailure.CompareAndSwap(nil, &err) {
-		if s.logger != nil {
-			s.logger.LogError(audit.NewMethodLogContext("RECEIPT"), fmt.Errorf("required receipt group failed: %w", err))
+		if logger != nil {
+			logger.LogError(audit.NewMethodLogContext("RECEIPT"), fmt.Errorf("required receipt group failed: %w", err))
 		}
 	}
 	_ = s.Shutdown(context.Background())
@@ -845,18 +1027,12 @@ func (s *Server) failRequiredReceiptGroup(err error) {
 
 func (s *Server) requiredReceiptGroupError() error {
 	if failure := s.receiptGroupFailure.Load(); failure != nil {
+		if s.receiptWriter != nil {
+			return fmt.Errorf("flight_recorder.require_receipts is enabled but receipt stream recovery failed: %w", *failure)
+		}
 		return fmt.Errorf("flight_recorder.require_receipts is enabled but receipt group emission failed: %w", *failure)
 	}
 	return nil
-}
-
-// expiry returns the retention pass to run: the test override when set,
-// otherwise the real one.
-func (o ServerOpts) expiry() expireFunc {
-	if o.expireForTesting != nil {
-		return o.expireForTesting
-	}
-	return defaultExpire
 }
 
 // receiptResumeFailureNotice is the startup message for a receipt chain that

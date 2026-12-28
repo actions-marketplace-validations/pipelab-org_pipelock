@@ -4,8 +4,12 @@
 package scanner
 
 import (
+	"context"
 	"crypto/sha256"
+	"hash"
+	"hash/maphash"
 	"reflect"
+	"sync"
 
 	"github.com/luckyPipewrench/pipelock/internal/normalize"
 )
@@ -35,12 +39,23 @@ type assembledPayload struct {
 }
 
 type assembledDecodeRecipe struct {
-	source     *assembledPayload
-	includeURL bool
-	minPrefix  int
-	inbound    bool
-	current    []decodedResult // borrowed while draining or held as the scan's one replayed decode
-	cache      *assembledRecipeCache
+	source            *assembledPayload
+	compressionSource *compressionSourceRef
+	ctx               context.Context
+	includeURL        bool
+	minPrefix         int
+	inbound           bool
+	knownCredit       int
+	current           []decodedResult // borrowed while draining or held as the scan's one replayed decode
+	cache             *assembledRecipeCache
+}
+
+// replay uses the same transferred slots and compression source as the recorded
+// decode. Without them, a resumed or boundary-checked view's ordinal can drift
+// even though the original scan finished.
+func (r *assembledDecodeRecipe) replay(source string) []decodedResult {
+	views, _ := decodeEncodingsForScan(source, r.includeURL, r.minPrefix, decodeBudgetMode{ctx: r.ctx, compressionSource: r.compressionSource, inbound: r.inbound, reportWorkLimits: r.inbound, knownCredit: r.knownCredit}, nil)
+	return views
 }
 
 // assembledRecipeCache holds the decoded views of at most one recipe and
@@ -112,6 +127,7 @@ type assembledPayloadOperation uint8
 const (
 	assembledPayloadLiteral assembledPayloadOperation = iota
 	assembledPayloadNormalize
+	assembledPayloadCardNormalize
 	assembledPayloadHTML
 	assembledPayloadWhitespace
 	assembledPayloadSegment
@@ -125,12 +141,37 @@ type assembledPayloadKey struct {
 	size int
 }
 
-func assembledPayloadFingerprint(text string) assembledPayloadKey {
-	hash := uint64(14695981039346656037)
-	for i := range len(text) {
-		hash = (hash ^ uint64(text[i])) * 1099511628211
+type pooledStringHash struct {
+	hasher hash.Hash
+	block  [sha256.BlockSize]byte
+	sum    [sha256.Size]byte
+}
+
+var sha256StringPool = sync.Pool{New: func() any { return &pooledStringHash{hasher: sha256.New()} }}
+
+// sum256String is sha256.Sum256 of text without copying the string into a
+// backing slice. Replay and inspection compare this digest to the one stored
+// when the payload was registered.
+func sum256String(text string) [sha256.Size]byte {
+	h := sha256StringPool.Get().(*pooledStringHash)
+	h.hasher.Reset()
+	for len(text) > 0 {
+		n := copy(h.block[:], text)
+		_, _ = h.hasher.Write(h.block[:n])
+		text = text[n:]
 	}
-	return assembledPayloadKey{hash, len(text)}
+	var digest [sha256.Size]byte
+	copy(digest[:], h.hasher.Sum(h.sum[:0]))
+	clear(h.block[:])
+	clear(h.sum[:])
+	sha256StringPool.Put(h)
+	return digest
+}
+
+var assembledPayloadHashSeed = maphash.MakeSeed()
+
+func assembledPayloadFingerprint(text string) assembledPayloadKey {
+	return assembledPayloadKey{maphash.String(assembledPayloadHashSeed, text), len(text)}
 }
 
 // inspectionText verifies the bytes at an inspection boundary. Recursive
@@ -138,7 +179,7 @@ func assembledPayloadFingerprint(text string) assembledPayloadKey {
 // segment's own registered digest verifies the bytes passed to matching.
 func (p *assembledPayload) inspectionText() (string, bool) {
 	text, ok := p.materialize()
-	if !ok || p.digestSet && sha256.Sum256([]byte(text)) != p.digest {
+	if !ok || p.digestSet && sum256String(text) != p.digest {
 		return "", false
 	}
 	return text, true
@@ -155,7 +196,7 @@ func (p *assembledPayload) materialize() (string, bool) {
 			if !ok {
 				return "", false
 			}
-			views, _ = decodeEncodingsBudgetMode(source, p.decode.includeURL, p.decode.minPrefix, p.decode.inbound)
+			views = p.decode.replay(source)
 			p.decode.hold(views)
 		}
 		if p.ordinal < 0 || p.ordinal >= len(views) {
@@ -187,6 +228,8 @@ func (p *assembledPayload) materialize() (string, bool) {
 
 func (p *assembledPayload) transform(source string) (string, bool) {
 	switch p.operation {
+	case assembledPayloadCardNormalize:
+		return normalize.ForCardText(source), true
 	case assembledPayloadNormalize:
 		return normalize.ForDLP(source), true
 	case assembledPayloadHTML:
@@ -218,7 +261,7 @@ func (m *decodingMemo) replayPayload(text string) *assembledPayload {
 	if len(candidates) == 0 {
 		return nil
 	}
-	digest := sha256.Sum256([]byte(text))
+	digest := sum256String(text)
 	for _, payload := range candidates {
 		if payload.digest == digest {
 			return payload
@@ -243,7 +286,77 @@ func (m *decodingMemo) payloadSource(text string) *assembledPayload {
 // the bounded entry count prevents them growing per distinct decoded view.
 var assembledReplayMetadataBytes = int(reflect.TypeFor[assembledPayload]().Size()*2 + reflect.TypeFor[assembledDecodeRecipe]().Size() + reflect.TypeFor[assembledPayloadKey]().Size() + reflect.TypeFor[[]*assembledPayload]().Size() + reflect.TypeFor[*assembledPayload]().Size())
 
+// assembledOrigins holds what a later transform needs from descriptors that a
+// trim dropped: whether those bytes came from text or from a decoder.
+//
+// A text origin is only a fingerprint. A collision can only mark another view
+// as text, which inspects it with more patterns, never fewer. A decoder origin
+// narrows inspection, so it matches the SHA-256 of the exact bytes.
+type assembledOrigins struct {
+	text    map[uint64]struct{}
+	decoder map[assembledPayloadKey][sha256.Size]byte
+}
+
+// Go map overhead stays outside the charge, as it does for descriptors.
+var (
+	assembledTextOriginBytes    = int(reflect.TypeFor[uint64]().Size())
+	assembledDecoderOriginBytes = int(reflect.TypeFor[assembledPayloadKey]().Size()) + sha256.Size
+)
+
+func (o *assembledOrigins) bytes() int {
+	return len(o.text)*assembledTextOriginBytes + len(o.decoder)*assembledDecoderOriginBytes
+}
+
+func (o *assembledOrigins) remember(key assembledPayloadKey, p *assembledPayload) {
+	if p.kind.textual() {
+		if o.text == nil {
+			o.text = make(map[uint64]struct{})
+		}
+		o.text[key.hash] = struct{}{}
+		return
+	}
+	// On a fingerprint collision the first record stays. The other view then
+	// has no recorded origin, which counts as text.
+	if _, taken := o.decoder[key]; taken {
+		return
+	}
+	if o.decoder == nil {
+		o.decoder = make(map[assembledPayloadKey][sha256.Size]byte)
+	}
+	o.decoder[key] = p.digest
+}
+
+func (o *assembledOrigins) lookup(text string) (assembledViewKind, bool) {
+	if len(o.text) == 0 && len(o.decoder) == 0 {
+		return 0, false
+	}
+	key := assembledPayloadFingerprint(text)
+	if _, ok := o.text[key.hash]; ok {
+		return assembledTextView, true
+	}
+	if digest, ok := o.decoder[key]; ok && digest == sum256String(text) {
+		return assembledDecoderView, true
+	}
+	return 0, false
+}
+
+// belowTerminal reports a view too short for any lane or nested admission
+// (see reassemblyObserveView). It is never inspected, so it needs no replay
+// descriptor or recorded origin. Without a recorded origin its derived views
+// count as text, which admits every pattern. Keyword proximity reads ancestry
+// through short views, so plans with keywords keep all of them.
+func (m *decodingMemo) belowTerminal(text string) bool {
+	return m.reassemblyPlan != nil && !m.reassemblyPlan.keywords && len(text) < m.reassemblyPlan.assembled.nestedMinimum
+}
+
+func (m *decodingMemo) replayMetadataFull() bool {
+	return m.reassemblyReplayPayloadCount >= (maxDecodeTotalBytes-m.reassemblyOrigins.bytes())/assembledReplayMetadataBytes
+}
+
 func (m *decodingMemo) addReplayPayload(text string, payload *assembledPayload) *assembledPayload {
+	if m.belowTerminal(text) {
+		return nil
+	}
 	if _, ok := m.reassemblySeen[text]; ok {
 		return nil
 	}
@@ -253,10 +366,10 @@ func (m *decodingMemo) addReplayPayload(text string, payload *assembledPayload) 
 	// Replay descriptors are scan metadata, not another unbounded cache.
 	// The existing decode byte limit bounds descriptors and their recipes.
 	// Reaching it must retain the ordinary directional incomplete policy.
-	if !m.reassemblyIncomplete && m.reassemblyReplayPayloadCount >= maxDecodeTotalBytes/assembledReplayMetadataBytes {
+	if !m.reassemblyIncomplete && m.replayMetadataFull() {
 		m.trimReplayPayloads(payload)
 	}
-	if m.reassemblyIncomplete || m.reassemblyReplayPayloadCount >= maxDecodeTotalBytes/assembledReplayMetadataBytes {
+	if m.reassemblyIncomplete || m.replayMetadataFull() {
 		m.markIncomplete()
 		m.reassemblyIncomplete = true
 		return nil
@@ -270,14 +383,14 @@ func (m *decodingMemo) addReplayPayload(text string, payload *assembledPayload) 
 	// Lookups switch to the descriptor once it exists. Carry over ancestry
 	// already recorded for these bytes so a later decoder label cannot
 	// replace an established textual kind or text root.
-	if kind, known := m.reassemblyViewKinds[text]; known && (!payload.known || kind < payload.kind) {
+	if kind, known := m.recordedKind(text); known && (!payload.known || kind < payload.kind) {
 		payload.kind, payload.known = kind, true
 	}
 	if m.reassemblyTextRoots[text] {
 		payload.textRoot = true
 	}
 	payload.pending = -1
-	payload.digest = sha256.Sum256([]byte(text))
+	payload.digest = sum256String(text)
 	payload.digestSet = true
 	key := assembledPayloadFingerprint(text)
 	m.reassemblyReplayPayloads[key] = append(m.reassemblyReplayPayloads[key], payload)
@@ -382,12 +495,15 @@ func (m *decodingMemo) trimReplayPayloads(incoming *assembledPayload) {
 			visit(incoming.decode.source)
 		}
 	}
+	// Without keywords an origin is one fact, so an otherwise unused descriptor
+	// leaves only that fact behind. Binary data yields tens of thousands.
+	compact := m.reassemblyPlan != nil && !m.reassemblyPlan.keywords
 	for _, bucket := range m.reassemblyReplayPayloads {
 		for _, p := range bucket {
 			// A caller-owned borrow needs its descriptor until observation
 			// ends. Known origin state can also be needed by a later transform,
 			// even when these bytes have no terminal admission of their own.
-			if p.current != "" || p.known {
+			if p.current != "" || p.known && !compact {
 				visit(p)
 			}
 		}
@@ -397,6 +513,8 @@ func (m *decodingMemo) trimReplayPayloads(incoming *assembledPayload) {
 		for _, p := range bucket {
 			if live[p] {
 				kept = append(kept, p)
+			} else if p.known {
+				m.reassemblyOrigins.remember(key, p)
 			}
 		}
 		clear(bucket[len(kept):])
@@ -429,9 +547,12 @@ func (m *decodingMemo) observeDecodedRecipe(key decodingMemoKey, views []decoded
 		m.reassemblyObserveDecoded(key.text, views)
 		return
 	}
-	recipe := &assembledDecodeRecipe{source: m.payloadSource(key.text), includeURL: key.includeURL, minPrefix: key.minPrefix, inbound: key.inbound, cache: m.recipeCache()}
+	recipe := &assembledDecodeRecipe{source: m.payloadSource(key.text), compressionSource: key.compressionSource, ctx: m.scanCtx, includeURL: key.includeURL, minPrefix: key.minPrefix, inbound: key.inbound, knownCredit: key.knownCredit, cache: m.recipeCache()}
 	var borrowed []*assembledPayload
 	for ordinal, view := range views {
+		if m.stopRequested() {
+			break
+		}
 		if existing := m.replayPayload(view.text); existing != nil {
 			if existing.current == "" {
 				existing.current = view.text
@@ -485,10 +606,13 @@ func (m *decodingMemo) reservePayloadBytes(cost int) bool {
 		defer m.shared.mu.Unlock()
 		owner = &m.shared.store
 	}
-	if cost > maxDecodeTotalBytes-owner.retainedBytes {
+	if cost > owner.generalRetentionRemaining() {
 		return false
 	}
 	owner.retainedBytes += cost
+	if m.shared != nil && m.shared.streamScoped {
+		m.shared.ephemeralPayloadBytes += cost
+	}
 	return true
 }
 
@@ -535,7 +659,18 @@ func (m *decodingMemo) viewKind(text string) (assembledViewKind, bool) {
 	if payload := m.replayPayload(text); payload != nil {
 		return payload.kind, payload.known
 	}
+	return m.recordedKind(text)
+}
+
+// recordedKind is the origin of a view that has no replay descriptor.
+func (m *decodingMemo) recordedKind(text string) (assembledViewKind, bool) {
 	kind, known := m.reassemblyViewKinds[text]
+	if known && kind.textual() {
+		return kind, true
+	}
+	if origin, ok := m.reassemblyOrigins.lookup(text); ok {
+		return origin, true
+	}
 	return kind, known
 }
 

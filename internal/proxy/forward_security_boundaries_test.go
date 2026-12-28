@@ -16,8 +16,10 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
+	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
 
 type forwardBoundaryRoundTripper func(*http.Request) (*http.Response, error)
@@ -43,7 +45,7 @@ func (r *forwardBoundaryReadCloser) Close() error {
 func newForwardBoundaryProxy(t *testing.T, cfgMod func(*config.Config), rt http.RoundTripper) *Proxy {
 	t.Helper()
 
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	cfg.APIAllowlist = nil
 	cfg.ForwardProxy.Enabled = true
@@ -197,7 +199,7 @@ func TestForwardSecurityBoundary_CancellationReachesOutboundTransport(t *testing
 
 	select {
 	case <-entered:
-	case <-time.After(2 * time.Second):
+	case <-time.After(testwait.Deadline(2 * time.Second)):
 		t.Fatal("outbound transport was not entered")
 	}
 	cancel()
@@ -207,16 +209,18 @@ func TestForwardSecurityBoundary_CancellationReachesOutboundTransport(t *testing
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("outbound context error = %v, want context.Canceled", err)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(testwait.Deadline(2 * time.Second)):
 		t.Fatal("outbound transport did not observe request cancellation")
 	}
 	select {
 	case <-handlerDone:
-	case <-time.After(2 * time.Second):
+	case <-time.After(testwait.Deadline(2 * time.Second)):
 		t.Fatal("forward handler did not return after request cancellation")
 	}
-	if rec.Code != http.StatusBadGateway {
-		t.Fatalf("status = %d, want 502 after canceled outbound request; body=%q", rec.Code, rec.Body.String())
+	// A plain client cancellation is reported as a cancellation, not an
+	// upstream failure.
+	if rec.Code != http.StatusServiceUnavailable || strings.TrimSpace(rec.Body.String()) != clientCanceledStatusText {
+		t.Fatalf("status = %d body=%q, want 503 %q after canceled outbound request", rec.Code, rec.Body.String(), clientCanceledStatusText)
 	}
 }
 

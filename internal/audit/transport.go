@@ -19,7 +19,7 @@ func (l *Logger) LogTunnelOpen(ctx LogContext) {
 		optStr("client_ip", ctx.clientIP).
 		optStr("request_id", ctx.requestID).
 		correlationField(ctx.correlation).
-		agentField(ctx.agent, ctx.agentAuth)
+		agentContext(l, ctx)
 	e.msg("tunnel opened")
 
 	if l.emitter != nil {
@@ -37,7 +37,7 @@ func (l *Logger) LogTunnelClose(ctx LogContext, totalBytes int64, duration time.
 		optStr("client_ip", ctx.clientIP).
 		optStr("request_id", ctx.requestID).
 		correlationField(ctx.correlation).
-		agentField(ctx.agent, ctx.agentAuth).
+		agentContext(l, ctx).
 		int64Field("total_bytes", totalBytes).
 		durMS(duration)
 	e.msg("tunnel closed")
@@ -50,10 +50,13 @@ func (l *Logger) LogTunnelClose(ctx LogContext, totalBytes int64, duration time.
 // InterceptTiming describes where one TLS-intercepted request spent its time.
 // Upstream is zero when the request never reached the destination.
 type InterceptTiming struct {
-	StatusCode      int
-	SizeBytes       int64
-	Duration        time.Duration
-	Upstream        time.Duration
+	StatusCode int
+	SizeBytes  int64
+	Duration   time.Duration
+	Upstream   time.Duration
+	// RequestBody includes reading, parsing and inspecting the request body.
+	// Nil omits the measurement.
+	RequestBody     *time.Duration
 	ReachedUpstream bool
 	RequestCanceled bool
 }
@@ -77,12 +80,15 @@ func (l *Logger) LogInterceptHTTP(ctx LogContext, t InterceptTiming) {
 		optStr("client_ip", ctx.clientIP).
 		optStr("request_id", ctx.requestID).
 		correlationField(ctx.correlation).
-		agentField(ctx.agent, ctx.agentAuth).
+		agentContext(l, ctx).
 		intField("status_code", t.StatusCode).
 		int64Field("size_bytes", t.SizeBytes).
 		durMS(t.Duration)
 	if t.ReachedUpstream {
 		e.upstreamMS(t.Upstream)
+	}
+	if t.RequestBody != nil {
+		e.int64Field("request_body_ms", t.RequestBody.Milliseconds())
 	}
 	e.boolField("request_canceled", t.RequestCanceled)
 	e.msg("intercepted request")
@@ -94,7 +100,7 @@ func (l *Logger) LogInterceptHTTP(ctx LogContext, t InterceptTiming) {
 
 // LogForwardHTTP logs a forward proxy HTTP request (absolute-URI).
 // URL and target fields retain only the destination, never request content.
-func (l *Logger) LogForwardHTTP(ctx LogContext, statusCode, sizeBytes int, duration time.Duration) {
+func (l *Logger) LogForwardHTTP(ctx LogContext, statusCode int, sizeBytes int64, duration time.Duration) {
 	if !l.includeAllowed {
 		return
 	}
@@ -106,9 +112,9 @@ func (l *Logger) LogForwardHTTP(ctx LogContext, statusCode, sizeBytes int, durat
 		optStr("client_ip", ctx.clientIP).
 		optStr("request_id", ctx.requestID).
 		correlationField(ctx.correlation).
-		agentField(ctx.agent, ctx.agentAuth).
+		agentContext(l, ctx).
 		intField("status_code", statusCode).
-		intField("size_bytes", sizeBytes).
+		int64Field("size_bytes", sizeBytes).
 		durMS(duration)
 	e.msg("forward proxy request")
 
@@ -121,7 +127,7 @@ func (l *Logger) LogForwardHTTP(ctx LogContext, statusCode, sizeBytes int, durat
 // may be refused or returned to a forward client without being dispatched.
 // Both URLs retain only the destination because admission has not checked them.
 func (l *Logger) LogRedirect(originalURL, redirectURL, clientIP, requestID, agent string, hop int) {
-	e := newLogEntry(l.zl.Info(), EventRedirect).
+	e := newLogEntry(localAttribution(l.zl.Info(), l.attribution), EventRedirect).
 		str("original_url", dropURLContentSegments(originalURL, false)).
 		str("redirect_url", dropURLContentSegments(redirectURL, false)).
 		str("client_ip", clientIP).

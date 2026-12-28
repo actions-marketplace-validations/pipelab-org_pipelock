@@ -9,6 +9,7 @@ package dashboard
 import (
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -21,7 +22,8 @@ const (
 	ExemptionStateInert       = diag.ConfigSemanticKindInert
 	ExemptionStateMisdirected = diag.ConfigSemanticKindMisdirected
 
-	notTracked = "not tracked"
+	notTracked          = "not tracked"
+	taintPredicateEmpty = "none (fail-closed)"
 )
 
 // ExemptionInventory is the read-only dashboard view over configured
@@ -262,9 +264,19 @@ func enumerateExemptionEntries(cfg *config.Config) []ExemptionEntry {
 		if scope == "" {
 			scope = override.SourceMatch
 		}
+		afterHostile := ""
+		if override.AfterHostile {
+			// This entry also clears the hostile task check, so show it.
+			afterHostile = "true"
+		}
 		entries = append(entries, newExemptionEntry("Taint trust", "taint.trust_overrides", scope, scope,
 			attrIfSet("source_match", override.SourceMatch),
 			attrIfSet("action_match", override.ActionMatch),
+			attrIfSet("after_hostile", afterHostile),
+			attrIfSet("graphql.operation_types", formatTaintOverrideGraphQL(override.GraphQL)),
+			attrIfSet("json_fields", formatTaintOverrideFields(override.JSONFields, false)),
+			attrIfSet("form_fields", formatTaintOverrideFields(override.FormFields, true)),
+			attrIfSet("expires_at", formatTaintOverrideExpiresAt(override.ExpiresAt)),
 			attrIfSet("reason", override.Reason),
 		))
 	}
@@ -347,6 +359,57 @@ func attr(name, value string) ExemptionAttribute {
 
 func attrIfSet(name, value string) ExemptionAttribute {
 	return ExemptionAttribute{Name: name, Value: strings.TrimSpace(value)}
+}
+
+func formatTaintOverrideGraphQL(gql *config.TaintTrustOverrideGraphQL) string {
+	if gql == nil {
+		return ""
+	}
+	ops := make([]string, 0, len(gql.OperationTypes))
+	for _, op := range gql.OperationTypes {
+		if trimmed := strings.TrimSpace(op); trimmed != "" {
+			ops = append(ops, strings.ToLower(trimmed))
+		}
+	}
+	if len(ops) == 0 {
+		return taintPredicateEmpty
+	}
+	sort.Strings(ops)
+	return strings.Join(ops, ", ")
+}
+
+func formatTaintOverrideFields(fields map[string][]string, quote bool) string {
+	if fields == nil {
+		return ""
+	}
+	if len(fields) == 0 {
+		return taintPredicateEmpty
+	}
+	keys := make([]string, 0, len(fields))
+	for k := range fields {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	parts := make([]string, 0, len(keys))
+	for _, k := range keys {
+		vals := append([]string(nil), fields[k]...)
+		sort.Strings(vals)
+		if quote {
+			k = strconv.Quote(k)
+			for i := range vals {
+				vals[i] = strconv.Quote(vals[i])
+			}
+		}
+		parts = append(parts, fmt.Sprintf("%s=[%s]", k, strings.Join(vals, ", ")))
+	}
+	return strings.Join(parts, "; ")
+}
+
+func formatTaintOverrideExpiresAt(expiresAt time.Time) string {
+	if expiresAt.IsZero() {
+		return ""
+	}
+	return expiresAt.UTC().Format(time.RFC3339)
 }
 
 func queryEntropyParamScope(entry config.QueryEntropyParamExclusion) string {

@@ -4,6 +4,7 @@
 package scanner
 
 import (
+	"net/http"
 	"net/url"
 	"strings"
 
@@ -36,20 +37,38 @@ func audienceAPIEndpointAllowed(candidate credentialAudienceCandidate, host, tar
 		}
 	}
 	under := func(prefix string) bool { return path == prefix || strings.HasPrefix(path, prefix+"/") }
+	// Method-bound routes also require HTTPS on its default port.
+	defaultHTTPS := u.Scheme == "https" && (u.Port() == "" || u.Port() == "443")
 	switch candidate.patternName {
 	case "Google OAuth Token":
 		// Root hosts, resource paths, and media-upload prefixes are published in:
 		// https://www.googleapis.com/discovery/v1/apis/gmail/v1/rest
 		// https://www.googleapis.com/discovery/v1/apis/drive/v3/rest
 		// https://www.googleapis.com/discovery/v1/apis/storage/v1/rest
+		// Google publishes these coding-client backend authorities; the client
+		// source publishes the v1internal RPC namespace and Clearcut /log.
+		// Source: https://docs.cloud.google.com/docs/security/compliance/deploy-antigravity-us-public-sector#disable_optional_apis
+		// Source: https://github.com/google-gemini/gemini-cli/blob/main/packages/core/src/code_assist/server.ts
+		// Source: https://github.com/google-gemini/gemini-cli/blob/main/packages/core/src/telemetry/clearcut-logger/clearcut-logger.ts
+		// Source: https://www.googleapis.com/discovery/v1/apis/oauth2/v2/rest
 		var prefix string
 		switch host {
 		case "gmail.googleapis.com":
 			prefix = "/gmail/v1"
 		case "www.googleapis.com":
+			if path == "/oauth2/v2/userinfo" || path == "/userinfo/v2/me" {
+				return true
+			}
 			prefix = "/drive/v3"
 		case "storage.googleapis.com":
 			prefix = "/storage/v1"
+		case "cloudcode-pa.googleapis.com", "daily-cloudcode-pa.googleapis.com":
+			method, found := strings.CutPrefix(path, "/v1internal:")
+			return found && method != "" && !strings.Contains(method, "/")
+		case "aicode.googleapis.com":
+			return path == "/v1alpha:fetchConfig"
+		case "play.googleapis.com":
+			return path == "/log"
 		default:
 			return false
 		}
@@ -64,7 +83,13 @@ func audienceAPIEndpointAllowed(candidate credentialAudienceCandidate, host, tar
 	case "GitHub Token", "GitHub Fine-Grained PAT":
 		// https://docs.github.com/en/rest/releases/assets (upload host, /repos).
 		// The REST and RubyGems hosts expose their APIs at the root.
-		return host != "uploads.github.com" || under("/repos")
+		if host != "uploads.github.com" || under("/repos") {
+			return true
+		}
+		// The GitHub CLI publishes issue and pull request attachment uploads as
+		// one POST to this exact path, with the token in Authorization:
+		// https://github.com/cli/cli/blob/v2.106.0/internal/attachments/client.go
+		return candidate.requestMethod == http.MethodPost && defaultHTTPS && path == "/user-attachments/assets"
 	case "Anthropic API Key":
 		// https://platform.claude.com/docs/en/api/overview (x-api-key, /v1).
 		// https://docs.claude.com/en/api/openai-sdk (OpenAI SDK Bearer, /v1).
@@ -131,6 +156,15 @@ func audienceAPIEndpointAllowed(candidate credentialAudienceCandidate, host, tar
 	case "Slack Token", "Slack App Token", "Slack Workflow Token":
 		// https://docs.slack.dev/apis/web-api/ (Authorization Bearer, /api).
 		// https://docs.slack.dev/ai/slack-mcp-server/ (Bearer, /mcp).
+		// https://docs.slack.dev/messaging/working-with-files/ documents
+		// HTTPS GET of Slack-hosted /files-pri/ URLs with a Bearer token.
+		if host == "files.slack.com" {
+			_, exactBearer := matchedBearerToken(candidate)
+			return candidate.patternName == "Slack Token" && candidate.requestMethod == http.MethodGet &&
+				surface == CredentialAudienceAuthorizationHeaderSurface && exactBearer &&
+				defaultHTTPS &&
+				strings.HasPrefix(path, "/files-pri/") && path != "/files-pri/"
+		}
 		if host == "mcp.slack.com" {
 			return path == "/mcp"
 		}
@@ -157,7 +191,12 @@ func audienceAPIEndpointAllowed(candidate credentialAudienceCandidate, host, tar
 		case "maps.googleapis.com":
 			return surface == credentialAudienceURLQuerySurface && under("/maps/api")
 		case "generativelanguage.googleapis.com":
-			return under("/v1") || under("/v1beta")
+			if under("/v1") || under("/v1beta") {
+				return true
+			}
+			// https://ai.google.dev/gemini-api/docs/files (media upload).
+			return candidate.requestMethod == http.MethodPost && defaultHTTPS &&
+				surface == credentialAudienceGoogleKeySurface && path == "/upload/v1beta/files"
 		case "language.googleapis.com":
 			return under("/v1")
 		case "translation.googleapis.com":

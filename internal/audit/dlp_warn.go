@@ -14,9 +14,12 @@ const (
 	EventDLPWarn EventType = eventcatalog.EventDLPWarn
 	// EventDLPCredentialAudienceAllow records the narrow compiled-in exception
 	// for a provider credential sent to its declared audience.
-	EventDLPCredentialAudienceAllow EventType = eventcatalog.EventDLPCredentialAudienceAllow // #nosec G101 -- audit event identifier, not credential material
-	EventDLPIssuerCookieAllow       EventType = eventcatalog.EventDLPIssuerCookieAllow       // #nosec G101 -- audit event identifier, not credential material
-	EventIssuerQueryAllow           EventType = eventcatalog.EventIssuerQueryAllow
+	EventDLPCredentialAudienceAllow    EventType = eventcatalog.EventDLPCredentialAudienceAllow // #nosec G101 -- audit event identifier, not credential material
+	EventDLPIssuerCookieAllow          EventType = eventcatalog.EventDLPIssuerCookieAllow       // #nosec G101 -- audit event identifier, not credential material
+	EventIssuerQueryAllow              EventType = eventcatalog.EventIssuerQueryAllow
+	EventIssuerQueryReplayAllow        EventType = eventcatalog.EventIssuerQueryReplayAllow
+	EventDLPIssuerJoinedViewAllow      EventType = eventcatalog.EventDLPIssuerJoinedViewAllow
+	EventDLPIssuerNumericCardJoinAllow EventType = eventcatalog.EventDLPIssuerNumericCardJoinAllow
 )
 
 // LogDLPWarn emits an audit event for a DLP pattern match in warn mode.
@@ -28,7 +31,16 @@ func (l *Logger) LogDLPWarn(ctx LogContext, patternName, severity, transport str
 // LogIssuerQueryAllow records a query entropy allowance without recording
 // the returned value or the URL that carried it.
 func (l *Logger) LogIssuerQueryAllow(ctx LogContext, destination string) {
-	e := newLogEntry(l.zl.Info(), EventIssuerQueryAllow).
+	l.logQueryEntropyAllowance(ctx, destination, EventIssuerQueryAllow, "query value allowed for observed issuer")
+}
+
+// LogIssuerQueryReplayAllow records entropy relief for an exact query replay.
+func (l *Logger) LogIssuerQueryReplayAllow(ctx LogContext, destination string) {
+	l.logQueryEntropyAllowance(ctx, destination, EventIssuerQueryReplayAllow, "query value allowed for exact same-origin replay")
+}
+
+func (l *Logger) logQueryEntropyAllowance(ctx LogContext, destination string, event EventType, message string) {
+	e := newLogEntry(l.zl.Info(), event).
 		str("pattern", "query_value_entropy").
 		str("surface", "url_query").
 		str("destination", destination).
@@ -37,10 +49,49 @@ func (l *Logger) LogIssuerQueryAllow(ctx LogContext, destination string) {
 		optStr("client_ip", ctx.ClientIP()).
 		optStr("request_id", ctx.RequestID()).
 		correlationField(ctx.Correlation()).
-		agentField(ctx.Agent(), ctx.AgentAuth())
-	e.msg("query value allowed for observed issuer")
+		agentContext(l, ctx)
+	e.msg(message)
 	if l.emitter != nil {
-		l.emitEvent(string(EventIssuerQueryAllow), e.fields)
+		l.emitEvent(string(event), e.fields)
+	}
+}
+
+// LogDLPIssuerJoinedViewAllow records that URL DLP skipped the views joining
+// query values because the request's exact URL was served by its destination
+// origin. It names no pattern or value: the views were skipped, not matched.
+func (l *Logger) LogDLPIssuerJoinedViewAllow(ctx LogContext, destination string) {
+	e := newLogEntry(l.zl.Info(), EventDLPIssuerJoinedViewAllow).
+		str("surface", "url_query_joined").
+		str("destination", destination).
+		str("mitre_technique", TechniqueForScanner(scannerpkg.ScannerDLP)).
+		str("method", ctx.Method()).
+		optStr("client_ip", ctx.ClientIP()).
+		optStr("request_id", ctx.RequestID()).
+		correlationField(ctx.Correlation()).
+		agentContext(l, ctx)
+	e.msg("joined query DLP views skipped for exact issued URL")
+	if l.emitter != nil {
+		l.emitEvent(string(EventDLPIssuerJoinedViewAllow), e.fields)
+	}
+}
+
+// LogDLPIssuerNumericCardJoinAllow records that URL DLP relieved a built-in
+// Credit Card Number match on a raw joined query view because every
+// contributing query value was a server-first 8-14 digit numeric ID issued by
+// the destination origin. It never records query parameters or values.
+func (l *Logger) LogDLPIssuerNumericCardJoinAllow(ctx LogContext, destination string) {
+	e := newLogEntry(l.zl.Info(), EventDLPIssuerNumericCardJoinAllow).
+		str("surface", "url_query_joined").
+		str("destination", destination).
+		str("mitre_technique", TechniqueForScanner(scannerpkg.ScannerDLP)).
+		str("method", ctx.Method()).
+		optStr("client_ip", ctx.ClientIP()).
+		optStr("request_id", ctx.RequestID()).
+		correlationField(ctx.Correlation()).
+		agentContext(l, ctx)
+	e.msg("joined query Credit Card Number match relieved for server-issued numeric IDs")
+	if l.emitter != nil {
+		l.emitEvent(string(EventDLPIssuerNumericCardJoinAllow), e.fields)
 	}
 }
 
@@ -87,7 +138,7 @@ func (l *Logger) logDLPAllowanceWithCookie(ctx LogContext, event EventType, patt
 		optStr("client_ip", ctx.ClientIP()).
 		optStr("request_id", ctx.RequestID()).
 		correlationField(ctx.Correlation()).
-		agentField(ctx.Agent(), ctx.AgentAuth())
+		agentContext(l, ctx)
 	e.msg(message)
 
 	if l.emitter != nil {
@@ -121,7 +172,7 @@ func (l *Logger) logDLPInformational(ctx LogContext, patternName, severity, surf
 		optStr("client_ip", ctx.ClientIP()).
 		optStr("request_id", ctx.RequestID()).
 		correlationField(ctx.Correlation()).
-		agentField(ctx.Agent(), ctx.AgentAuth())
+		agentContext(l, ctx)
 	e.msg("DLP informational match")
 
 	if l.emitter != nil {

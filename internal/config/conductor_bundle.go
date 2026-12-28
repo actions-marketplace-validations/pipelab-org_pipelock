@@ -41,7 +41,16 @@ func PreserveConductorBundleLocalRuntimeState(newCfg, oldCfg *Config, bundleYAML
 	// still needs an explicit ownership/version marker before it can be remotely
 	// overridden.
 	newCfg.FetchProxy = oldCfg.FetchProxy
+	// Strict mode always has a request limit. A bundle that turns strict mode on
+	// must still apply to a follower whose own setting is unlimited, so the
+	// default limit fills in; refusing would block the tightening.
+	if newCfg.Mode == ModeStrict && newCfg.FetchProxy.Monitoring.MaxReqPerMinute == NoRequestLimit {
+		newCfg.FetchProxy.Monitoring.MaxReqPerMinute = DefaultRequestLimit
+	}
 	newCfg.ForwardProxy = oldCfg.ForwardProxy
+	// The parent proxy is restart-only, network-local plumbing; a bundle must
+	// neither clear nor change it.
+	newCfg.EgressProxy = oldCfg.EgressProxy
 	newCfg.WebSocketProxy = oldCfg.WebSocketProxy
 	newCfg.TLSInterception = oldCfg.TLSInterception
 	newCfg.KillSwitch = oldCfg.KillSwitch
@@ -104,6 +113,11 @@ func PreserveConductorBundleLocalRuntimeState(newCfg, oldCfg *Config, bundleYAML
 	if err := preserveConductorBundleResponseScanning(newCfg, oldCfg, sections["response_scanning"], rawBundleCfg.ResponseScanning.Patterns); err != nil {
 		return err
 	}
+	// Wording detection is the follower's choice: a signed bundle can't carry
+	// this section.
+	newCfg.PromptInjectionDetection = clonePromptInjectionDetection(oldCfg.PromptInjectionDetection)
+	newCfg.inactiveLanguageRules = cloneResponseScanPatterns(oldCfg.inactiveLanguageRules)
+	newCfg.applyLanguageRuleChoice()
 	newCfg.MCPInputScanning = oldCfg.MCPInputScanning
 	newCfg.MCPToolScanning = oldCfg.MCPToolScanning
 	if err := preserveConductorBundleMCPToolPolicy(newCfg, oldCfg, sections["mcp_tool_policy"], rawBundleCfg.MCPToolPolicy.Rules); err != nil {
@@ -216,7 +230,7 @@ func conductorBundleRawConfig(src string) (*Config, error) {
 		if errors.Is(err, io.EOF) {
 			return cfg, nil
 		}
-		return nil, fmt.Errorf("parse conductor policy bundle raw config: %w", err)
+		return nil, fmt.Errorf("parse conductor policy bundle raw config: %w", clarifyRemovedField(err))
 	}
 	var extra yaml.Node
 	err := dec.Decode(&extra)
@@ -263,7 +277,12 @@ func validateConductorBundleRawResponsePatterns(patterns []ResponseScanPattern) 
 	return nil
 }
 
+const conductorToolPolicyPath = "conductor policy bundle mcp_tool_policy"
+
 func validateConductorBundleRawToolPolicyRules(rules []ToolPolicyRule) error {
+	if err := (MCPToolPolicy{Rules: rules}).ValidateNoCallerSelectors(conductorToolPolicyPath); err != nil {
+		return err
+	}
 	for i, r := range rules {
 		if r.Name == "" {
 			return fmt.Errorf("mcp_tool_policy rule %d missing name", i)
@@ -353,7 +372,7 @@ func dlpPatternIdentity(p DLPPattern) string {
 
 func sameDLPPatternDefinition(a, b DLPPattern) bool {
 	return a.Name == b.Name &&
-		a.Regex == b.Regex &&
+		(a.Regex == b.Regex || sameBuiltInCardPattern(a, b)) &&
 		a.Severity == b.Severity &&
 		a.Validator == b.Validator &&
 		a.Action == b.Action &&

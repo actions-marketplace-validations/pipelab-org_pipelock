@@ -19,6 +19,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/luckyPipewrench/pipelock/internal/evidence/receiptinput"
+
 	"github.com/spf13/cobra"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
@@ -37,6 +39,7 @@ func Cmd() *cobra.Command {
 	}
 	cmd.AddCommand(viewCmd())
 	cmd.AddCommand(serveCmd())
+	cmd.AddCommand(egressCmd())
 	cmd.AddCommand(expireCmd())
 	cmd.AddCommand(compactCmd())
 	cmd.AddCommand(inspectEpochsCmd())
@@ -44,6 +47,7 @@ func Cmd() *cobra.Command {
 	cmd.AddCommand(inventoryLegacyEpochsCmd())
 	cmd.AddCommand(verifyLegacyEpochInventoryCmd())
 	cmd.AddCommand(doctorCmd())
+	cmd.AddCommand(repairGroupTransitionCmd())
 	cmd.AddCommand(verifyCertCmd())
 	return cmd
 }
@@ -104,9 +108,15 @@ func runView(cmd *cobra.Command, opts viewOptions) error {
 	if err != nil {
 		return err
 	}
+	if err := receiptinput.Refuse(opts.receiptDir, "evidence view", "the evidence scorecard"); err != nil {
+		return err
+	}
 	location, locationErr := recorder.ResolveEvidenceLocation(opts.receiptDir, opts.locationID)
 	if locationErr != nil {
 		return fmt.Errorf("resolve evidence location: %w", locationErr)
+	}
+	if err := receiptinput.Refuse(location.Dir, "evidence view", "the evidence scorecard"); err != nil {
+		return err
 	}
 	trusted, err := signingflag.ParseTrustedSigners(opts.trustedSigners)
 	if err != nil {
@@ -192,22 +202,53 @@ func runExpire(cmd *cobra.Command, opts expireOptions, retentionChanged bool) er
 	if retentionDays < 0 {
 		return errors.New("--retention-days must be non-negative")
 	}
+	if err := receiptinput.RefuseTree(dir, "evidence expire", "the legacy evidence reader"); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
 	if retentionDays == 0 {
 		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "retention disabled for %s; expired 0 old raw escrow sidecar(s)\n", filepath.Clean(dir))
 		return nil
 	}
-	rec, err := recorder.New(recorder.Config{
-		Enabled:       true,
-		Dir:           dir,
-		RetentionDays: retentionDays,
-	}, nil, nil)
-	if err != nil {
-		return fmt.Errorf("open flight recorder: %w", err)
+	var removed int
+	expire := func() error {
+		rec, err := recorder.New(recorder.Config{
+			Enabled:       true,
+			Dir:           dir,
+			RetentionDays: retentionDays,
+		}, nil, nil)
+		if err != nil {
+			if errors.Is(err, recorder.ErrLegacyEvidenceFormat) {
+				return receiptinput.UnsupportedDirectory("evidence expire", "the legacy evidence reader")
+			}
+			return fmt.Errorf("open flight recorder: %w", err)
+		}
+		defer func() { _ = rec.Close() }()
+		n, err := rec.ExpireOldFiles()
+		if err != nil {
+			return fmt.Errorf("expire evidence files: %w", err)
+		}
+		epochRemoved, epErr := recorder.ExpireOldFilesAcrossTree(dir, retentionDays, dir)
+		if epErr != nil {
+			return fmt.Errorf("expire epoch evidence files: %w", epErr)
+		}
+		removed = n + epochRemoved
+		return nil
 	}
-	defer func() { _ = rec.Close() }()
-	removed, err := rec.ExpireOldFiles()
-	if err != nil {
-		return fmt.Errorf("expire evidence files: %w", err)
+	if statInfo, statErr := os.Stat(filepath.Clean(dir)); statErr == nil && statInfo.IsDir() {
+		err := recorder.WithEvidenceWriterCeremonyLock(filepath.Clean(dir), func() error {
+			if err := receiptinput.RefuseTree(dir, "evidence expire", "the legacy evidence reader"); err != nil {
+				return err
+			}
+			return expire()
+		})
+		if errors.Is(err, recorder.ErrLegacyEvidenceFormat) {
+			return receiptinput.UnsupportedDirectory("evidence expire", "the legacy evidence reader")
+		}
+		if err != nil {
+			return err
+		}
+	} else if err := expire(); err != nil {
+		return err
 	}
 	_, _ = fmt.Fprintf(
 		cmd.OutOrStdout(),
@@ -250,9 +291,15 @@ func runServe(cmd *cobra.Command, opts serveOptions) error {
 	if err != nil {
 		return err
 	}
+	if err := receiptinput.Refuse(opts.receiptDir, "evidence serve", "the evidence scorecard"); err != nil {
+		return err
+	}
 	location, locationErr := recorder.ResolveEvidenceLocation(opts.receiptDir, opts.locationID)
 	if locationErr != nil {
 		return fmt.Errorf("resolve evidence location: %w", locationErr)
+	}
+	if err := receiptinput.Refuse(location.Dir, "evidence serve", "the evidence scorecard"); err != nil {
+		return err
 	}
 	sessionID, err := resolveServeSessionResolved(location, opts.sessionID)
 	if err != nil {
@@ -310,6 +357,16 @@ func evidenceServeHandler(location recorder.EvidenceLocation, sessionID string) 
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
+		if location.Root != "" && location.Root != location.Dir {
+			if err := receiptinput.Refuse(location.Root, "evidence serve", "the evidence scorecard"); err != nil {
+				http.Error(w, err.Error(), http.StatusUnprocessableEntity)
+				return
+			}
+		}
+		if err := receiptinput.Refuse(location.Dir, "evidence serve", "the evidence scorecard"); err != nil {
+			http.Error(w, err.Error(), http.StatusUnprocessableEntity)
+			return
+		}
 		html, err := renderSessionHTML(location, sessionID, nil, "Pipelock Evidence Report")
 		if err != nil {
 			_, _ = fmt.Fprintf(os.Stderr, "evidence serve: render evidence report: %v\n", err)
@@ -345,24 +402,12 @@ func renderSessionHTML(
 		evidenceview.DashboardTimelineLimit,
 	)
 
-	// Build a seq-to-receipt index so explanations match the timeline window.
-	seqIndex := make(map[uint64]int, len(receipts))
-	for i, r := range receipts {
-		seqIndex[r.ActionRecord.ChainSeq] = i
-	}
-	explanations := make([]evidenceview.DecisionExplanation, len(ev.Timeline))
-	for i, ti := range ev.Timeline {
-		if idx, ok := seqIndex[ti.Seq]; ok {
-			explanations[i] = evidenceview.ExplainReceipt(receipts[idx])
-		}
-	}
-
 	var buf bytes.Buffer
 	renderOpts := evidenceview.RenderOptions{
 		Title:       title,
 		GeneratedAt: time.Now(),
 	}
-	if err := evidenceview.RenderSingleAgentHTML(&buf, ev, explanations, renderOpts); err != nil {
+	if err := evidenceview.RenderSingleAgentHTML(&buf, ev, ev.TimelineExplanations(), renderOpts); err != nil {
 		return nil, err
 	}
 	return buf.Bytes(), nil
@@ -410,8 +455,8 @@ func validateSingleActorReceipts(sessionID string, receipts []receipt.Receipt) e
 			"view refuses these because one agent's report would disclose another's target URLs, "+
 			"which can carry capability tokens. note that a v1 receipt records the label but not "+
 			"how it was established, so if this session should have only one agent, a caller may "+
-			"have supplied the extra label: set bind_default_agent_identity to make the label "+
-			"infrastructure-bound. for evidence that really does span agents, use the multi-agent "+
+			"have supplied the extra label. bind_default_agent_identity can select a configured default "+
+			"for future traffic. That does not authenticate a caller. For evidence spanning agents, use the multi-agent "+
 			"evidence console",
 		sessionID, len(named), strings.Join(named, ", "))
 }

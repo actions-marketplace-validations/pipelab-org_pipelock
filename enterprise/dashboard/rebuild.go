@@ -20,6 +20,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/luckyPipewrench/pipelock/internal/evidence/receiptinput"
+
 	"github.com/luckyPipewrench/pipelock/internal/atomicfile"
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
 )
@@ -68,7 +70,38 @@ type StalenessMarker struct {
 	Status     string    `json:"status"`
 }
 
+// readModelReader names the dashboard read model in receipt v3 refusals.
+const readModelReader = "the dashboard read model"
+
+func refuseReadModelSources(sourceDir, command string) error {
+	const reader = readModelReader
+	if err := receiptinput.RefuseTree(sourceDir, command, reader); err != nil {
+		return err
+	}
+	paths, err := boundedEvidencePaths(sourceDir)
+	if errors.Is(err, errEvidenceVerificationTooLarge) {
+		// The rebuild reads every evidence file, however many there are, so
+		// check every one of them too rather than refusing a large directory.
+		paths, err = evidencePaths(sourceDir)
+	}
+	if err != nil {
+		return err
+	}
+	for _, path := range paths {
+		if err := receiptinput.Refuse(path, command, reader); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func RebuildReadModel(opts RebuildOptions) error {
+	if err := refuseReadModelSources(opts.SourceDir, "dashboard rebuild"); err != nil {
+		if errors.Is(err, receiptinput.ErrUnsupported) {
+			return err
+		}
+		return fmt.Errorf("NO SOURCE EVIDENCE: read recorder directory: %w", err)
+	}
 	paths, err := evidencePaths(opts.SourceDir)
 	if err != nil {
 		return fmt.Errorf("NO SOURCE EVIDENCE: read recorder directory: %w", err)

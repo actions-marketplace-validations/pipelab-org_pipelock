@@ -243,10 +243,10 @@ spec:
           resources:
             requests:
               cpu: 25m
-              memory: 32Mi
+              memory: 160Mi
             limits:
               cpu: 200m
-              memory: 128Mi
+              memory: 256Mi
 
         # Your agent
         - name: agent
@@ -273,6 +273,15 @@ spec:
         - name: shared-bin
           emptyDir: {}
 ```
+
+> **Memory with receipts on.** The 160Mi request and 256Mi limit cover ordinary
+> traffic with small requests. Large responses take turns being scanned to
+> limit memory use, so several at once are slower, and one that waits longer than
+> `fetch_proxy.timeout_seconds` is refused with HTTP 503. One very large response
+> can still need more than a small container has. If agents often fetch
+> large responses in parallel, raise the memory limit or lower
+> `fetch_proxy.max_response_mb`. See
+> [Deployment sizing](../performance.md#deployment-sizing).
 
 If you enable learn-and-lock capture in Kubernetes, mount the capture directory
 on durable storage. `emptyDir` is acceptable for a smoke test, but it is
@@ -624,7 +633,7 @@ curl -s "http://localhost:8888/fetch?url=https://example.com/?key=sk-ant-api03-f
 # Expected: blocked response
 ```
 
-For Docker Compose deployments, the [`examples/quickstart/`](../../examples/quickstart/) includes an automated verification suite that tests network isolation, DLP blocking, response injection detection, and MCP tool poisoning in one command:
+For Docker Compose deployments, the [`examples/quickstart/`](../../examples/quickstart/) includes an automated verification suite that tests network isolation, DLP blocking, and a listed phrase in a page and in a tool description, in one command:
 
 ```bash
 cd examples/quickstart

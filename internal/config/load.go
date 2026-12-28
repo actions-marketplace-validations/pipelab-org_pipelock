@@ -21,11 +21,13 @@ import (
 )
 
 type loadOptions struct {
-	resolveLicense             bool
-	resolveRuntimeCredentials  bool
-	skipValidate               bool
-	skipRuntimePathResolution  bool
-	fullValidateWithoutLicense bool
+	resolveLicense            bool
+	resolveRuntimeCredentials bool
+	skipValidate              bool
+	// fullValidate runs the daemon's validation without resolving the license.
+	fullValidate              bool
+	skipRuntimePathResolution bool
+	policyBundle              bool
 }
 
 // Load reads, parses, defaults, and validates a Pipelock config file.
@@ -57,19 +59,29 @@ func LoadBytes(data []byte) (*Config, error) {
 func LoadPolicyBundleBytes(data []byte) (*Config, error) {
 	copied := append([]byte(nil), data...)
 	return loadBytes(copied, "<policy-bundle>", ".", loadOptions{
-		resolveLicense:             false,
-		skipRuntimePathResolution:  true,
-		fullValidateWithoutLicense: true,
+		resolveLicense:            false,
+		skipRuntimePathResolution: true,
+		policyBundle:              true,
 	})
 }
 
 // LoadForRules reads config for rules subcommands. It preserves strict YAML
-// parsing, defaults, path resolution, and validation, but intentionally skips
-// license_file resolution because rules operations only need rules/trusted-key
-// policy and may run as an unprivileged operator while runtime license material
-// is service-owned.
+// parsing, defaults, path resolution, and the checks rules operations need. That
+// is validateForRules and not the daemon's full validation. It intentionally
+// skips license_file resolution because rules operations only need rules and
+// trusted-key policy and may run as an unprivileged operator while runtime
+// license material is service-owned.
 func LoadForRules(path string) (*Config, error) {
 	return load(path, loadOptions{resolveLicense: false})
+}
+
+// LoadForAuditLookup reads config for looking up past events. The redaction
+// rules come from it, so it runs every check the daemon runs: a detector setting
+// the daemon would refuse could otherwise let a secret through. It skips only
+// license resolution, because the person reading a log on a shared install often
+// cannot read the service's license.
+func LoadForAuditLookup(path string) (*Config, error) {
+	return load(path, loadOptions{resolveLicense: false, fullValidate: true})
 }
 
 // LoadForInspection reads config for read-only inspection surfaces (e.g. the
@@ -155,6 +167,16 @@ func loadBytes(data []byte, sourceName, configDir string, opts loadOptions) (*Co
 		return nil, fmt.Errorf("invalid config: %w", err)
 	}
 
+	// Reject selectors in agent profiles before license gating can strip them.
+	if err := cfg.validateAgentToolPolicyCallerSelectors(); err != nil {
+		return nil, fmt.Errorf("invalid config: %w", err)
+	}
+	if opts.policyBundle {
+		if err := cfg.MCPToolPolicy.ValidateNoCallerSelectors(conductorToolPolicyPath); err != nil {
+			return nil, err
+		}
+	}
+
 	cfg.rawBytes = data
 
 	// Reconcile the deprecated mcp_tool_scanning.new_tool_action alias into
@@ -165,7 +187,7 @@ func loadBytes(data []byte, sourceName, configDir string, opts loadOptions) (*Co
 
 	// Detect omitted security booleans via raw YAML introspection and
 	// default them to true (fail-closed). Must run before ApplyDefaults().
-	applySecurityDefaults(data, cfg)
+	applySecurityDefaults(data, cfg, opts.policyBundle)
 	sourceLabel := sourceName
 	if sourceName == "-" {
 		sourceLabel = "stdin (no config file)"
@@ -180,12 +202,24 @@ func loadBytes(data []byte, sourceName, configDir string, opts loadOptions) (*Co
 		return nil, err
 	}
 
-	// Validate named-agent sandbox overrides before the enterprise license gate
-	// can strip named profiles. A configuration must not become valid merely
-	// because its currently unavailable edition would ignore the bad profile.
-	if !opts.skipValidate && (opts.resolveLicense || opts.fullValidateWithoutLicense) {
+	// Validate named-agent sandbox overrides and local agent MCP tool policies
+	// before the enterprise license gate can strip named profiles. A
+	// configuration must not become valid merely because its currently
+	// unavailable edition would ignore the bad profile. Conductor policy
+	// bundles do not carry active agent profiles and keep their existing
+	// loader acceptance.
+	cfg.hasStrictAgentInheritingRequestLimit = cfg.HasStrictAgentInheritingRequestLimit()
+	if !opts.skipValidate && (opts.resolveLicense || opts.policyBundle || opts.fullValidate) {
 		if err := cfg.validateAgentSandboxOverrides(time.Now()); err != nil {
 			return nil, fmt.Errorf("invalid config: %w", err)
+		}
+		if err := cfg.ValidateAgentStrictRequestLimits(); err != nil {
+			return nil, fmt.Errorf("invalid config: %w", err)
+		}
+		if !opts.policyBundle {
+			if err := cfg.validateAgentMCPToolPolicies(); err != nil {
+				return nil, fmt.Errorf("invalid config: %w", err)
+			}
 		}
 	}
 
@@ -280,7 +314,7 @@ func loadBytes(data []byte, sourceName, configDir string, opts loadOptions) (*Co
 	}
 
 	if !opts.skipValidate {
-		if opts.resolveLicense || opts.fullValidateWithoutLicense {
+		if opts.resolveLicense || opts.policyBundle || opts.fullValidate {
 			if err := cfg.Validate(); err != nil {
 				return nil, fmt.Errorf("invalid config: %w", err)
 			}
@@ -316,12 +350,51 @@ func loadBytes(data []byte, sourceName, configDir string, opts loadOptions) (*Co
 	return cfg, nil
 }
 
+type retiredPromptInjectionError struct {
+	fields []string
+	cause  error
+}
+
+func (e *retiredPromptInjectionError) reason() string {
+	return "retired config keys (" + strings.Join(e.fields, ", ") +
+		"); use prompt_injection_detection.enabled and prompt_injection_detection.action for global wording settings"
+}
+
+func (e *retiredPromptInjectionError) Error() string { return e.reason() + ": " + e.cause.Error() }
+func (e *retiredPromptInjectionError) Unwrap() error { return e.cause }
+
+// RetiredPromptInjectionReason exposes the migration hint without including the
+// underlying YAML error, which may contain sensitive configuration values.
+func RetiredPromptInjectionReason(err error) (string, bool) {
+	var retired *retiredPromptInjectionError
+	if !errors.As(err, &retired) {
+		return "", false
+	}
+	return retired.reason(), true
+}
+
 // clarifyRemovedField turns yaml.v3's generic unknown-field error into an
 // actionable migration error for fields that were removed because the runtime
 // never enforced them. Each entry names the yaml key and the struct type the
 // strict decoder reports it against, so an operator carrying a stale key on
 // upgrade gets "remove it" guidance instead of a bare "field not found".
 func clarifyRemovedField(err error) error {
+	var yamlErr *yaml.TypeError
+	if errors.As(err, &yamlErr) {
+		var fields []string
+		for _, key := range []string{"checkers", "surfaces"} {
+			for _, detail := range yamlErr.Errors {
+				_, message, _ := strings.Cut(detail, ": ")
+				if message == "field "+key+" not found in type config.PromptInjectionDetection" {
+					fields = append(fields, "prompt_injection_detection."+key)
+					break
+				}
+			}
+		}
+		if len(fields) > 0 {
+			return &retiredPromptInjectionError{fields: fields, cause: err}
+		}
+	}
 	type removed struct {
 		key  string
 		typ  string

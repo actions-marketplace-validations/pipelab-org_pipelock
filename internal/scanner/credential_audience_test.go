@@ -124,6 +124,11 @@ func TestGoogleOAuthToken_CredentialAudience(t *testing.T) {
 	for _, target := range []string{
 		"https://gmail.googleapis.com/gmail/v1/users/me/profile",
 		"https://GMAIL.GOOGLEAPIS.COM./gmail/v1/users/me/profile",
+		"https://cloudcode-pa.googleapis.com/v1internal:generateContent",
+		"https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist",
+		"https://aicode.googleapis.com/v1alpha:fetchConfig",
+		"https://play.googleapis.com/log",
+		"https://www.googleapis.com/oauth2/v2/userinfo",
 	} {
 		retained, allows := s.FilterTextDLPMatchesForDestination(matches, target, CredentialAudienceAuthorizationHeaderSurface)
 		if len(retained) != 0 || len(allows) != 1 || allows[0].PatternName != "Google OAuth Token" {
@@ -402,7 +407,7 @@ func credentialAudienceURLCases() []credentialAudienceURLCase {
 		{"Google API Key", "AIza" + strings.Repeat("a", 35), "https://generativelanguage.googleapis.com/v1beta/models", "generativelanguage.googleapis.com"},
 		{"Hugging Face Token", "hf_" + strings.Repeat("a", 34), "https://router.huggingface.co/v1/chat/completions", "router.huggingface.co"},
 		{"Replicate API Token", "r8_" + strings.Repeat("a", 40), "https://api.replicate.com/v1/predictions", "api.replicate.com"},
-		{"Together AI Key", "tok_" + strings.Repeat("a", 40), "https://api.together.ai/v1/chat/completions", "api.together.ai"},
+		{"Together AI Key", "tgp_" + "v1_" + strings.Repeat("a", 43), "https://api.together.ai/v1/chat/completions", "api.together.ai"},
 		{"Pinecone API Key", "pcsk_" + strings.Repeat("a", 36), "https://api.pinecone.io", "api.pinecone.io"},
 		{"Groq API Key", "gsk_" + strings.Repeat("a", 48), "https://api.groq.com/openai/v1/chat/completions", "api.groq.com"},
 		{"Doppler Token", "dp." + "st." + strings.Repeat("a", 40), "https://api.doppler.com/v3/configs/config/secrets", "api.doppler.com"},

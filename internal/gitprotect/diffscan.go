@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/luckyPipewrench/pipelock/internal/carddlp"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/redact"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
@@ -289,8 +290,9 @@ type CompiledDLPPattern struct {
 	validate func(string) bool // post-match checksum (Luhn, mod-97, etc.), nil = regex-only
 	// cardPrefixRetry gives the canonical card rule the scanner's accepted-span
 	// policy, so scan-diff and runtime scanning agree on card endpoints.
-	cardPrefixRetry bool
-	wifOverlapRetry bool
+	cardPrefixRetry  bool
+	wifOverlapRetry  bool
+	xprvOverlapRetry bool
 }
 
 var gitProtectClassByPatternName = map[string]redact.Class{
@@ -338,6 +340,7 @@ func CompileDLPPatterns(patterns []config.DLPPattern) []CompiledDLPPattern {
 			cp.validate = scanner.DLPValidators[p.Validator]
 			cp.cardPrefixRetry = scanner.RetriesCardPrefixes(p)
 			cp.wifOverlapRetry = scanner.RetriesWIFOverlaps(p)
+			cp.xprvOverlapRetry = scanner.RetriesXprvOverlaps(p)
 		}
 		compiled = append(compiled, cp)
 	}
@@ -497,11 +500,27 @@ func scanAddedLines(addedLines map[string][]addedLine, patterns []CompiledDLPPat
 					}
 				}
 				if regexMatched {
+					if cp.cardPrefixRetry {
+						carddlp.VisitText(al.content, func(c carddlp.Candidate) bool {
+							if !c.PublicExample {
+								spans = append(spans, redact.Match{Start: c.Start, End: c.End})
+							}
+							return false
+						})
+					}
+					if cp.xprvOverlapRetry {
+						scanner.VisitValidatedXprvSpans(al.content, func(start, end int) {
+							spans = append(spans, redact.Match{Start: start, End: end})
+						})
+					}
 					// Spans are found on the original line, so redaction
 					// already applied for another pattern cannot hide part
 					// of this match. Every match is redacted, accepted by
 					// the validator or not.
 					for _, loc := range cp.Re.FindAllStringIndex(al.content, -1) {
+						if cp.cardPrefixRetry && carddlp.IsPublicTestPAN(al.content[loc[0]:loc[1]]) {
+							continue
+						}
 						spans = append(spans, redact.Match{Start: loc[0], End: loc[1]})
 					}
 					matched = true

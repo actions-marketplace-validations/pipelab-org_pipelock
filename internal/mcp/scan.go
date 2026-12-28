@@ -29,7 +29,6 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/mcp/provenance"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/tools"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/transport"
-	"github.com/luckyPipewrench/pipelock/internal/redact"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 	"github.com/luckyPipewrench/pipelock/internal/session"
 )
@@ -129,10 +128,6 @@ func oversizedResponseVerdict(line []byte) jsonrpc.ScanVerdict {
 }
 
 func responseKeyErrorVerdict(line []byte, err error) jsonrpc.ScanVerdict {
-	reason := "invalid JSON"
-	if redact.IsDuplicateKeyBlock(err) {
-		reason = "duplicate JSON object key"
-	}
 	id := recoverTopLevelJSONRPCID(line)
 	trimmed := bytes.TrimSpace(line)
 	if id == nil && len(trimmed) > 0 && trimmed[0] == '[' {
@@ -145,7 +140,7 @@ func responseKeyErrorVerdict(line []byte, err error) jsonrpc.ScanVerdict {
 			}
 		}
 	}
-	return jsonrpc.ScanVerdict{ID: id, Clean: false, Error: fmt.Sprintf("%s: %v", reason, err)}
+	return jsonrpc.ScanVerdict{ID: id, Clean: false, Error: messageParseRefusalReason(err)}
 }
 
 func scanResponseOpts(line []byte, sc *scanner.Scanner, opts ResponseScanOptions, includeDLP bool) jsonrpc.ScanVerdict {
@@ -170,14 +165,14 @@ func scanResponseOpts(line []byte, sc *scanner.Scanner, opts ResponseScanOptions
 func scanResponseObject(trimmed []byte, sc *scanner.Scanner, opts ResponseScanOptions, includeDLP bool) jsonrpc.ScanVerdict {
 	var rpc jsonrpc.RPCResponse
 	if err := json.Unmarshal(trimmed, &rpc); err != nil {
-		return jsonrpc.ScanVerdict{Clean: false, Error: fmt.Sprintf("invalid JSON: %v", err)}
+		return jsonrpc.ScanVerdict{Clean: false, Error: messageParseRefusalReason(err)}
 	}
 
 	if rpc.JSONRPC != jsonrpc.Version {
 		return jsonrpc.ScanVerdict{
 			ID:    rpc.ID,
 			Clean: false,
-			Error: fmt.Sprintf("not a JSON-RPC 2.0 response: jsonrpc=%q", rpc.JSONRPC),
+			Error: "not a JSON-RPC 2.0 response",
 		}
 	}
 
@@ -215,7 +210,7 @@ func scanResponseObject(trimmed []byte, sc *scanner.Scanner, opts ResponseScanOp
 		var rpcErr jsonrpc.RPCError
 		if err := json.Unmarshal(rpc.Error, &rpcErr); err == nil && rpcErr.Message != "" {
 			text = joinResponseText(text, rpcErr.Message)
-			cardText = joinResponseText(cardText, rpcErr.Message)
+			cardText = jsonrpc.JoinResponseCardViews(cardText, jsonnumber.EscapeCardBoundaries(rpcErr.Message))
 			// Also scan error.data if present.
 			errData := extract(rpcErr.Data)
 			if errData.Truncated {
@@ -227,7 +222,7 @@ func scanResponseObject(trimmed []byte, sc *scanner.Scanner, opts ResponseScanOp
 			cardKeys = append(cardKeys, errData.CardKeys...)
 			if errData.Text != "" {
 				text = joinResponseText(text, errData.Text)
-				cardText = joinResponseText(cardText, errData.CardText)
+				cardText = jsonrpc.JoinResponseCardViews(cardText, errData.CardText)
 			}
 			numeric = joinNumericChannel(numeric, errData.Numeric)
 		} else {
@@ -242,7 +237,7 @@ func scanResponseObject(trimmed []byte, sc *scanner.Scanner, opts ResponseScanOp
 			cardKeys = append(cardKeys, errText.CardKeys...)
 			if errText.Text != "" {
 				text = joinResponseText(text, errText.Text)
-				cardText = joinResponseText(cardText, errText.CardText)
+				cardText = jsonrpc.JoinResponseCardViews(cardText, errText.CardText)
 			}
 			numeric = joinNumericChannel(numeric, errText.Numeric)
 		}
@@ -261,7 +256,7 @@ func scanResponseObject(trimmed []byte, sc *scanner.Scanner, opts ResponseScanOp
 		cardKeys = append(cardKeys, paramsText.CardKeys...)
 		if paramsText.Text != "" {
 			text = joinResponseText(text, paramsText.Text)
-			cardText = joinResponseText(cardText, paramsText.CardText)
+			cardText = jsonrpc.JoinResponseCardViews(cardText, paramsText.CardText)
 		}
 		numeric = joinNumericChannel(numeric, paramsText.Numeric)
 	}
@@ -294,7 +289,7 @@ func scanResponseObject(trimmed []byte, sc *scanner.Scanner, opts ResponseScanOp
 	var dlpViews []responseDLPView
 	if includeDLP {
 		dlpViews = []responseDLPView{
-			{text: joined, card: joinResponseText(cardText, envelope.card)},
+			{text: joined, card: jsonrpc.JoinResponseCardViews(cardText, envelope.card)},
 			{text: text, card: cardText},
 			{text: envelopeText, card: envelope.card, structural: true},
 		}
@@ -303,7 +298,8 @@ func scanResponseObject(trimmed []byte, sc *scanner.Scanner, opts ResponseScanOp
 			dlpViews = append(dlpViews, responseDLPView{text: key, card: key, structural: true})
 		}
 	}
-	result, dlpMatches, droppedDLP := scanResponseViewsWithCards(opts.scanContext(), sc, opts, views, dlpViews)
+	ctx := opts.scanContext()
+	result, dlpMatches, droppedDLP := scanResponseViewsWithCards(ctx, sc, opts, views, dlpViews)
 	if result.Failed() {
 		return jsonrpc.ScanVerdict{ID: rpc.ID, Action: config.ActionBlock, Error: "response scan failed: " + result.ScanError}
 	}
@@ -477,17 +473,20 @@ func scanResponseViewsWithCards(ctx context.Context, sc *scanner.Scanner, opts R
 		// Response card views omit object keys. Reconstruct only that view;
 		// the ordinary text join can contain JSON-shaped key fragments.
 		// These are untrusted text views, not extractor boundary markers.
-		cardView := jsonnumber.EscapeCardBoundaries(view.card)
+		cardView := view.card
+		if view.structural {
+			cardView = jsonnumber.EscapeCardBoundaries(cardView)
+		}
 		var dlpResult scanner.TextDLPResult
 		if view.structural {
 			dlpResult = sc.ScanTextForDLPInboundStructuralView(ctx, view.text, cardView)
 		} else {
-			dlpResult = sc.ScanTextForDLPInboundWithTypedCardView(ctx, view.text, cardView)
+			dlpResult = sc.ScanTextForDLPInboundWithTypedCardView(stdioFieldContext(ctx), view.text, cardView)
 		}
 		if err := dlpResult.Err(); err != nil {
 			return scanner.ResponseScanResult{ScanError: err.Error()}, nil, nil
 		}
-		matches, lowConfidence := scanner.PartitionInboundTextDLPMatches(view.text, dlpResult.Matches)
+		matches, lowConfidence := scanner.PartitionInboundTextDLPMatches(view.text, dlpResult.Findings())
 		dlpMatches = appendUniqueA2ADLPFindings(dlpMatches, matches)
 		droppedDLP = appendUniqueA2ADLPFindings(droppedDLP, lowConfidence)
 	}
@@ -737,14 +736,14 @@ func scanToolsListNonToolFieldsContext(ctx context.Context, line []byte, sc *sca
 
 	var rpc jsonrpc.RPCResponse
 	if err := json.Unmarshal(trimmed, &rpc); err != nil {
-		return jsonrpc.ScanVerdict{Clean: false, Error: fmt.Sprintf("invalid JSON: %v", err)}
+		return jsonrpc.ScanVerdict{Clean: false, Error: messageParseRefusalReason(err)}
 	}
 
 	if rpc.JSONRPC != jsonrpc.Version {
 		return jsonrpc.ScanVerdict{
 			ID:    rpc.ID,
 			Clean: false,
-			Error: fmt.Sprintf("not a JSON-RPC 2.0 response: jsonrpc=%q", rpc.JSONRPC),
+			Error: "not a JSON-RPC 2.0 response",
 		}
 	}
 
@@ -794,7 +793,7 @@ func scanToolsListNonToolFieldsContext(ctx context.Context, line []byte, sc *sca
 				cardKeys = append(cardKeys, siblingText.CardKeys...)
 				if siblingText.Text != "" {
 					text = joinResponseText(text, siblingText.Text)
-					cardText = joinResponseText(cardText, siblingText.CardText)
+					cardText = jsonrpc.JoinResponseCardViews(cardText, siblingText.CardText)
 				}
 				numeric = joinNumericChannel(numeric, siblingText.Numeric)
 			}
@@ -806,7 +805,7 @@ func scanToolsListNonToolFieldsContext(ctx context.Context, line []byte, sc *sca
 		var rpcErr jsonrpc.RPCError
 		if err := json.Unmarshal(rpc.Error, &rpcErr); err == nil && rpcErr.Message != "" {
 			text = joinResponseText(text, rpcErr.Message)
-			cardText = joinResponseText(cardText, rpcErr.Message)
+			cardText = jsonrpc.JoinResponseCardViews(cardText, jsonnumber.EscapeCardBoundaries(rpcErr.Message))
 			errData := extract(rpcErr.Data)
 			if errData.Truncated {
 				return jsonrpc.ScanVerdict{ID: rpc.ID, Clean: false, Error: uninspectableJSONDepthReason}
@@ -817,7 +816,7 @@ func scanToolsListNonToolFieldsContext(ctx context.Context, line []byte, sc *sca
 			cardKeys = append(cardKeys, errData.CardKeys...)
 			if errData.Text != "" {
 				text = joinResponseText(text, errData.Text)
-				cardText = joinResponseText(cardText, errData.CardText)
+				cardText = jsonrpc.JoinResponseCardViews(cardText, errData.CardText)
 			}
 			numeric = joinNumericChannel(numeric, errData.Numeric)
 		} else {
@@ -831,7 +830,7 @@ func scanToolsListNonToolFieldsContext(ctx context.Context, line []byte, sc *sca
 			cardKeys = append(cardKeys, errText.CardKeys...)
 			if errText.Text != "" {
 				text = joinResponseText(text, errText.Text)
-				cardText = joinResponseText(cardText, errText.CardText)
+				cardText = jsonrpc.JoinResponseCardViews(cardText, errText.CardText)
 			}
 			numeric = joinNumericChannel(numeric, errText.Numeric)
 		}
@@ -849,7 +848,7 @@ func scanToolsListNonToolFieldsContext(ctx context.Context, line []byte, sc *sca
 		cardKeys = append(cardKeys, paramsText.CardKeys...)
 		if paramsText.Text != "" {
 			text = joinResponseText(text, paramsText.Text)
-			cardText = joinResponseText(cardText, paramsText.CardText)
+			cardText = jsonrpc.JoinResponseCardViews(cardText, paramsText.CardText)
 		}
 		numeric = joinNumericChannel(numeric, paramsText.Numeric)
 	}
@@ -881,11 +880,12 @@ func scanToolsListNonToolFieldsContext(ctx context.Context, line []byte, sc *sca
 	// As on every other response path, sibling, error, params and envelope
 	// strings form one view so a finding split across them still matches.
 	// Tool text joins only the DLP view; the tool scanner owns its injection.
-	dlpViews := []responseDLPView{{text: joinResponseText(dlpText, envelopeText), card: joinResponseText(cardText, toolCardText, envelope.card)}}
+	dlpViews := []responseDLPView{{text: joinResponseText(dlpText, envelopeText), card: jsonrpc.JoinResponseCardViews(cardText, toolCardText, envelope.card)}}
 	for _, key := range cardKeys {
 		dlpViews = append(dlpViews, responseDLPView{text: key, card: key, structural: true})
 	}
-	result, dlpMatches, droppedDLP := scanResponseViewsWithCards(ctx, sc, opts, []string{joinResponseText(text, envelopeText)}, dlpViews)
+	siblingText := joinResponseText(text, envelopeText)
+	result, dlpMatches, droppedDLP := scanResponseViewsWithCards(ctx, sc, opts, []string{siblingText}, dlpViews)
 	if result.Failed() {
 		return jsonrpc.ScanVerdict{ID: rpc.ID, Action: config.ActionBlock, Error: "response scan failed: " + result.ScanError}
 	}
@@ -937,7 +937,7 @@ func scanToolsListNonToolFieldsContext(ctx context.Context, line []byte, sc *sca
 func scanBatch(line []byte, sc *scanner.Scanner, opts ResponseScanOptions, includeDLP bool) (jsonrpc.ScanVerdict, bool) {
 	var batch []json.RawMessage
 	if err := json.Unmarshal(line, &batch); err != nil {
-		return jsonrpc.ScanVerdict{Clean: false, Error: fmt.Sprintf("invalid JSON batch: %v", err)}, false
+		return jsonrpc.ScanVerdict{Clean: false, Error: messageParseRefusalReason(err)}, false
 	}
 
 	return scanBatchElements(batch, func(elem []byte) jsonrpc.ScanVerdict {
@@ -1091,7 +1091,7 @@ func ScanStreamResult(r io.Reader, w io.Writer, sc *scanner.Scanner, jsonOutput 
 
 		verdict, lineFound := scanStreamResponse([]byte(line), sc, toolCfg)
 		verdict.Line = lineNum
-		verdict.Scanned = scanVerdictScopes([]byte(line), toolCfg, verdict)
+		verdict.Scanned = scanVerdictScopes([]byte(line), toolCfg, verdict, sc.PromptInjectionMode() == config.ActionAllow)
 
 		// An Unscanned field family (e.g. tool scanning explicitly disabled)
 		// is not a protocol error, but the line still was not fully
@@ -1202,7 +1202,7 @@ func scanStreamResponse(line []byte, sc *scanner.Scanner, toolCfg *tools.ToolSca
 	if len(trimmed) > 0 && trimmed[0] == '[' {
 		var batch []json.RawMessage
 		if err := json.Unmarshal(trimmed, &batch); err != nil {
-			return jsonrpc.ScanVerdict{Clean: false, Error: fmt.Sprintf("invalid JSON batch: %v", err)}, false
+			return jsonrpc.ScanVerdict{Clean: false, Error: messageParseRefusalReason(err)}, false
 		}
 		return scanBatchElements(batch, func(elem []byte) jsonrpc.ScanVerdict {
 			verdict, _ := scanStreamResponseObject(elem, sc, toolCfg)
@@ -1241,7 +1241,7 @@ func scanStreamResponseObject(line []byte, sc *scanner.Scanner, toolCfg *tools.T
 	return verdict, !verdict.Clean && verdict.Error == ""
 }
 
-func scanVerdictScopes(line []byte, toolCfg *tools.ToolScanConfig, verdict jsonrpc.ScanVerdict) []string {
+func scanVerdictScopes(line []byte, toolCfg *tools.ToolScanConfig, verdict jsonrpc.ScanVerdict, wordingOff bool) []string {
 	// An incomplete scan completed no scope. Listing response injection and DLP
 	// on an error verdict claims two checks finished when the line was never
 	// fully inspected.
@@ -1249,6 +1249,10 @@ func scanVerdictScopes(line []byte, toolCfg *tools.ToolScanConfig, verdict jsonr
 		return nil
 	}
 	scopes := []string{jsonrpc.ScanScopeResponseInjection, jsonrpc.ScanScopeResponseDLP}
+	if wordingOff {
+		// No wording rule was on, so nothing read the text for injection.
+		scopes = scopes[1:]
+	}
 	if toolCfg != nil && hasScannableToolsList(line) {
 		scopes = append(scopes, jsonrpc.ScanScopeToolScanning)
 	}
@@ -1289,6 +1293,9 @@ type A2AResponseOpts struct {
 	// was accepted as the new baseline. It must not change the scan verdict:
 	// adoption remains clean, while the transport records the audit event.
 	OnCardDriftAdopted func()
+	// OnCardBaselineCommitted observes a first-seen or drift-adopted baseline
+	// after the write has applied and before the transport delivers the card.
+	OnCardBaselineCommitted func()
 	// CardKey identifies the Agent Card origin for drift detection.
 	// Used for GetExtendedAgentCard / agent/getAuthenticatedExtendedCard
 	// responses and for card-shaped results when the method is unknown.
@@ -1310,10 +1317,11 @@ type A2AResponseOpts struct {
 // scanContext returns the context for one A2A response scan, bounded by
 // ScanTimeout when it is positive.
 func (o *A2AResponseOpts) scanContext() (context.Context, context.CancelFunc) {
+	ctx := o.ScanOpts.scanContext()
 	if o.ScanTimeout > 0 {
-		return context.WithTimeout(o.ScanOpts.scanContext(), o.ScanTimeout)
+		return context.WithTimeout(ctx, o.ScanTimeout)
 	}
-	return o.ScanOpts.scanContext(), func() {}
+	return ctx, func() {}
 }
 
 // ScanResponseA2A scans a JSON-RPC 2.0 response with optional A2A-aware
@@ -1373,13 +1381,13 @@ func validateA2AResponseEnvelope(line []byte) (jsonrpc.ScanVerdict, bool) {
 	}
 	var rpc jsonrpc.RPCResponse
 	if err := json.Unmarshal(trimmed, &rpc); err != nil {
-		return jsonrpc.ScanVerdict{Clean: false, Error: fmt.Sprintf("invalid JSON: %v", err)}, false
+		return jsonrpc.ScanVerdict{Clean: false, Error: messageParseRefusalReason(err)}, false
 	}
 	if rpc.JSONRPC != jsonrpc.Version {
 		return jsonrpc.ScanVerdict{
 			ID:    rpc.ID,
 			Clean: false,
-			Error: fmt.Sprintf("not a JSON-RPC 2.0 response: jsonrpc=%q", rpc.JSONRPC),
+			Error: "not a JSON-RPC 2.0 response",
 		}, false
 	}
 	return jsonrpc.ScanVerdict{ID: rpc.ID, Clean: true}, false
@@ -1477,7 +1485,7 @@ func mergeA2AResponseVerdicts(verdict, joined jsonrpc.ScanVerdict) jsonrpc.ScanV
 func scanAgentCardRPCResponse(line []byte, sc *scanner.Scanner, a2aOpts *A2AResponseOpts, rpcID json.RawMessage, joined jsonrpc.ScanVerdict) (jsonrpc.ScanVerdict, bool) {
 	var rpc jsonrpc.RPCResponse
 	if err := json.Unmarshal(line, &rpc); err != nil {
-		return jsonrpc.ScanVerdict{Clean: false, Error: fmt.Sprintf("invalid JSON: %v", err)}, false
+		return jsonrpc.ScanVerdict{Clean: false, Error: messageParseRefusalReason(err)}, false
 	}
 	// Scan error payloads: a malicious server can inject content via
 	// error.message and error.data. Don't skip scanning just because
@@ -1497,6 +1505,9 @@ func scanAgentCardRPCResponse(line []byte, sc *scanner.Scanner, a2aOpts *A2AResp
 		ctx, rpc.Result, sc,
 		a2aOpts.Baseline, a2aOpts.CardKey, agentCardScanOptions{cfg: a2aOpts.Cfg, commitBaseline: joined.Clean, confirmAcceptance: a2aOpts.ConfirmCardAcceptance},
 	)
+	if (cardResult.FirstSeen || cardResult.DriftAdopted) && a2aOpts.OnCardBaselineCommitted != nil {
+		a2aOpts.OnCardBaselineCommitted()
+	}
 	if cardResult.DriftAdopted && a2aOpts.OnCardDriftAdopted != nil {
 		a2aOpts.OnCardDriftAdopted()
 	}
@@ -1599,7 +1610,7 @@ func agentCardToVerdict(rpcID json.RawMessage, result AgentCardScanResult, cfg *
 	}
 
 	kinds := ResponseTaintFindingKinds(verdict)
-	if result.BaselineCapacityExceeded || (result.DriftDetected && !result.DriftAdopted) {
+	if result.BaselineCapacityExceeded || result.DriftRejected || result.SignatureFailed {
 		kinds = session.MergeFindingKinds(kinds, []session.HostileFindingKind{session.FindingAgentCard})
 	}
 	if len(kinds) == 0 {
@@ -1700,7 +1711,8 @@ type ProvenanceVerdict struct {
 	// Results contains per-tool verification outcomes.
 	Results []provenance.VerificationResult
 	// Error describes why blocking was triggered (empty when clean or warn-only).
-	Error string
+	Error       string
+	configError bool
 }
 
 // VerifyToolsListProvenance runs cryptographic provenance verification on a
@@ -1717,9 +1729,10 @@ func VerifyToolsListProvenance(response []byte, cfg *config.MCPToolProvenance) P
 	vcfg, err := mapProvenanceConfig(cfg)
 	if err != nil {
 		return ProvenanceVerdict{
-			Block:  true,
-			Action: cfg.Action,
-			Error:  fmt.Sprintf("provenance config error: %v", err),
+			Block:       true,
+			Action:      cfg.Action,
+			Error:       fmt.Sprintf("provenance config error: %v", err),
+			configError: true,
 		}
 	}
 

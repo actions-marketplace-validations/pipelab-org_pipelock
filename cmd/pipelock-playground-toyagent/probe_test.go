@@ -11,6 +11,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/luckyPipewrench/pipelock/internal/testport"
+
 	"github.com/luckyPipewrench/pipelock/internal/playground"
 )
 
@@ -70,9 +72,7 @@ func TestRunProbe_OpenAndRefused(t *testing.T) {
 	}()
 	openTarget := ln.Addr().String()
 
-	// ... and a port nothing listens on. Connection refused is reachable, not
-	// kernel containment.
-	const closedTarget = "127.0.0.1:1"
+	closedTarget := testport.Addr(t)
 
 	var out, errOut bytes.Buffer
 	if err := runProbe(t.Context(), &out, &errOut, openTarget+", "+closedTarget); err != nil {

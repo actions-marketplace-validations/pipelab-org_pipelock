@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"maps"
 	"os"
 	"path/filepath"
@@ -27,9 +28,12 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/evidence"
 	"github.com/luckyPipewrench/pipelock/internal/evidence/display"
 	"github.com/luckyPipewrench/pipelock/internal/evidence/endproof"
+	"github.com/luckyPipewrench/pipelock/internal/evidence/receiptinput"
 	"github.com/luckyPipewrench/pipelock/internal/fleetreceipt"
 	"github.com/luckyPipewrench/pipelock/internal/posture"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
+	"github.com/luckyPipewrench/pipelock/internal/receipt/v3"
+	receiptv3 "github.com/luckyPipewrench/pipelock/internal/receipt/v3/command"
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
 	sigutil "github.com/luckyPipewrench/pipelock/internal/signing"
 )
@@ -58,14 +62,19 @@ func VerifyReceiptCmd() *cobra.Command {
 	var requireSeal bool
 	var allowPrefix, jsonOutput bool
 	var expectHead string
-	var expectSeq uint64
+	var expectSeq receiptv3.SeqFlag
+	var v3Flags receiptv3.Flags
 
 	cmd := &cobra.Command{
-		Use:   "verify-receipt [file]",
+		Use:   "verify-receipt [file ...]",
 		Short: "Verify a signed action receipt or receipt chain",
-		Long: `Verifies Ed25519 signatures on action receipts and Fleet Receipt Reports.
+		Long: `Verifies Ed25519 signatures on ActionReceipt v1, EvidenceReceipt v2, Receipt v3 and Fleet Receipt Reports.
 
-For a single receipt JSON file: verifies the signature and prints details.
+For v3, pass the stream files or --chain DIR. The command emits the canonical
+verification result. With --format v3, one file may use a different name.
+
+For a single receipt, give a regular JSON file up to 8 MiB. Save piped input
+to a regular file before verification.
 For a flight recorder JSONL file: extracts all receipts and verifies the
 receipt hash chain (prev_hash linkage, seq continuity, signatures). Pass
 --whole-recorder to also verify every recorder entry present, its taxonomy,
@@ -73,7 +82,7 @@ and the transcript_root seal. For a multi-file chain spanning restarts or
 rotations, pass --chain DIR.
 
 A current run writes an ActionReceipt v1 chain and an EvidenceReceipt v2
-chain into the same files; every mode verifies both, and the result is valid
+chain into the same files; chain modes verify both, and the result is valid
 only when every chain present verifies. A single file must hold the session
 its name claims, and its recorder entry hash chain must hold from genesis.
 
@@ -109,7 +118,19 @@ passed explicitly. Alternatively, pass --rotation-endorsement for each
 old-key-signed rotation authorization and pin only the genesis root key. The
 endorsement path never uses trust-on-first-use: at least one --key is required.
 
-For chains, exit 0 = integrity verified and the end proven for the declared scope; exit 3 = VALID PREFIX, END UNPROVEN. --allow-prefix returns 0 for that prefix while keeping its label. JSON reports integrity, end_proof, scope, and signer trust separately. Session closes and whole-recorder transcript roots with trailing signed checkpoints in per-run sessions, group closes, or independently supplied --expect-head/--expect-seq establish the corresponding endpoint. Restart links, recovery seals, and closes in a legacy shared session such as "proxy" do not. Fleet-report signatures are verified, but current fleet-report formats do not prove a final chain endpoint, so verification reports VALID PREFIX, END UNPROVEN and exits 3 by default. --allow-prefix returns 0 for a valid fleet-report prefix while retaining that label; fleet reports do not accept --expect-head or --expect-seq.
+For v1/v2 chains, exit 0 = integrity verified and the end proven for the declared scope; exit 3 = VALID PREFIX, END UNPROVEN. --allow-prefix returns 0 for that prefix while keeping its label. JSON reports integrity, end_proof, scope, and signer trust separately. Session closes and whole-recorder transcript roots with trailing signed checkpoints in per-run sessions, group closes, or independently supplied --expect-head/--expect-seq establish the corresponding endpoint. Restart links, recovery seals, and closes in a legacy shared session such as "proxy" do not. Without a pinned --key, chains exit 1 unless --allow-unpinned is set, even with --allow-prefix.
+
+For a fleet report with a signer label, pass exactly one --key for that signer.
+The verifier can check an unpinned report only when the signer ID is the public key in hex.
+That check does not establish trust and exits 1 unless --allow-unpinned is set.
+A verified, pinned fleet report exits 3 by default because neither format proves
+the end of the chain. --allow-prefix returns 0 for a valid prefix and keeps the label
+VALID PREFIX, END UNPROVEN. Fleet reports do not accept --expect-head or --expect-seq.
+
+For v3, INCOMPLETE or UNSUPPORTED evidence exits 3, as does a valid prefix
+with an unproven end by default. --allow-prefix accepts only the prefix.
+Otherwise, without a pinned --key it exits 1 unless --allow-unpinned is set.
+Results with accepted gaps may also exit 0. Invalid evidence exits 1; usage or configuration errors exit 2.
 
 Exit 0 = the receipt is valid and the requested report was delivered; exit 1 = invalid, malformed, refused (a symlink inside an evidence directory, an entry filed under the wrong session), or report delivery failed; exit 2 = usage or configuration error, such as a malformed --key or a missing directory.
 
@@ -122,9 +143,55 @@ Examples:
   pipelock verify-receipt fleet-receipt.dsse.json --fleet-report --key fleet-report.pub
   pipelock verify-receipt receipt.json --allow-unpinned`,
 		Args: func(_ *cobra.Command, args []string) error {
+			if chainDir == "" && len(args) > 1 {
+				return nil
+			}
 			return validateReceiptSourceArgs(args, chainDir)
 		},
-		RunE: func(cmd *cobra.Command, args []string) (retErr error) {
+		RunE: cliutil.WithOperatorPaths(func(cmd *cobra.Command, args []string) (retErr error) {
+			if chainDir == "" && locationID != "" {
+				return configError(errors.New("--location requires --chain"))
+			}
+			targetDir := chainDir
+			if chainDir != "" {
+				resolved, err := receiptv3.ResolveDirectory(chainDir, locationID)
+				if err != nil {
+					resolved = ""
+				}
+				targetDir = resolved
+			}
+			claimed, detectErr := v3Flags.Detect(args, targetDir, expectSeq)
+			if detectErr != nil {
+				return configError(detectErr)
+			}
+			if claimed {
+				if wholeRecorder || requireSeal {
+					flag := "--whole-recorder"
+					if requireSeal && !wholeRecorder {
+						flag = "--require-seal"
+					}
+					return configError(fmt.Errorf("%s: receipt v3 has no whole-recorder proof in this release; a v3 stream's close can bind the operational log's root, and checking the log against that root is not offered yet", flag))
+				}
+				keys, err := resolveExpectedKeyHexes(expectedKeys)
+				if err != nil {
+					return configError(fmt.Errorf("loading public key: %w", err))
+				}
+				legacy := v3.LegacySelection{Group: groupID}
+				if cmd.Flags().Changed("session") {
+					legacy.Session = sessionID
+				}
+				return v3Flags.Run(cmd, receiptv3.Input{
+					Paths: args, Directory: targetDir, Keys: keys, Head: expectHead,
+					Seq: expectSeq, SeqSet: cmd.Flags().Changed("expect-seq"),
+					AllowPrefix: allowPrefix, AllowUnpinned: allowUnpinned,
+					LegacyOptions: allowUnanchoredSeal || fleetReport ||
+						cleanReport != "" || posturePath != "" || postureKey != "" || showRaw || hexdump || len(endorsementPaths) > 0,
+					LegacySelection: legacy,
+				})
+			}
+			if len(args) > 1 {
+				return validateReceiptSourceArgs(args, chainDir)
+			}
 			out := &firstOutputErrWriter{w: cmd.OutOrStdout()}
 			var reports []chainCLIReport
 			if jsonOutput {
@@ -138,7 +205,7 @@ Examples:
 			}
 			var expectedSeq *uint64
 			if cmd.Flags().Changed("expect-seq") {
-				expectedSeq = &expectSeq
+				expectedSeq = &expectSeq.Legacy
 			}
 			if (expectHead != "" || expectedSeq != nil || jsonOutput) && (fleetReport || (jsonOutput && cleanReport != "") || (chainDir == "" && (len(args) == 0 || !strings.HasSuffix(args[0], ".jsonl")))) {
 				return configError(errors.New("end-proof and JSON flags require a receipt chain"))
@@ -157,13 +224,26 @@ Examples:
 				return configError(fmt.Errorf("--key was provided but no valid signer keys were resolved"))
 			}
 			var resolvedLocation *recorder.EvidenceLocation
+			var resolvedLocations []recorder.EvidenceLocation
 			if chainDir != "" && !fleetReport {
-				location, locationErr := recorder.ResolveEvidenceLocation(chainDir, locationID)
+				locations, locationErr := recorder.ResolveVerifyLocations(chainDir, locationID)
 				if locationErr != nil {
+					var claimed *fs.PathError
+					if errors.Is(locationErr, recorder.ErrLegacyEvidenceFormat) && errors.As(locationErr, &claimed) {
+						dir := filepath.Dir(claimed.Path)
+						if !filepath.IsAbs(dir) {
+							dir = filepath.Join(chainDir, dir)
+						}
+						return evidenceReadError(fmt.Errorf("%w at %q; run 'pipelock verify-receipt --chain %s' with the trusted signer key", recorder.ErrLegacyEvidenceFormat, dir, dir))
+					}
 					return evidenceReadError(fmt.Errorf("extracting session receipts: resolve evidence location: %w", locationErr))
 				}
-				resolvedLocation = &location
-				chainDir = location.Dir
+				resolvedLocations = locations
+				resolvedLocation = &resolvedLocations[0]
+				chainDir = resolvedLocation.Dir
+			}
+			if len(resolvedLocations) > 1 && (groupID != "" || cleanReport != "" || cmd.Flags().Changed("session") || expectHead != "" || expectedSeq != nil) {
+				return configError(errors.New("multiple epoch locations present; pass --location to select one epoch for --session, --group, --clean-report, or endpoint pins"))
 			}
 			if groupID != "" {
 				if resolvedLocation == nil || len(args) != 0 || cmd.Flags().Changed("session") || cleanReport != "" || fleetReport || wholeRecorder || len(endorsementPaths) > 0 || allowUnpinned || expectHead != "" || expectedSeq != nil {
@@ -254,44 +334,56 @@ Examples:
 				return outputResult(out, verifyFleetReportWithOptions(out, args[0], trustedKeys, allowUnpinned, allowPrefix))
 			}
 			if resolvedLocation != nil && cleanReport == "" {
-				sessionBase := sessionID
-				if base, ok := receipt.RunSessionBase(sessionBase); ok {
-					sessionBase = base
-				}
-				var matchingGroup bool
-				groupSummary, groupErr := receipt.VerifyReceiptGroups(resolvedLocation.Dir, trustedKeys, func(result receipt.ReceiptGroupResult) error {
-					if result.BaseSession == sessionBase {
-						reports = append(reports, newChainCLIReport(chainCLIReport{Path: result.GroupID, Valid: result.Verdict == receipt.GroupValid, RootHash: result.CloseManifestSHA}, trustedKeys, "receipt_group", []string{"receipt_group_close"}))
-						matchingGroup = true
+				explicit := cmd.Flags().Changed("session")
+				continuityDirs := make([]string, 0, len(resolvedLocations))
+				if len(resolvedLocations) > 1 {
+					for _, loc := range resolvedLocations {
+						continuityDirs = append(continuityDirs, loc.Dir)
 					}
-					_, writeErr := fmt.Fprintf(out, "%s %s: %d shards; open=%s close=%s\n", result.Verdict, result.GroupID, result.ShardCount, result.OpenManifestSHA, result.CloseManifestSHA)
-					return writeErr
-				})
-				if out.err != nil {
-					return out.err
-				}
-				if groupErr != nil {
-					verdict := receipt.GroupInvalid
-					if recorder.IsEvidenceUnavailable(groupErr) {
-						verdict = receipt.GroupIncomplete
+				} else if locationID != "" {
+					allLocs, discErr := recorder.DiscoverEvidenceLocations(resolvedLocation.Root)
+					if discErr != nil {
+						return outputResult(out, evidenceReadError(fmt.Errorf("resolve restart continuity locations: %w", discErr)))
 					}
-					_, _ = fmt.Fprintf(out, "%s inventory: %v\n", verdict, groupErr)
-					return evidenceReadError(fmt.Errorf("receipt group inventory failed: %w", groupErr))
+					if len(allLocs) > 1 && recorder.IsEpochManagedLocations(allLocs) {
+						for _, loc := range allLocs {
+							continuityDirs = append(continuityDirs, loc.Dir)
+						}
+					}
 				}
-				if groupSummary.Incomplete > 0 || groupSummary.Invalid > 0 {
-					return evidenceReadError(fmt.Errorf("receipt group verification failed: %d incomplete and %d invalid group result(s)", groupSummary.Incomplete, groupSummary.Invalid))
+				if len(continuityDirs) > 1 {
+					base := sessionID
+					if b, ok := receipt.RunSessionBase(base); ok {
+						base = b
+					}
+					sharedReport, sharedErr := receipt.VerifyBaseDirs(continuityDirs, base, receipt.BaseVerifyOptions{
+						TrustedKeys:                 trustedKeys,
+						Endorsements:                verifyOpts.RotationEndorsements,
+						ExcludeReceiptGroupSessions: true,
+					})
+					if sharedErr != nil {
+						return outputResult(out, evidenceReadError(fmt.Errorf("restart continuity check incomplete: %w", sharedErr)))
+					}
+					verifyOpts.SharedBaseReport = &sharedReport
 				}
-				verifyOpts.ExcludeReceiptGroups = groupSummary.Groups > 0
-				verifyOpts.ReceiptGroupForBase = matchingGroup
+				var result error
+				for _, loc := range resolvedLocations {
+					locErr := verifyReceiptLocation(out, loc, trustedKeys, verifyOpts, explicit, wholeRecorder)
+					if locErr != nil && len(resolvedLocations) > 1 {
+						label := loc.ID
+						if label == "" {
+							label = "."
+						}
+						locErr = fmt.Errorf("epoch location %s: %w", label, locErr)
+					}
+					result = preferChainError(result, locErr)
+				}
+				if verifyOpts.SharedBaseReport != nil && !verifyOpts.SharedBaseReport.Healthy() && (result == nil || cliutil.ExitCodeOf(result) == endproof.ExitPrefix) {
+					result = cliutil.ExitCodeError(cliutil.ExitGeneral, errors.New("restart continuity findings present"))
+				}
+				return outputResult(out, result)
 			}
 			if resolvedLocation != nil {
-				if cleanReport == "" {
-					if wholeRecorder {
-						verifyOpts.RequireSeal = requireSeal
-						return outputResult(out, verifyWholeRecorderDir(out, *resolvedLocation, sessionID, cmd.Flags().Changed("session"), trustedKeys, verifyOpts))
-					}
-					return outputResult(out, verifyChainDirWithContinuity(out, *resolvedLocation, sessionID, cmd.Flags().Changed("session"), trustedKeys, verifyOpts))
-				}
 				if !cmd.Flags().Changed("session") {
 					sessionID, err = resolveOneReceiptSession(*resolvedLocation, sessionID)
 					if err != nil {
@@ -302,7 +394,7 @@ Examples:
 				var evidenceReceipts []contractreceipt.EvidenceReceipt
 				readErr := recorder.WithSessionHistorySnapshot(*resolvedLocation, sessionID, func() error {
 					var readErr error
-					receipts, evidenceReceipts, readErr = readReceiptSessionChains(*resolvedLocation, sessionID)
+					receipts, evidenceReceipts, readErr = receipt.ReadSessionChains(*resolvedLocation, sessionID)
 					return readErr
 				})
 				if readErr != nil {
@@ -354,7 +446,7 @@ Examples:
 			// Single receipt JSON file: a lone receipt has no chain to walk,
 			// so it verifies against the first supplied key (or its own).
 			return outputResult(out, verifySingleReceiptDetailed(out, path, firstOrEmpty(trustedKeys), verifyOpts))
-		},
+		}),
 	}
 
 	cmd.Flags().StringArrayVar(&expectedKeys, "key", nil, "trusted signer public key (hex or file path); repeat for rotated chains")
@@ -365,7 +457,8 @@ Examples:
 	cmd.Flags().BoolVar(&allowPrefix, "allow-prefix", false, "return success for a valid prefix while reporting its unproven end")
 	cmd.Flags().BoolVar(&jsonOutput, "json", false, "emit integrity, end proof, scope, and signer trust as JSON for chains")
 	cmd.Flags().StringVar(&expectHead, "expect-head", "", "require the selected chain tip to equal this independently known receipt hash")
-	cmd.Flags().Var(endproof.SeqFlag{Seq: &expectSeq}, "expect-seq", "require this independently known final sequence for the selected chain")
+	v3Flags.Bind(cmd)
+	cmd.Flags().Var(&expectSeq, "expect-seq", "require this independently known final sequence for the selected chain")
 	cmd.Flags().BoolVar(&wholeRecorder, "whole-recorder", false, "verify every present recorder entry and transcript-root seal")
 	cmd.Flags().BoolVar(&requireSeal, "require-seal", false, "with --whole-recorder, fail if any run lacks a transcript-root seal")
 	cmd.Flags().BoolVar(&allowUnpinned, "allow-unpinned", false, "allow structural-only verification without a trusted signer key")
@@ -465,6 +558,7 @@ type verifyReceiptOptions struct {
 	RotationEndorsements []receipt.RotationEndorsement
 	ExcludeReceiptGroups bool
 	ReceiptGroupForBase  bool
+	SharedBaseReport     *receipt.BaseReport
 }
 
 // resolveOneReceiptSession keeps single-chain outputs unambiguous. The clean
@@ -483,6 +577,43 @@ func resolveOneReceiptSession(location recorder.EvidenceLocation, base string) (
 	default:
 		return "", fmt.Errorf("base %q has %d receipt chains; pass --session with a run session for this single-chain output", base, len(sessions))
 	}
+}
+
+func verifyReceiptLocation(out *firstOutputErrWriter, location recorder.EvidenceLocation, trustedKeys []string, verifyOpts verifyReceiptOptions, explicit, wholeRecorder bool) error {
+	sessionID := verifyOpts.SessionID
+	sessionBase := sessionID
+	if base, ok := receipt.RunSessionBase(sessionBase); ok {
+		sessionBase = base
+	}
+	var matchingGroup bool
+	groupSummary, groupErr := receipt.VerifyReceiptGroups(location.Dir, trustedKeys, func(result receipt.ReceiptGroupResult) error {
+		if result.BaseSession == sessionBase {
+			collectChainReport(verifyOpts, newChainCLIReport(chainCLIReport{Path: result.GroupID, Valid: result.Verdict == receipt.GroupValid, RootHash: result.CloseManifestSHA}, trustedKeys, "receipt_group", []string{"receipt_group_close"}))
+			matchingGroup = true
+		}
+		_, writeErr := fmt.Fprintf(out, "%s %s: %d shards; open=%s close=%s\n", result.Verdict, result.GroupID, result.ShardCount, result.OpenManifestSHA, result.CloseManifestSHA)
+		return writeErr
+	})
+	if out.err != nil {
+		return out.err
+	}
+	if groupErr != nil {
+		verdict := receipt.GroupInvalid
+		if recorder.IsEvidenceUnavailable(groupErr) {
+			verdict = receipt.GroupIncomplete
+		}
+		_, _ = fmt.Fprintf(out, "%s inventory: %v\n", verdict, groupErr)
+		return evidenceReadError(fmt.Errorf("receipt group inventory failed: %w", groupErr))
+	}
+	if groupSummary.Incomplete > 0 || groupSummary.Invalid > 0 {
+		return evidenceReadError(fmt.Errorf("receipt group verification failed: %d incomplete and %d invalid group result(s)", groupSummary.Incomplete, groupSummary.Invalid))
+	}
+	verifyOpts.ExcludeReceiptGroups = groupSummary.Groups > 0
+	verifyOpts.ReceiptGroupForBase = matchingGroup
+	if wholeRecorder {
+		return verifyWholeRecorderDir(out, location, sessionID, explicit, trustedKeys, verifyOpts)
+	}
+	return verifyChainDirWithContinuity(out, location, sessionID, explicit, trustedKeys, verifyOpts)
 }
 
 func verifyWholeRecorderDir(out io.Writer, location recorder.EvidenceLocation, sessionID string, explicit bool, trustedKeys []string, opts verifyReceiptOptions) error {
@@ -512,11 +643,16 @@ func verifyWholeRecorderDirInner(out io.Writer, location recorder.EvidenceLocati
 		}
 		return fmt.Errorf("no recorder chains found for base %q", base)
 	}
-	report, err := receipt.VerifyBase(location.Dir, base, receipt.BaseVerifyOptions{
-		TrustedKeys: trustedKeys, Endorsements: opts.RotationEndorsements, ExcludeReceiptGroupSessions: opts.ExcludeReceiptGroups,
-	})
-	if err != nil {
-		return fmt.Errorf("restart continuity check incomplete: %w", err)
+	var report receipt.BaseReport
+	if opts.SharedBaseReport != nil {
+		report = *opts.SharedBaseReport
+	} else {
+		report, err = receipt.VerifyBase(location.Dir, base, receipt.BaseVerifyOptions{
+			TrustedKeys: trustedKeys, Endorsements: opts.RotationEndorsements, ExcludeReceiptGroupSessions: opts.ExcludeReceiptGroups,
+		})
+		if err != nil {
+			return fmt.Errorf("restart continuity check incomplete: %w", err)
+		}
 	}
 	if explicit {
 		sessions = []string{sessionID}
@@ -606,9 +742,9 @@ func verifyWholeRecorderFromFile(out io.Writer, name, path string, trustedKeys [
 		scan.add(e)
 		return nil
 	}); err != nil {
-		var torn *recorder.TornTailError
-		if errors.As(err, &torn) {
-			err = torn
+		var readErr *recorder.EvidenceFileReadError
+		if errors.As(err, &readErr) {
+			err = readErr.Unwrap()
 		}
 		return fmt.Errorf("whole-recorder verification failed: not a recorder file or recorder integrity error: %w", err)
 	}
@@ -1211,49 +1347,94 @@ func verifiedChainResult(receipts []receipt.Receipt, trustedKeys []string, opts 
 }
 
 func verifySingleReceiptDetailed(out io.Writer, path, expectedKey string, opts verifyReceiptOptions) error {
-	data, err := os.ReadFile(filepath.Clean(path))
+	data, err := cliutil.ReadVerifierFile(path)
 	if err != nil {
 		return fmt.Errorf("reading receipt: %w", err)
 	}
+	isEvidence, err := receipt.IsStandaloneEvidenceReceipt(data)
+	if err != nil {
+		return fmt.Errorf("parsing receipt: %w", err)
+	}
+	if isEvidence {
+		return verifySingleEvidenceReceipt(out, path, data, expectedKey, opts)
+	}
+	return verifySingleActionReceipt(out, path, data, expectedKey, opts)
+}
 
+func verifySingleActionReceipt(out io.Writer, path string, data []byte, expectedKey string, opts verifyReceiptOptions) error {
 	r, err := receipt.Unmarshal(data)
 	if err != nil {
 		return fmt.Errorf("parsing receipt: %w", err)
 	}
-
 	if expectedKey == "" {
-		if err := receipt.VerifyInternalConsistencyOnly(r); err != nil {
-			_, _ = fmt.Fprintf(out, "FAILED: %s: %v\n", path, err)
-			return fmt.Errorf("verification failed: %w", err)
-		}
-		_, _ = fmt.Fprintf(out, "UNPINNED: %s\n", path)
-		_, _ = fmt.Fprintln(out, unpinnedReceiptBanner)
-		if !opts.AllowUnpinned {
-			printReceiptDetails(out, r, opts.Print)
-			printReceiptLimits(out)
-			if err := printContainmentForReceipts(out, []receipt.Receipt{r}, opts.Posture); err != nil {
-				return err
-			}
-			return fmt.Errorf("verification unpinned: pass --key for provenance or --allow-unpinned for structural-only verification")
-		}
-		printReceiptDetails(out, r, opts.Print)
-		printReceiptLimits(out)
-		if err := printContainmentForReceipts(out, []receipt.Receipt{r}, opts.Posture); err != nil {
-			return err
-		}
-		return nil
+		err = receipt.VerifyInternalConsistencyOnly(r)
+	} else {
+		err = receipt.VerifyWithKey(r, expectedKey)
 	}
+	if err := printSingleReceiptStatus(out, path, expectedKey == "", err); err != nil {
+		return err
+	}
+	printReceiptDetails(out, r, opts.Print)
+	var postureSummary receiptPostureSummary
+	postureSummary.add(r)
+	return finishSingleReceipt(out, expectedKey == "", postureSummary, opts)
+}
 
-	if err := receipt.VerifyWithKey(r, expectedKey); err != nil {
+func verifySingleEvidenceReceipt(out io.Writer, path string, data []byte, expectedKey string, opts verifyReceiptOptions) error {
+	r, err := contractreceipt.ParseEvidenceReceipt(data)
+	if err != nil {
+		return fmt.Errorf("parsing evidence receipt: %w", err)
+	}
+	if err := printSingleReceiptStatus(out, path, expectedKey == "", receipt.VerifyEvidenceReceipt(r, expectedKey)); err != nil {
+		return err
+	}
+	printReceiptDisplayField(out, "  Event ID:    ", r.EventID, opts.Print)
+	_, _ = fmt.Fprintf(out, "  Payload kind: %s\n", r.PayloadKind)
+	_, _ = fmt.Fprintf(out, "  Timestamp:   %s\n", r.Timestamp.UTC().Format(time.RFC3339Nano))
+	_, _ = fmt.Fprintf(out, "  Signer:      %s\n", r.Signature.SignerKeyID)
+	_, _ = fmt.Fprintf(out, "  Chain seq:   %d\n", r.ChainSeq)
+	printReceiptDisplayField(out, "  Chain prev:  ", r.ChainPrevHash, opts.Print)
+	if r.PolicyHash != "" {
+		printReceiptDisplayField(out, "  Policy Hash: ", r.PolicyHash, opts.Print)
+	}
+	_, _ = fmt.Fprintln(out, "  Scope:       Single receipt. Chain continuity and completeness are unverified.")
+	printReceiptLimits(out)
+	// A standalone v2 envelope has no signed session binding for a posture
+	// capsule, so no containment grade can be tied to this event.
+	_, _ = fmt.Fprintln(out, standaloneEvidenceContainmentLine)
+	if opts.Posture.Path != "" {
+		_, _ = fmt.Fprintln(out, "  containment reason: --posture is not applied to a standalone EvidenceReceipt v2")
+	}
+	return unpinnedSingleReceiptResult(expectedKey == "", opts)
+}
+
+const standaloneEvidenceContainmentLine = "Containment: NOT ASSESSED (a standalone EvidenceReceipt v2 does not bind a posture capsule to its session)"
+
+func printSingleReceiptStatus(out io.Writer, path string, unpinned bool, err error) error {
+	if err != nil {
 		_, _ = fmt.Fprintf(out, "FAILED: %s: %v\n", path, err)
 		return fmt.Errorf("verification failed: %w", err)
 	}
+	if unpinned {
+		_, _ = fmt.Fprintf(out, "UNPINNED: %s\n", path)
+		_, _ = fmt.Fprintln(out, unpinnedReceiptBanner)
+	} else {
+		_, _ = fmt.Fprintf(out, "OK: %s\n", path)
+	}
+	return nil
+}
 
-	_, _ = fmt.Fprintf(out, "OK: %s\n", path)
-	printReceiptDetails(out, r, opts.Print)
+func finishSingleReceipt(out io.Writer, unpinned bool, summary receiptPostureSummary, opts verifyReceiptOptions) error {
 	printReceiptLimits(out)
-	if err := printContainmentForReceipts(out, []receipt.Receipt{r}, opts.Posture); err != nil {
+	if err := printContainmentForSummary(out, summary, opts.Posture); err != nil {
 		return err
+	}
+	return unpinnedSingleReceiptResult(unpinned, opts)
+}
+
+func unpinnedSingleReceiptResult(unpinned bool, opts verifyReceiptOptions) error {
+	if unpinned && !opts.AllowUnpinned {
+		return fmt.Errorf("verification unpinned: pass --key for provenance or --allow-unpinned for structural-only verification")
 	}
 	return nil
 }
@@ -1479,14 +1660,19 @@ func verifyChainDirWithContinuityInner(out io.Writer, location recorder.Evidence
 		}
 		return verifyChainFromResolvedSessionDirDetailed(out, location, sessionID, trustedKeys, opts)
 	}
-	report, err := receipt.VerifyBase(location.Dir, base, receipt.BaseVerifyOptions{
-		TrustedKeys:                 trustedKeys,
-		Endorsements:                opts.RotationEndorsements,
-		ExcludeReceiptGroupSessions: opts.ExcludeReceiptGroups,
-	})
-	if err != nil {
-		_, _ = fmt.Fprintf(out, "RESTART CONTINUITY INCOMPLETE: %s: %v\n", location.Dir, err)
-		return fmt.Errorf("restart continuity check incomplete: %w", err)
+	var report receipt.BaseReport
+	if opts.SharedBaseReport != nil {
+		report = *opts.SharedBaseReport
+	} else {
+		report, err = receipt.VerifyBase(location.Dir, base, receipt.BaseVerifyOptions{
+			TrustedKeys:                 trustedKeys,
+			Endorsements:                opts.RotationEndorsements,
+			ExcludeReceiptGroupSessions: opts.ExcludeReceiptGroups,
+		})
+		if err != nil {
+			_, _ = fmt.Fprintf(out, "RESTART CONTINUITY INCOMPLETE: %s: %v\n", location.Dir, err)
+			return fmt.Errorf("restart continuity check incomplete: %w", err)
+		}
 	}
 	if (opts.ExpectedHead != "" || opts.ExpectedSeq != nil) && !explicit && len(chains) > 1 {
 		return configError(errors.New("endpoint pins require one selected run; pass --session"))
@@ -1595,7 +1781,7 @@ func verifyChainFromResolvedSessionDirDetailed(out io.Writer, location recorder.
 	var evidenceReceipts []contractreceipt.EvidenceReceipt
 	err := recorder.WithSessionHistorySnapshot(location, sessionID, func() error {
 		var readErr error
-		receipts, evidenceReceipts, readErr = readReceiptSessionChains(location, sessionID)
+		receipts, evidenceReceipts, readErr = receipt.ReadSessionChains(location, sessionID)
 		afterSessionEvidenceRead()
 		return readErr
 	})
@@ -2044,6 +2230,7 @@ func printReceiptDetails(out io.Writer, r receipt.Receipt, opts receiptPrintOpti
 	}
 	if r.ActionRecord.Actor != "" {
 		printReceiptDisplayField(out, "  Actor:       ", r.ActionRecord.Actor, opts)
+		_, _ = fmt.Fprintln(out, "  The actor is a recorded label. V1 omits caller authentication and how the policy was selected.")
 	}
 	if r.ActionRecord.PolicyHash != "" {
 		printReceiptDisplayField(out, "  Policy Hash: ", r.ActionRecord.PolicyHash, opts)
@@ -2131,10 +2318,6 @@ func printReceiptLimits(out io.Writer) {
 		limit, _ := evidence.ByID(id)
 		_, _ = fmt.Fprintf(out, "  Limit:      %s: %s\n", limit.ID, limit.Summary)
 	}
-}
-
-func printContainmentForReceipts(out io.Writer, receipts []receipt.Receipt, opts receiptPostureOptions) error {
-	return printContainmentForSummary(out, summarizeReceiptsForPosture(receipts), opts)
 }
 
 func printContainmentForSummary(out io.Writer, summary receiptPostureSummary, opts receiptPostureOptions) error {
@@ -2275,7 +2458,7 @@ Examples:
 		Args: func(_ *cobra.Command, args []string) error {
 			return validateReceiptSourceArgs(args, chainDir)
 		},
-		RunE: func(cmd *cobra.Command, args []string) error {
+		RunE: cliutil.WithOperatorPaths(func(cmd *cobra.Command, args []string) error {
 			if len(expectedKeys) == 0 {
 				return fmt.Errorf("--key is required: transcript roots must be verified against a trusted signer key")
 			}
@@ -2290,11 +2473,18 @@ Examples:
 			var label string
 			var receipts []receipt.Receipt
 			if chainDir != "" {
+				chainDir = cliutil.OperatorPath(chainDir)
+				if err := refuseTranscriptRootV3(chainDir, true); err != nil {
+					return err
+				}
 				location, locationErr := recorder.ResolveEvidenceLocation(chainDir, locationID)
 				if locationErr != nil {
 					return fmt.Errorf("extracting session receipts: resolve evidence location: %w", locationErr)
 				}
 				chainDir = location.Dir
+				if err := refuseTranscriptRootV3(chainDir, false); err != nil {
+					return err
+				}
 				if !cmd.Flags().Changed("session") {
 					sessionID, err = resolveOneReceiptSession(location, sessionID)
 					if err != nil {
@@ -2311,6 +2501,9 @@ Examples:
 					return fmt.Errorf("--location requires --chain")
 				}
 				path := args[0]
+				if err := refuseTranscriptRootV3(path, false); err != nil {
+					return err
+				}
 				label = path
 				var fileSessionID string
 				receipts, fileSessionID, err = receipt.ExtractReceiptsWithSessionID(path)
@@ -2341,7 +2534,7 @@ Examples:
 			_, _ = fmt.Fprintf(out, "  Start:         %s\n", root.StartTime.Format("2006-01-02T15:04:05Z"))
 			_, _ = fmt.Fprintf(out, "  End:           %s\n", root.EndTime.Format("2006-01-02T15:04:05Z"))
 			return outputResult(out, nil)
-		},
+		}),
 	}
 
 	cmd.Flags().StringArrayVar(&expectedKeys, "key", nil, "trusted signer public key (hex or file path); repeat for rotated chains")
@@ -2349,6 +2542,22 @@ Examples:
 	cmd.Flags().StringVar(&sessionID, "session", "proxy", "receipt chain session ID inside the evidence directory")
 	cmd.Flags().StringVar(&locationID, "location", "", "location path relative to the evidence directory")
 	return cmd
+}
+
+// refuseTranscriptRootV3 keeps transcript-root from printing a root for a
+// directory or file the v3 verifier claims. A missing path is left to the
+// decoder, which already names it. With resolve set, the single location a
+// location-less lookup would pick is checked as well.
+func refuseTranscriptRootV3(path string, resolve bool) error {
+	const command, reader = "transcript-root", "transcript root"
+	check := receiptinput.Refuse
+	if resolve {
+		check = receiptinput.RefuseLocation
+	}
+	if err := check(path, command, reader); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
 }
 
 func resolveExpectedKeyHex(expectedKey string) (string, error) {
@@ -2390,26 +2599,4 @@ func validateReceiptSourceArgs(args []string, chainDir string) error {
 		return fmt.Errorf("accepts 1 arg(s), received %d", len(args))
 	}
 	return nil
-}
-
-// readReceiptSessionChains runs inside the caller's session snapshot.
-func readReceiptSessionChains(location recorder.EvidenceLocation, session string) ([]receipt.Receipt, []contractreceipt.EvidenceReceipt, error) {
-	bare, err := receipt.IsBareEvidenceSession(location, session)
-	if err != nil {
-		return nil, nil, err
-	}
-	if !bare {
-		if err := recorder.VerifySessionHistoryChain(location, session); err != nil {
-			return nil, nil, err
-		}
-	}
-	evidence, err := contractreceipt.ExtractEvidenceReceiptsFromResolvedSessionDir(location, session)
-	if err != nil {
-		return nil, nil, err
-	}
-	if bare {
-		return nil, evidence, nil
-	}
-	actions, err := receipt.ExtractReceiptsFromResolvedSessionDir(location, session)
-	return actions, evidence, err
 }

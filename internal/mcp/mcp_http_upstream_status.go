@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"mime"
 	"net/http"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -167,15 +168,22 @@ func (e upstreamClientError) scanEnvelope() []byte {
 // ask to preserve, and any finding falls back to the sanitized gateway error
 // the listener returned for every 4xx before relaying existed.
 func (e upstreamClientError) scan(opts MCPProxyOpts) (bool, string) {
+	ok, finding, _ := e.scanClassified(opts)
+	return ok, finding
+}
+
+// scanClassified is scan plus whether a refusal was caused only by
+// prompt-injection wording, which must leave adaptive recovery alone.
+func (e upstreamClientError) scanClassified(opts MCPProxyOpts) (ok bool, finding string, wordingOnly bool) {
 	sc := opts.scanner()
 	if sc == nil {
-		return false, "response scanner unavailable"
+		return false, "response scanner unavailable", false
 	}
 	verdict := ScanResponseOpts(e.scanEnvelope(), sc, opts.responseScanOptions())
 	if verdict.Clean && verdict.Error == "" {
-		return true, ""
+		return true, "", false
 	}
-	return false, upstreamClientErrorFinding(verdict)
+	return false, upstreamClientErrorFinding(verdict), mcpResponseIsWordingOnly(verdict)
 }
 
 // upstreamClientErrorFinding names why a reply was withheld without echoing
@@ -209,7 +217,7 @@ func relayableMediaType(contentType string) bool {
 }
 
 // write relays the reply with its status, kept headers and body.
-func (e upstreamClientError) write(w http.ResponseWriter) {
+func (e upstreamClientError) write(w http.ResponseWriter, confirm bool) bool {
 	for name, values := range e.header {
 		for _, value := range values {
 			w.Header().Add(name, value)
@@ -224,16 +232,24 @@ func (e upstreamClientError) write(w http.ResponseWriter) {
 	}
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Content-Security-Policy", "default-src 'none'")
+	if confirm {
+		w.Header().Set("Content-Length", strconv.Itoa(len(e.body)))
+	}
 	w.WriteHeader(e.status)
-	_, _ = w.Write(e.body)
+	n, err := w.Write(e.body)
+	if listener, ok := w.(*mcpListenerDenialWriter); ok {
+		w = listener.ResponseWriter
+	}
+	return confirm && err == nil && n == len(e.body) && http.NewResponseController(w).Flush() == nil
 }
 
 // writeIfActive makes the final refusal write share the listener's revocation
 // boundary. Reading and scanning can take time; check live response gates after
 // both and before committing any upstream header or byte.
-func (e upstreamClientError) writeIfActive(w http.ResponseWriter, state *mcpListenerClientState, opts MCPProxyOpts) (bool, string, string) {
+func (e upstreamClientError) writeIfActive(w http.ResponseWriter, state *mcpListenerClientState, opts MCPProxyOpts) (bool, bool, string, string) {
 	reason := ""
 	detail := ""
+	framed := false
 	if !state.commitIfActive(func() {
 		if opts.checkServerIdentity() != nil {
 			reason = "upstream identity changed"
@@ -248,9 +264,15 @@ func (e upstreamClientError) writeIfActive(w http.ResponseWriter, state *mcpList
 			detail = mcpAdaptiveBlockMessage(opts.Rec, opts.adaptiveCfg(), "mcp_response_scan", nil)
 			return
 		}
-		withListenerWriteDeadline(w, listenerDownstreamWriteTimeout, func() { e.write(w) })
+		if listener, ok := w.(*mcpListenerDenialWriter); ok && !listener.claimEffectReply() {
+			reason = "listener reply already claimed"
+			return
+		}
+		withListenerWriteDeadline(w, func() {
+			framed = e.write(w, opts.receiptEffects.enabled)
+		})
 	}) {
-		return false, "listener state revoked", ""
+		return false, false, "listener state revoked", ""
 	}
-	return reason == "", reason, detail
+	return reason == "", framed, reason, detail
 }

@@ -125,7 +125,7 @@ This is not optional. Without encoding-aware matching, DLP is trivially bypassed
 
 ## Response Scanning
 
-Detect prompt injection in fetched content and MCP tool results.
+Match operator-chosen wording in fetched content and MCP tool results. A match shows that the words appeared. It doesn't detect prompt injection. Pipelock's built-in wording rules are opt-in.
 
 ```yaml
 response:
@@ -148,7 +148,7 @@ response:
 | `block` | Reject the response entirely |
 | `strip` | Remove matched text, return the rest |
 | `warn` | Log the finding, return content unchanged |
-| `ask` | Pause for human approval (requires interactive terminal) |
+| `ask` | Deprecated; interactive traffic approval is retired and fails closed as `block` |
 
 ### Normalization Requirements
 
@@ -158,7 +158,7 @@ Implementations SHOULD apply these normalizations before pattern matching (in or
 3. Map confusable characters to ASCII equivalents
 4. Strip combining marks
 
-Without normalization, injection detection is trivially bypassed with Unicode tricks.
+Without normalization, wording rules are trivially bypassed with Unicode tricks.
 
 ## MCP Hooks
 

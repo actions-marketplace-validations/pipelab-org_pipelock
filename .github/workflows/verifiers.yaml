@@ -20,15 +20,18 @@ on:
       - 'cmd/pipelock/**'
       - 'cmd/pipelock-verifier/**'
       - 'cmd/pipelock-verifier-wasm/**'
+      - 'configs/**'
       - 'deploy/wasm-verify/**'
       - 'Makefile'
       - 'internal/**'
       - 'docs/specs/**'
       - 'sdk/verifiers/**'
       - 'sdk/audit-packet/**'
+      - 'sdk/receipt-v3/**'
       - 'sdk/conformance/**'
       - 'release/verifier-installers.json'
       - 'scripts/release-verifier-install-gate.sh'
+      - 'scripts/release-verifier-install-gate-lib.sh'
       - '.github/workflows/verifiers.yaml'
   pull_request:
     paths:
@@ -39,15 +42,18 @@ on:
       - 'cmd/pipelock/**'
       - 'cmd/pipelock-verifier/**'
       - 'cmd/pipelock-verifier-wasm/**'
+      - 'configs/**'
       - 'deploy/wasm-verify/**'
       - 'Makefile'
       - 'internal/**'
       - 'docs/specs/**'
       - 'sdk/verifiers/**'
       - 'sdk/audit-packet/**'
+      - 'sdk/receipt-v3/**'
       - 'sdk/conformance/**'
       - 'release/verifier-installers.json'
       - 'scripts/release-verifier-install-gate.sh'
+      - 'scripts/release-verifier-install-gate-lib.sh'
       - '.github/workflows/verifiers.yaml'
 
 concurrency:
@@ -58,6 +64,83 @@ permissions:
   contents: read
 
 jobs:
+  changes:
+    name: Select non-Go verifier jobs
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      typescript: ${{ steps.filter.outputs.typescript }}
+      rust: ${{ steps.filter.outputs.rust }}
+      drift: ${{ steps.filter.outputs.drift }}
+    steps:
+      - name: Checkout pipelock
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Classify changed paths
+        id: filter
+        run: |
+          set -euo pipefail
+          # Only a successful diff of a two-parent PR merge may skip jobs.
+          # Process substitution would hide git diff failures from pipefail.
+          typescript=true
+          rust=true
+          drift=true
+          if [ "${GITHUB_EVENT_NAME:-}" = "pull_request" ] &&
+             parents_line=$(git rev-list --parents -n 1 HEAD) &&
+             read -r -a parents <<< "$parents_line" &&
+             [ "${#parents[@]}" -eq 3 ] &&
+             git diff --name-only --no-renames -z "${parents[1]}" HEAD > "$RUNNER_TEMP/verifier-paths"; then
+            typescript=false
+            rust=false
+            drift=false
+            while IFS= read -r -d '' path; do
+              case "$path" in
+                # Both suites compare the three language copies byte for byte.
+                .github/workflows/verifiers.yaml|sdk/verifiers/ts/tests/fixtures/*|sdk/verifiers/rust/tests/fixtures/*|.gitattributes|*/.gitattributes)
+                  typescript=true
+                  rust=true
+                  drift=true
+                  ;;
+                sdk/verifiers/ts/*)
+                  typescript=true
+                  drift=true
+                  ;;
+                sdk/verifiers/rust/*)
+                  rust=true
+                  drift=true
+                  ;;
+                .cargo/*|sdk/.cargo/*|Cargo.toml|Cargo.lock|sdk/Cargo.toml|sdk/Cargo.lock|rust-toolchain*|sdk/rust-toolchain*|*rustfmt.toml|*clippy.toml)
+                  rust=true
+                  ;;
+                sdk/anchor-bundle/*|*prettier*|*.editorconfig|package.json|sdk/package.json|.npmrc|sdk/.npmrc)
+                  typescript=true
+                  ;;
+                sdk/verifiers/python/tests/fixtures/*)
+                  typescript=true
+                  rust=true
+                  ;;
+                sdk/verifiers/python/*)
+                  ;;
+                sdk/verifiers/*|sdk/audit-packet/*|sdk/receipt-v3/*|sdk/conformance/*|internal/contract/testdata/*|internal/egressevidence/testdata/*)
+                  typescript=true
+                  rust=true
+                  ;;
+                release/verifier-installers.json|scripts/release-verifier-install-gate.sh|scripts/release-verifier-install-gate-lib.sh)
+                  drift=true
+                  ;;
+              esac
+            done < "$RUNNER_TEMP/verifier-paths"
+          fi
+          {
+            echo "typescript=$typescript"
+            echo "rust=$rust"
+            echo "drift=$drift"
+          } >> "$GITHUB_OUTPUT"
+
   wasm-parity:
     name: WASM verifier parity
     runs-on: ubuntu-latest
@@ -69,12 +152,12 @@ jobs:
           persist-credentials: false
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version: '1.27'
 
       - name: Set up Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
 
@@ -82,20 +165,16 @@ jobs:
         run: make test-wasm-verifier
 
   typescript:
-    name: ${{ matrix.name }}
+    name: TypeScript verifier
+    needs: changes
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.typescript != 'false') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
-        include:
-          # Retain the published engine floor until a verifier release raises it.
-          - node: '20'
-            name: TypeScript verifier (Node 20 compatibility)
-          - node: '22'
-            name: TypeScript verifier
-          - node: '24'
-            name: TypeScript verifier (Node 24)
+        # Retain the published engine floor until a verifier release raises it.
+        node: ['20', '22', '24']
     defaults:
       run:
         working-directory: sdk/verifiers/ts
@@ -105,7 +184,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ matrix.node }}
           cache: 'npm'
@@ -134,6 +213,8 @@ jobs:
 
   typescript-macos:
     name: TypeScript directory paths (macOS)
+    needs: changes
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.typescript != 'false') }}
     runs-on: macos-latest
     timeout-minutes: 10
     defaults:
@@ -145,7 +226,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
           cache: 'npm'
@@ -163,6 +244,8 @@ jobs:
 
   rust:
     name: Rust verifier
+    needs: changes
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.rust != 'false') }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     defaults:
@@ -262,12 +345,12 @@ jobs:
           persist-credentials: false
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version: '1.27'
 
       - name: Set up Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
           cache: 'npm'
@@ -278,8 +361,19 @@ jobs:
           rustup toolchain install 1.95.0 --profile minimal
           rustup default 1.95.0
 
+      - name: Cache cargo
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            sdk/verifiers/rust/target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('sdk/verifiers/rust/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
       - name: Set up Python
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
 
@@ -335,6 +429,100 @@ jobs:
           PY_PROVENANCE: python -P -m pipelock_aarp_verify provenance
         run: bash sdk/conformance/corpus-gate.sh
 
+  receipt-v3:
+    name: Receipt v3 installed-verifier conformance
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: '1.27'
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: sdk/verifiers/ts/package-lock.json
+
+      - name: Set up Rust 1.95.0
+        run: |
+          rustup toolchain install 1.95.0 --profile minimal
+          rustup default 1.95.0
+
+      - name: Cache cargo
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            sdk/verifiers/rust/target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('sdk/verifiers/rust/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Build Go and browser verifiers
+        run: |
+          go build -o "$RUNNER_TEMP/pipelock-verifier" ./cmd/pipelock-verifier
+          bash deploy/wasm-verify/build.sh "$RUNNER_TEMP/receipt-v3-wasm"
+
+      - name: Install TypeScript verifier from its tarball
+        working-directory: sdk/verifiers/ts
+        run: |
+          npm ci
+          npm pack --json --pack-destination "$RUNNER_TEMP" > "$RUNNER_TEMP/receipt-v3-npm-pack.json"
+          node ../../conformance/receipt-v3-npm-lock.cjs package-lock.json \
+            "$RUNNER_TEMP/receipt-v3-npm-pack.json" "$RUNNER_TEMP/receipt-v3-npm"
+          npm ci --offline --ignore-scripts --no-audit --no-fund --prefix "$RUNNER_TEMP/receipt-v3-npm"
+
+      - name: Install Rust verifier
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/sdk/verifiers/rust/target
+        run: cargo install --locked --path sdk/verifiers/rust --root "$RUNNER_TEMP/receipt-v3-cargo"
+
+      - name: Build and install Python verifier wheel
+        run: |
+          python -m venv "$RUNNER_TEMP/receipt-v3-venv"
+          python="$RUNNER_TEMP/receipt-v3-venv/bin/python"
+          "$python" -m pip install --require-hashes -r sdk/conformance/pyverify-requirements.txt
+          "$python" -m pip wheel --no-deps --no-build-isolation \
+            --wheel-dir "$RUNNER_TEMP/receipt-v3-wheels" ./sdk/verifiers/python
+          wheels=("$RUNNER_TEMP"/receipt-v3-wheels/pipelock_aarp_verifier_py-*.whl)
+          test "${#wheels[@]}" -eq 1
+          digest="$(sha256sum "${wheels[0]}")"
+          printf '%s --hash=sha256:%s\n' "${wheels[0]}" "${digest%% *}" > "$RUNNER_TEMP/receipt-v3-wheel.txt"
+          "$python" -m pip install --no-deps --require-hashes -r "$RUNNER_TEMP/receipt-v3-wheel.txt"
+          "$python" -m pip check
+
+      - name: Check packaged receipt v3 registries
+        run: |
+          "$RUNNER_TEMP/receipt-v3-venv/bin/python" sdk/conformance/check_receipt_v3_registries.py \
+            "$RUNNER_TEMP/receipt-v3-npm/node_modules/@pipelock/verifier-ts/dist/src/v3/registry.json"
+
+      - name: Test receipt v3 gate mechanics
+        run: python3 -m unittest discover -s sdk/conformance -p 'test_receipt_v3_gate.py'
+
+      - name: Verify receipt v3 projections and document order
+        env:
+          GO_V3: ${{ runner.temp }}/pipelock-verifier
+          WASM_V3: node deploy/wasm-verify/v3-cli.js ${{ runner.temp }}/receipt-v3-wasm
+          TS_V3: ${{ runner.temp }}/receipt-v3-npm/node_modules/.bin/pipelock-verifier-ts
+          RUST_V3: ${{ runner.temp }}/receipt-v3-cargo/bin/pipelock-verifier-rs
+          PY_V3: ${{ runner.temp }}/receipt-v3-venv/bin/python -I -m pipelock_aarp_verify
+          REQUIRE_ALL_LANES: '1'
+        run: bash sdk/conformance/receipt-v3-gate.sh
+
   # Cross-language AARP gate: builds all four AARP reference verifiers (Go,
   # TypeScript, Rust, Python) and runs them over the AARP assurance-envelope
   # hostile corpus under sdk/conformance/testdata/aarp-corpus. It fails if the
@@ -355,12 +543,12 @@ jobs:
           persist-credentials: false
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version: '1.27'
 
       - name: Set up Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
           cache: 'npm'
@@ -371,8 +559,19 @@ jobs:
           rustup toolchain install 1.95.0 --profile minimal
           rustup default 1.95.0
 
+      - name: Cache cargo
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            sdk/verifiers/rust/target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('sdk/verifiers/rust/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
       - name: Set up Python
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
 
@@ -469,6 +668,8 @@ jobs:
   # value is checked to be a commit id.
   verifier-source-drift:
     name: Verifier source drift
+    needs: changes
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.drift != 'false') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -484,13 +685,12 @@ jobs:
         run: |
           set -euo pipefail
           if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
-            parents="$(git rev-list --parents -n 1 HEAD)"
-            set -- $parents
-            if [ "$#" -lt 3 ]; then
+            read -r -a parents <<< "$(git rev-list --parents -n 1 HEAD)"
+            if [ "${#parents[@]}" -lt 3 ]; then
               echo "pull request checkout is not a merge commit" >&2
               exit 1
             fi
-            base="$2"
+            base="${parents[1]}"
           else
             if ! [[ "${DRIFT_BEFORE:-}" =~ ^[0-9a-f]{40}$ ]]; then
               echo "push base is not a commit id" >&2
@@ -525,7 +725,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version: '1.27'
 

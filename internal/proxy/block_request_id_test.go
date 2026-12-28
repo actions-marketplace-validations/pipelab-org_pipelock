@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -20,6 +21,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/blockreason"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/killswitch"
 	"github.com/luckyPipewrench/pipelock/internal/receiptcontent"
 )
@@ -32,6 +34,24 @@ func assertBlockRequestID(t *testing.T, h http.Header) string {
 	}
 	if got := h.Get(blockreason.HeaderOperator); got != "pipelock explain event "+id {
 		t.Fatalf("operator command = %q for ID %q", got, id)
+	}
+	if h.Get(blockreason.HeaderVersion) != "1" {
+		t.Fatalf("schema changed: %v", h)
+	}
+	return id
+}
+
+// assertBlockRequestIDWithoutLookup checks a block from a proxy whose audit
+// logger appends to no JSON file: the request ID is still sent, but the
+// explain command is not, because explain event would have nothing to open.
+func assertBlockRequestIDWithoutLookup(t *testing.T, h http.Header) string {
+	t.Helper()
+	id := h.Get(blockreason.HeaderRequestID)
+	if !receiptcontent.ValidRequestID(id) || id == "req-999" {
+		t.Fatalf("block did not use its own request ID: %q", id)
+	}
+	if got := h.Get(blockreason.HeaderOperator); got != "" {
+		t.Fatalf("operator command %q offered without a JSON audit file", got)
 	}
 	if h.Get(blockreason.HeaderVersion) != "1" {
 		t.Fatalf("schema changed: %v", h)
@@ -76,7 +96,7 @@ func TestKillSwitchBlockReasonRequestIDMatchesAuditAndReceipt(t *testing.T) {
 		t.Run(target, func(t *testing.T) {
 			p, dir, closeRec := scannerUnavailableProxy(t)
 			var logs bytes.Buffer
-			logger, err := audit.NewWithStream("json", "stdout", "", true, true, &logs)
+			logger, err := audit.NewWithStream("json", "both", filepath.Join(t.TempDir(), "audit.jsonl"), true, true, &logs)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -145,7 +165,7 @@ func TestBlockReasonRequestIDReverseResponses(t *testing.T) {
 	}
 }
 
-func assertPolicyCloseRequestID(t *testing.T, wire []byte, reason blockreason.Reason, id string) {
+func assertPolicyCloseRequestID(t *testing.T, wire []byte, reason blockreason.Reason, id string) map[string]string {
 	t.Helper()
 	frame, err := ws.ReadFrame(bytes.NewReader(wire))
 	if err != nil {
@@ -165,13 +185,14 @@ func assertPolicyCloseRequestID(t *testing.T, wire []byte, reason blockreason.Re
 	if fields["block_reason"] != string(reason) || fields["request_id"] != id {
 		t.Fatalf("close metadata = %v, want reason=%s id=%s", fields, reason, id)
 	}
+	return fields
 }
 
 func TestWebSocketResponseCloseRequestID(t *testing.T) {
 	for _, action := range []string{config.ActionBlock, config.ActionStrip, config.ActionAsk} {
 		for _, id := range []string{"req-42", "", "invalid-id"} {
 			t.Run(action+"/"+id, func(t *testing.T) {
-				cfg := config.Defaults()
+				cfg := configtest.Defaults()
 				cfg.ResponseScanning.Action = action
 				p := newTestProxyWithConfig(t, cfg)
 				client := &receiptFrameConn{input: bytes.NewReader(nil)}
@@ -227,7 +248,7 @@ func TestWebSocketCrossMessageCloseRequestID(t *testing.T) {
 	for _, action := range []string{config.ActionBlock, config.ActionStrip, config.ActionAsk} {
 		for _, id := range []string{"req-42", "", "invalid-id"} {
 			t.Run(action+"/"+id, func(t *testing.T) {
-				cfg := config.Defaults()
+				cfg := configtest.Defaults()
 				cfg.ResponseScanning.Action = action
 				p := newTestProxyWithConfig(t, cfg)
 				client := &receiptFrameConn{input: bytes.NewReader(nil)}
@@ -254,7 +275,7 @@ func TestWebSocketCrossMessageCloseRequestID(t *testing.T) {
 	}
 
 	t.Run("warn", func(t *testing.T) {
-		cfg := config.Defaults()
+		cfg := configtest.Defaults()
 		cfg.ResponseScanning.Action = config.ActionWarn
 		p := newTestProxyWithConfig(t, cfg)
 		client := &receiptFrameConn{input: bytes.NewReader(nil)}
@@ -314,6 +335,8 @@ func TestInterceptFullResponseRequestID(t *testing.T) {
 			t.Run(http.StatusText(status)+"/"+id, func(t *testing.T) {
 				cfg := testScannerConfig()
 				p := newTestProxyWithConfig(t, cfg)
+				// The test logger records nothing; opt in so the header shape is checked.
+				WithEventLookupHints(true)(p)
 				rt := forwardBoundaryRoundTripper(func(r *http.Request) (*http.Response, error) {
 					return &http.Response{StatusCode: status, Header: http.Header{
 						blockreason.HeaderRequestID: {"req-999"}, blockreason.HeaderOperator: {"client command"},

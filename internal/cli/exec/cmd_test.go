@@ -13,7 +13,6 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -22,6 +21,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/luckyPipewrench/pipelock/internal/testport"
 
 	"github.com/spf13/cobra"
 
@@ -135,14 +136,7 @@ func TestFailClosedNeverLaunches(t *testing.T) {
 
 func TestHealthDown(t *testing.T) {
 	t.Parallel()
-	listener, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	addr := listener.Addr().String()
-	if err := listener.Close(); err != nil {
-		t.Fatal(err)
-	}
+	addr := testport.Addr(t)
 	launched := false
 	cmd := newCmd(dependencies{launch: func(_ *cobra.Command, _, _ []string) error { launched = true; return nil }})
 	cmd.SetArgs([]string{"--proxy-url", "http://" + addr, "--", "must-never-start"})
@@ -380,5 +374,46 @@ func TestConfigHomeMissingRefusesLaunch(t *testing.T) {
 	cmd.SetErr(&bytes.Buffer{})
 	if err := cmd.Execute(); launched || err == nil || !strings.Contains(err.Error(), "set --ca explicitly") {
 		t.Fatalf("launched=%v err=%v", launched, err)
+	}
+}
+
+func TestLaunchTellsThePersonWhereToLook(t *testing.T) {
+	server := healthServer(t, http.StatusOK, healthyState)
+	listen := "fetch_proxy:\n  listen: '" + strings.TrimPrefix(server.URL, "http://") + "'\n"
+	const audited = "logging:\n  output: both\n  file: audit.jsonl\n"
+	for _, tt := range []struct {
+		name     string
+		config   string
+		terminal bool
+		want     bool
+	}{
+		{"terminal", listen + audited, true, true},
+		// Output a program may read never changes.
+		{"captured output", listen + audited, false, false},
+		// Without an audit file the command it names would find nothing.
+		{"no audit file", listen, true, false},
+		{"refusals not logged", listen + audited + "  include_blocked: false\n", true, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			file := filepath.Join(t.TempDir(), "pipelock.yaml")
+			if err := os.WriteFile(file, []byte(tt.config), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			var stdout, stderr bytes.Buffer
+			launched := false
+			cmd := newCmd(dependencies{
+				launch:   func(_ *cobra.Command, _, _ []string) error { launched = true; return nil },
+				terminal: func() bool { return tt.terminal },
+			})
+			cmd.SetOut(&stdout)
+			cmd.SetErr(&stderr)
+			cmd.SetArgs([]string{"--config", file, "--", "command"})
+			if err := cmd.Execute(); err != nil || !launched {
+				t.Fatalf("launched=%v err=%v", launched, err)
+			}
+			if got := strings.Contains(stderr.String(), "pipelock explain event --blocked --config "); got != tt.want || stdout.Len() != 0 {
+				t.Fatalf("hint = %t, want %t\nstdout: %s\nstderr: %s", got, tt.want, stdout.String(), stderr.String())
+			}
+		})
 	}
 }

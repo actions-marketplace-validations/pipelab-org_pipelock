@@ -519,6 +519,8 @@ func TestOperatorHintForResultResolvesAuditReasons(t *testing.T) {
 		want   string
 	}{
 		{"media image size", AuditMediaPolicy, "media_policy: image size 2048 exceeds limit 1024", "media_policy.max_image_bytes"},
+		{"svg not checked", AuditMediaPolicy, "media_policy: SVG requires complete browser-shield validation", "media_policy.deliver_checked_svg"},
+		{"svg refused", AuditMediaPolicy, "media_policy: SVG failed browser-shield validation: malformed SVG document", "no exemption knob"},
 		{"media audio", AuditMediaPolicy, "media_policy: audio stripped", "media_policy.strip_audio"},
 		{"media video", AuditMediaPolicy, "media_policy: video stripped", "media_policy.strip_video"},
 		{"media images", AuditMediaPolicy, "media_policy: images stripped", "media_policy.strip_images"},
@@ -541,6 +543,7 @@ func TestOperatorHintForResultResolvesAuditReasons(t *testing.T) {
 		{"URL tool scanning inspection", ScannerMCPToolScanning, "tools/list cannot be safely inspected: tool_inventory_capacity", "does not override this refusal"},
 		{"session deny alias", AuditSessionDeny, "critical", "affected identity session"},
 		{"A2A header alias", AuditA2AHeader, "a2a: A2A-Extensions header contains blocked URI", "a2a_scanning.action"},
+		{"taint policy", AuditTaintPolicy, "external_publish_after_untrusted_external_exposure", "`form_fields` for queryless form requests"},
 		{"redaction non JSON route", AuditRedaction, "redaction blocked request: non_json_body", "redaction.allowlist_unparseable_routes"},
 		{"MCP cross-request entropy", AuditCrossRequestEntropy, "cross-request entropy budget exceeded: 900/800 bits", "entropy_budget.bits_per_window"},
 		{"submit method", AuditReverseSubmit, "submit profile: method GET not in allowed_methods", "reverse_proxy.allowed_methods"},
@@ -563,17 +566,47 @@ func TestOperatorHintForResultResolvesAuditReasons(t *testing.T) {
 	}
 }
 
+func TestA2ASSEStreamRemediationFollowsFinding(t *testing.T) {
+	for _, reason := range []string{
+		"a2a stream finding: a2a: DLP: test-pattern",
+		"a2a stream finding: a2a: 1 URL/SSRF finding(s); DLP: test-pattern",
+		"a2a stream finding: a2a: 1 URL/SSRF finding(s); injection: wording-rule; DLP: test-pattern",
+		"response stream stopped: a2a stream finding: a2a: DLP: test-pattern",
+		"a2a stream finding: dlp (action=warn): test-pattern",
+		"a2a stream finding: dlp in sse metadata: test-pattern",
+		"a2a stream finding: informational JSON card run (action=warn)",
+		"a2a stream finding: cross-event dlp detected: test-pattern",
+	} {
+		t.Run(reason, func(t *testing.T) {
+			for _, label := range []string{AuditSSEStream, AuditResponseScan} {
+				if got := OperatorHintForResult(label, reason); got != sseStreamDLPOperatorKnob {
+					t.Fatalf("%s: want inbound DLP guidance, got %q", label, got)
+				}
+			}
+		})
+	}
+	wording := OperatorHintForResult(AuditSSEStream, "a2a stream finding: injection in sse metadata: test-pattern")
+	if wording == sseStreamDLPOperatorKnob || !strings.Contains(wording, "prompt_injection_detection") {
+		t.Fatalf("want wording guidance, got %q", wording)
+	}
+}
+
 func TestRemediationHintsDoNotRecommendInertKnobs(t *testing.T) {
 	t.Run("request body prompt injection omits response exemptions", func(t *testing.T) {
 		hint := OperatorHintForResult(AuditBodyPromptInjection, "request body contains prompt injection")
-		if !strings.Contains(hint, "request_body_scanning.trusted_hosts") {
-			t.Fatalf("request-body prompt-injection hint = %q, want trusted-host control", hint)
+		// Wording follows request_body_scanning.action, so trusted_hosts no
+		// longer changes the outcome and must not be recommended.
+		if !strings.Contains(hint, "request_body_scanning.action") || !strings.Contains(hint, "prompt_injection_detection") {
+			t.Fatalf("request-body prompt-injection hint = %q, want the body action and wording controls", hint)
+		}
+		if strings.Contains(hint, "trusted_hosts") {
+			t.Fatalf("request-body prompt-injection hint = %q, recommends trusted_hosts, which no longer changes a wording decision", hint)
 		}
 		if strings.Contains(hint, "response_scanning.exempt_domains") {
 			t.Fatalf("request-body prompt-injection hint = %q, recommends an unconsulted response exemption", hint)
 		}
-		if !strings.Contains(hint, "configured action") || !strings.Contains(hint, "`block` action") {
-			t.Fatalf("request-body prompt-injection hint = %q, must preserve the configured action", hint)
+		if !strings.Contains(hint, "`warn` logs and forwards, `block` refuses") {
+			t.Fatalf("request-body prompt-injection hint = %q, must state what each configured action does", hint)
 		}
 	})
 
@@ -797,13 +830,14 @@ func TestGuidanceForResultRemainingReasonRoutes(t *testing.T) {
 		{"reverse allowed paths", AuditReverseSubmit, "path not in allowed_paths", "allowed_paths[].exact"},
 		{"reverse body cap", AuditReverseSubmit, "body exceeds submit limit", "submit gate enforces their minimum"},
 		{"reverse raw path", AuditReverseSubmit, "raw path is not canonical", "encoded traversal"},
+		{"MCP timeout", AuditMCPResponseInspection, "response_timeout", "timed out"},
 		{"response inflight", AuditResponseScan, "size-exempt response scan inflight limit", "size_exempt_scan_max_inflight_bytes"},
 		{"response size-exempt", AuditResponseScan, "size-exempt response too large", "size_exempt_scan_max_bytes"},
 		{"response oversized", AuditResponseScan, "oversized upstream body", "transport response ceiling"},
 		{"media audio", AuditMediaPolicy, "audio stripped from request", "strip_audio: false"},
 		{"media video", AuditMediaPolicy, "video stripped from request", "strip_video: false"},
 		{"media images", AuditMediaPolicy, "images stripped from request", "strip_images: false"},
-		{"media type", AuditMediaPolicy, "image/webp not in allowed list", "SVG remains unsupported"},
+		{"media type", AuditMediaPolicy, "image/webp not in allowed list", "media_policy.deliver_checked_svg"},
 		{"media parse", AuditMediaPolicy, "media parse error", "unvalidated media payload"},
 		{"request unreadable", AuditRequestPolicy, "request body could not be inspected", "cannot be forwarded intact"},
 		{"a2a hostname", AuditA2AScan, "hostname exfiltration in card", "no A2A suppression knob"},
@@ -916,6 +950,29 @@ func TestJSONInspectionRemediationReasonFormats(t *testing.T) {
 	}
 }
 
+func TestURLDLPMatchWithNoteMarkerDoesNotTriggerInspectionLimit(t *testing.T) {
+	for _, tt := range []struct {
+		label, reason string
+	}{
+		{ScannerDLP, "DLP match: " + UninspectableEncodedContentPattern + "; warning only: note (high)"},
+		{ScannerCoreDLP, "core DLP match: " + UninspectableJSONNumberPattern + "; warning only: note (high)"},
+		{ScannerDLP, "DLP match: " + UninspectableEncodedContentPattern + "; request body scan failed: err (high)"},
+	} {
+		t.Run(tt.reason, func(t *testing.T) {
+			got, ok := GuidanceForResult(tt.label, tt.reason)
+			baseline, _ := GuidanceFor(tt.label)
+			if !ok || got != baseline {
+				t.Fatalf("URL DLP reason %q got fixed-limit guidance %+v, want baseline %+v", tt.reason, got, baseline)
+			}
+		})
+	}
+	// WebSocket/reverse "DLP: " still cuts trailing body refusal notes.
+	got, ok := GuidanceForResult(ScannerDLP, "DLP: "+UninspectableEncodedContentPattern+"; warning only: Other")
+	if !ok || !got.Immutable || !strings.Contains(got.OperatorKnob, "Decoder depth and work bounds are fixed") {
+		t.Fatalf("WS DLP refusal with note lost decoder-limit guidance: %+v, %v", got, ok)
+	}
+}
+
 func TestJSONInspectionRemediationRequiresPatternIdentity(t *testing.T) {
 	for _, pattern := range []string{"prefix " + UninspectableJSONNumberPattern, UninspectableJSONNumberPattern + " suffix", "ordinary, " + UninspectableJSONNumberPattern, "request body contains secret: " + UninspectableJSONNumberPattern, " " + UninspectableJSONNumberPattern + " "} {
 		got, ok := GuidanceForResultWithPatterns(ScannerBodyDLP, pattern, []string{pattern})
@@ -1023,6 +1080,7 @@ func TestMCPRemediationReasonPrerequisites(t *testing.T) {
 		immutable           bool
 	}{
 		{AuditContract, "MCP contract evaluation failed", "Restore the active contract loader", false},
+		{AuditMCPResponseInspection, "MCP response scan failed", "Check the destination", false},
 		{AuditA2AScan, "A2A input could not be inspected", "does not override a failed inspection", false},
 		{AuditA2AScan, "A2A input URL check refused", "cloud metadata and core-critical destination blocks remain enforced", false},
 		{AuditA2AScan, "A2A input inspection budget exceeded", "budget-only refusal after fallback scanning", false},
@@ -1118,6 +1176,26 @@ func TestParserBodySizeGuidance(t *testing.T) {
 				t.Fatalf("audit hint = %q, want %q", hint, got.OperatorKnob)
 			}
 		})
+	}
+	if got, ok := GuidanceForResult(ScannerParser, RequestMemoryReason); !ok || !IsUnreadBodyReason(RequestMemoryReason) ||
+		!strings.Contains(got.OperatorKnob, "raise the memory limit") || got.AgentReason != protectiveCeilingAgentReason {
+		t.Fatalf("memory guidance = %#v, found %v", got, ok)
+	}
+	memory := requestMemoryGuidance()
+	for finding, agent := range map[string]string{
+		secretAndUnreadPrefix + " Example Key":                           secretAgentReason,
+		injectionAndUnreadPrefix + " Jailbreak":                          promptInjectionAgentReason,
+		secretAndUnreadPrefix + " " + UninspectableEncodedContentPattern: decodeInspectionLimitGuidance().AgentReason,
+	} {
+		reason := finding + "; " + RequestMemoryReason
+		got, ok := GuidanceForResult("body_dlp", reason)
+		if !ok || !strings.HasSuffix(got.OperatorKnob, " "+memory.OperatorKnob) || !strings.Contains(got.OperatorKnob, "then a scan stopped for memory.") ||
+			strings.Contains(got.OperatorKnob, "upload") || got.AgentReason != agent+" "+memory.AgentReason {
+			t.Errorf("%q = %#v, found %v", reason, got, ok)
+		}
+		if hint, ok := FindingAndUnreadAgentReason(reason); !ok || hint != got.AgentReason {
+			t.Errorf("%q agent hint = %q, found %v", reason, hint, ok)
+		}
 	}
 	for _, reason := range []string{
 		"invalid JSON request body",

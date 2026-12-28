@@ -19,9 +19,11 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/capture"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/identitykey"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
+	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
 
 func TestCeeRecordMCPReportsOnlyContributingRPCIDs(t *testing.T) {
@@ -126,7 +128,7 @@ func TestCEEDepsReconfigure_SerializesPolicyAndStateSnapshots(t *testing.T) {
 	release()
 	select {
 	case <-done:
-	case <-time.After(time.Second):
+	case <-time.After(testwait.Deadline(time.Second)):
 		t.Fatal("reload remained wedged after the in-flight CEE check completed")
 	}
 
@@ -266,7 +268,7 @@ func testMCPCEEIdentity(session string) identitykey.CEEIdentity {
 
 // testMCPScanner creates a Scanner with default DLP patterns and SSRF disabled.
 func testMCPScanner() *scanner.Scanner {
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil // disable SSRF (no DNS in unit tests)
 	cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
 	return scanner.MustNew(cfg)

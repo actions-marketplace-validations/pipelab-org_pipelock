@@ -10,11 +10,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/testport"
 	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
 
@@ -133,7 +135,13 @@ func TestContainmentMetricsHandlersEnforceSourcePolicyAndStatsLoopback(t *testin
 func TestServer_ContainmentMetricsExposureServesOnlyAllowedScraper(t *testing.T) {
 	t.Setenv(config.ContainmentManagedEnvKey, config.ContainmentManagedEnvValue)
 	host := containmentNonLoopbackIPv4(t)
-	metricsAddr, fetchListen := reserveDistinctTCPPorts(t, host)
+	stderr := &syncBuffer{}
+	t.Cleanup(func() {
+		if t.Failed() {
+			t.Logf("server output:\n%s", stderr.String())
+		}
+	})
+	metricsAddr, fetchListen := testport.AddrOn(t, host), testport.Addr(t)
 	configBody := fmt.Sprintf(`mode: balanced
 metrics_listen: %q
 containment:
@@ -145,7 +153,6 @@ containment:
     reason: Prometheus scrape
     expires_at: %q
 `, metricsAddr, host+"/32", time.Now().UTC().Add(time.Hour).Format(time.RFC3339))
-	stderr := &syncBuffer{}
 	s, err := NewServer(ServerOpts{
 		ConfigFile:                        writeServerTestConfig(t, configBody),
 		Listen:                            fetchListen,
@@ -167,6 +174,34 @@ containment:
 		Timeout: time.Second,
 	}
 	t.Cleanup(client.CloseIdleConnections)
+	var startErr error
+	returned := false
+	testwait.For(t, 3*time.Second, func() bool {
+		select {
+		case startErr = <-done:
+			returned = true
+			return true
+		default:
+		}
+		// Bind is exclusive, so this line proves the port is this
+		// server's and not another process that took it after release.
+		if !strings.Contains(stderr.String(), "pipelock: metrics listening on "+metricsAddr) {
+			return false
+		}
+		request, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://"+metricsAddr+"/metrics", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		response, err := client.Do(request)
+		if err != nil {
+			return false
+		}
+		_ = response.Body.Close()
+		return true
+	}, "configured metrics listener to accept a scrape")
+	if returned {
+		t.Fatalf("Start returned before serving: %v", startErr)
+	}
 	get := func(path string) int {
 		t.Helper()
 		status := 0
@@ -264,54 +299,4 @@ func containmentNonLoopbackIPv4(t *testing.T) string {
 	}
 	t.Skip("no non-loopback IPv4 address is available for containment metrics listener test")
 	return ""
-}
-
-// reserveDistinctTCPPorts holds a metrics listener and a loopback fetch
-// listener at the same time, then returns them only when the port numbers
-// differ. The config rejects two listeners that share a port number even
-// when the addresses are different, and closing one before opening the other
-// lets the kernel hand that number out again.
-func reserveDistinctTCPPorts(t *testing.T, host string) (string, string) {
-	t.Helper()
-	lc := net.ListenConfig{}
-	for range 5 {
-		metricsLn, err := lc.Listen(t.Context(), "tcp4", net.JoinHostPort(host, "0"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		fetchLn, err := lc.Listen(t.Context(), "tcp4", "127.0.0.1:0")
-		if err != nil {
-			_ = metricsLn.Close()
-			t.Fatal(err)
-		}
-		metricsAddr := metricsLn.Addr().String()
-		fetchAddr := fetchLn.Addr().String()
-		metricsPort := metricsLn.Addr().(*net.TCPAddr).Port
-		fetchPort := fetchLn.Addr().(*net.TCPAddr).Port
-		if err := metricsLn.Close(); err != nil {
-			_ = fetchLn.Close()
-			t.Fatal(err)
-		}
-		if err := fetchLn.Close(); err != nil {
-			t.Fatal(err)
-		}
-		if metricsPort != fetchPort {
-			return metricsAddr, fetchAddr
-		}
-	}
-	t.Fatal("could not reserve two listeners with different port numbers")
-	return "", ""
-}
-
-func reserveTCPAddress(t *testing.T, host string) string {
-	t.Helper()
-	listener, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp4", net.JoinHostPort(host, "0"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	addr := listener.Addr().String()
-	if err := listener.Close(); err != nil {
-		t.Fatal(err)
-	}
-	return addr
 }

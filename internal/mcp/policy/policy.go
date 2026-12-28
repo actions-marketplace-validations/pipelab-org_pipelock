@@ -19,6 +19,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/extract"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/a2amethods"
+	"github.com/luckyPipewrench/pipelock/internal/mcp/door"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/jsonrpc"
 	"github.com/luckyPipewrench/pipelock/internal/normalize"
 	"github.com/luckyPipewrench/pipelock/internal/redact"
@@ -27,9 +28,14 @@ import (
 const (
 	uninspectableJSONDepthRule    = "uninspectable_json_depth"
 	uninspectablePatchTargetsRule = "uninspectable_patch_targets"
-	duplicateJSONKeyRule          = "duplicate_json_object_key"
-	invalidJSONKeyInputRule       = "invalid_json_key_input"
-	malformedA2AParamsRule        = "malformed_a2a_params"
+	// uninspectableShellConstructionRule names a block for shell text whose
+	// variable expansion would pass maxShellConstructionLen. Blocking, rather
+	// than reporting an incomplete check, keeps padding from turning a rule
+	// match into a warning.
+	uninspectableShellConstructionRule = "uninspectable_shell_construction"
+	duplicateJSONKeyRule               = "duplicate_json_object_key"
+	invalidJSONKeyInputRule            = "invalid_json_key_input"
+	malformedA2AParamsRule             = "malformed_a2a_params"
 	// incompletePairCheckRule names the signal for a rule whose check could
 	// not rule out a match: its pairwise view could not cover an over-long
 	// argument list, or it matches only across separate commands. Its action
@@ -98,16 +104,11 @@ var simpleCmdSubRe = regexp.MustCompile(`\$\(\s*(?:echo|printf)\s+(?:['"]?%\S*['
 
 // backtickCmdSubRe matches backtick command substitutions equivalent to $().
 // `printf rm`, `echo rm` are evasion techniques identical to $(printf rm).
-// Backticks are stripped by shellQuoteStripper, but the command inside needs
-// to be resolved first - otherwise `printf rm` becomes "printf rm" (literal)
-// instead of "rm" (resolved).
+// Those forms are unwrapped here. Other backticks stay until assignments
+// have been read, then they are removed. Stripping them first turns
+// "A=r `true`" into the command word true and drops an assignment bash
+// keeps when the substitution prints nothing.
 var backtickCmdSubRe = regexp.MustCompile("`\\s*(?:echo|printf)\\s+(?:['\"]?%\\S*['\"]?\\s+)*['\"]?(\\w+)['\"]?\\s*`")
-
-// simpleAssignRe matches shell variable assignment followed by separator.
-// "x=rm;$x -rf" hides the command name in a variable.
-// Value group captures non-whitespace/non-separator chars to handle IFS
-// manipulation: "IFS=,;CMD=r,m;$CMD" assigns `,` and `r,m` respectively.
-var simpleAssignRe = regexp.MustCompile(`(\w+)=([^\s;&|]+)\s*[;&|]`)
 
 // braceExpansionRe matches bash brace expansion used to construct commands.
 // {rm,-rf,/tmp} expands to "rm -rf /tmp" at runtime. Requires at least two
@@ -121,7 +122,9 @@ var braceExpansionRe = regexp.MustCompile(`\{([\w./:~@=*?+-]*(?:,[\w./:~@=*?+-]*
 // quoting (e.g. $'\x6d' framing). After decodeShellEscapes, r$'\x6d' becomes
 // r$'m' - the $' prefix and trailing quote prevent regex from seeing "rm".
 // The $' pair is stripped first (ANSI-C opening), then remaining lone quotes.
-var shellQuoteStripper = strings.NewReplacer("$'", "", `$"`, "", "'", "", `"`, "", "`", "")
+// Backticks are not removed here; normalizeArgTokensRead removes them after
+// assignments are read.
+var shellQuoteStripper = strings.NewReplacer("$'", "", `$"`, "", "'", "", `"`, "")
 
 // policyPreNormalize maps ambiguous confusables to their command-relevant Latin
 // equivalent. The shared confusableMap maps Cyrillic у → 'y' (correct for injection
@@ -179,6 +182,32 @@ type CompiledRule struct {
 	Action           string // per-rule override, empty = use Config.Action
 	RedirectProfile  string // key in redirect_profiles (when action=redirect)
 	ResolutionPolicy config.DeferResolutionPolicy
+
+	callerSelectorDescription string
+	callers                   []config.MCPDoorEnrollment
+	exceptCallers             []config.MCPDoorEnrollment
+}
+
+type requestCaller struct {
+	door     bool
+	identity *door.Identity
+}
+
+// matchesCaller applies the selector to the verifier's exact subject/client pair.
+func (r *CompiledRule) matchesCaller(caller requestCaller) bool {
+	if r.callers == nil && r.exceptCallers == nil {
+		return true
+	}
+	if caller.identity == nil {
+		// A door request without its verified identity cannot take an
+		// exemption or skip a caller-scoped rule.
+		return caller.door || r.callers == nil
+	}
+	pair := config.MCPDoorEnrollment{Subject: caller.identity.Subject, ClientID: caller.identity.ClientID}
+	if r.callers != nil {
+		return slices.Contains(r.callers, pair)
+	}
+	return !slices.Contains(r.exceptCallers, pair)
 }
 
 // Verdict describes the outcome of checking a tool call against policy.
@@ -186,6 +215,7 @@ type Verdict struct {
 	Matched          bool
 	Action           string   // effective action (from rule override or default)
 	Rules            []string // names of matched rules
+	DecidingRules    []string // matched rules whose own action is Action
 	RedirectProfile  string   // redirect profile key (set when action=redirect)
 	ResolutionPolicy config.DeferResolutionPolicy
 	// Notes explain a cause the rule name does not show, such as a protected
@@ -229,6 +259,10 @@ func New(cfg config.MCPToolPolicy) *Config {
 			ArgLenLT:        r.ArgLenLT,
 			Action:          r.Action,
 			RedirectProfile: r.RedirectProfile,
+
+			callerSelectorDescription: r.CallerSelectorDescription(),
+			callers:                   slices.Clone(r.Callers),
+			exceptCallers:             slices.Clone(r.ExceptCallers),
 		}
 		if r.ResolutionPolicy != nil {
 			compiled.ResolutionPolicy = *r.ResolutionPolicy
@@ -248,6 +282,33 @@ func New(cfg config.MCPToolPolicy) *Config {
 		pc.Rules = append(pc.Rules, compiled)
 	}
 	return pc
+}
+
+// CallerSelectorNotes reports selectors that can affect a tool's door verdict.
+// Diagnostics without a specific tool pass an empty name to list all selectors.
+func (pc *Config) CallerSelectorNotes(toolName string) []string {
+	if pc == nil {
+		return nil
+	}
+	primary, baseline := policyToolNames(toolName)
+	var notes []string
+	for _, rule := range pc.Rules {
+		if note := rule.callerSelectorDescription; note != "" && (toolName == "" || rule.matchesToolName(primary, baseline)) {
+			notes = append(notes, note)
+		}
+	}
+	return notes
+}
+
+func policyToolNames(toolName string) (primary, baseline string) {
+	// The policy pre-normalizer maps Cyrillic в→b and н→n for names like
+	// bash and nc. The shared map uses в→v and н→h for names like vi and sh.
+	// Keep both views because applying the pre-normalizer loses the shared view.
+	return normalize.ForMatching(policyPreNormalize.Replace(toolName)), normalize.ForMatching(toolName)
+}
+
+func (r *CompiledRule) matchesToolName(primary, baseline string) bool {
+	return r.ToolPattern.MatchString(primary) || r.ToolPattern.MatchString(baseline)
 }
 
 // CheckToolCall evaluates a tool call against policy rules.
@@ -279,7 +340,7 @@ func (pc *Config) CheckToolCallWithArgs(toolName string, argStrings []string, ra
 // alternate pathname contract, including filenames containing whitespace.
 var fileDestinationArgumentKey = regexp.MustCompile(fileWriteDestinationKeyPattern)
 
-var filePathArgumentKey = regexp.MustCompile(fileDestinationArgumentKey.String() + `|(?i)^(source|source_?path|paths)$`)
+var filePathArgumentKey = regexp.MustCompile(fileDestinationArgumentKey.String() + `|(?i)^(source|source_?path|paths|link_?path|linkPath)$`)
 
 // pathnameValues returns the string values under pathname keys. A scoped rule
 // uses its operator-supplied arg_key to select top-level pathname candidates,
@@ -421,6 +482,7 @@ func uniqueStrings(values []string) []string {
 // exception (see proveGitBuiltins); a shape is used only where it reproduces
 // proofArgs.
 type toolCallOptions struct {
+	caller     requestCaller
 	checkInput bool
 	proofArgs  []string
 	proofShape json.RawMessage
@@ -433,15 +495,7 @@ func (pc *Config) checkToolCallWithArgs(toolName string, argStrings []string, ra
 		return Verdict{}
 	}
 
-	// Two tool-name normalization views catch both policy-specific and
-	// baseline confusable mappings. The policy pre-normalizer maps Cyrillic
-	// в→b and н→n (for bash/base64/node/npm/nc), but the shared confusable
-	// map maps в→v and н→h (for mv/shred/vi/sh). Running the pre-normalizer
-	// first permanently destroys the baseline mappings, so we check BOTH:
-	//  - policyToolName: policyPreNormalize then ForMatching (catches curl, sudo, bash, etc.)
-	//  - baselineToolName: ForMatching only (catches mv, vi, sh, etc.)
-	policyToolName := normalize.ForMatching(policyPreNormalize.Replace(toolName))
-	baselineToolName := normalize.ForMatching(toolName)
+	policyToolName, baselineToolName := policyToolNames(toolName)
 
 	// Flatten multi-token values (e.g. "-r -f" → ["-r", "-f"]) so that
 	// flags split within a single field are treated as separate tokens.
@@ -480,11 +534,15 @@ func (pc *Config) checkToolCallWithArgs(toolName string, argStrings []string, ra
 	// added to the values matched.
 	proof := proveGitBuiltins(proofArgs, jsonArgCarriers(proofShape, proofArgs), gitTool)
 	pathValues := pathValueToolName.MatchString(policyToolName) || pathValueToolName.MatchString(baselineToolName)
+	fileRead := fileReadToolName.MatchString(policyToolName) || fileReadToolName.MatchString(baselineToolName)
 	matchArgs, linkNotes, truncatedPaths := pc.expandToolPaths(argStrings, proofShape, pathValues, nil)
 	if truncatedPaths {
 		return uninspectableJSONDepthVerdict()
 	}
 	views := buildArgViews(matchArgs, gitTool, &proof, !pathValues)
+	if viewsOverflow(views) {
+		return uninspectableShellConstructionVerdict()
+	}
 	if !checkInput {
 		for i := range views {
 			views[i].checkXargs = false
@@ -498,7 +556,7 @@ func (pc *Config) checkToolCallWithArgs(toolName string, argStrings []string, ra
 		credentialViews[matchArgs[0]] = views
 	}
 
-	var matchedRules, incompleteRules []string
+	var matchedRules, incompleteRules, decidingRules []string
 	uninspectableMatch := false
 	routedMatch := false
 	strictest := ""
@@ -514,8 +572,11 @@ func (pc *Config) checkToolCallWithArgs(toolName string, argStrings []string, ra
 	}
 
 	for _, rule := range pc.Rules {
+		if !rule.matchesCaller(opts.caller) {
+			continue
+		}
 		// Check tool name against both normalization views.
-		if !rule.ToolPattern.MatchString(policyToolName) && !rule.ToolPattern.MatchString(baselineToolName) {
+		if !rule.matchesToolName(policyToolName, baselineToolName) {
 			continue
 		}
 
@@ -534,6 +595,9 @@ func (pc *Config) checkToolCallWithArgs(toolName string, argStrings []string, ra
 				expanded, notes, _ := pc.expandToolPaths(destinationArgs, destinationShape, true, nil)
 				linkNotes = appendUniqueNotes(linkNotes, notes)
 				destinationViews = buildArgViews(expanded, false, nil, false)
+				if viewsOverflow(destinationViews) {
+					return uninspectableShellConstructionVerdict()
+				}
 			}
 			ruleViews = destinationViews
 		}
@@ -570,6 +634,9 @@ func (pc *Config) checkToolCallWithArgs(toolName string, argStrings []string, ra
 			credentialDestinations = scopedStrings
 			linkNotes = appendUniqueNotes(linkNotes, scopedNotes)
 			ruleViews = buildArgViews(scopedStrings, gitTool, nil, !pathValues)
+			if viewsOverflow(ruleViews) {
+				return uninspectableShellConstructionVerdict()
+			}
 		}
 		if rule.ArgSource == config.ToolPolicyArgSourcePatchTargets {
 			patchTargets, inspection := extractPatchTargetPaths(argStrings)
@@ -580,6 +647,9 @@ func (pc *Config) checkToolCallWithArgs(toolName string, argStrings []string, ra
 				matchStrings := patchTargetMatchStrings(patchFallbackArgs, expandedTargets)
 				credentialDestinations = matchStrings
 				ruleViews = buildArgViews(matchStrings, gitTool, nil, false)
+				if viewsOverflow(ruleViews) {
+					return uninspectableShellConstructionVerdict()
+				}
 			}
 		}
 
@@ -596,11 +666,17 @@ func (pc *Config) checkToolCallWithArgs(toolName string, argStrings []string, ra
 		// keys and local aliases are not additional arguments to that value.
 		// Keep the shared pairwise matcher unchanged for every other rule and
 		// for calls with more than one string value.
-		if matched, incomplete, handled := pc.matchSingleCredentialArgument(rule, argStrings, rawArgs, credentialViews, pathValues); handled {
+		if matched, incomplete, handled := pc.matchSingleCredentialArgument(rule, argStrings, rawArgs, credentialViews, pathValues, fileRead); handled {
+			if candidateViewsOverflow(credentialViews) {
+				return uninspectableShellConstructionVerdict()
+			}
 			argPatternMatched, pairIncomplete = matched, incomplete
 		}
 		if patchInspection != patchTargetsUninspectable {
 			if matched, incomplete, handled := pc.matchCredentialDestinations(rule, credentialDestinations, credentialViews, !pathValues); handled {
+				if candidateViewsOverflow(credentialViews) {
+					return uninspectableShellConstructionVerdict()
+				}
 				argPatternMatched, pairIncomplete = matched, incomplete
 			}
 		}
@@ -647,6 +723,12 @@ func (pc *Config) checkToolCallWithArgs(toolName string, argStrings []string, ra
 		}
 		prev := strictest
 		strictest = StricterAction(strictest, action)
+		if strictest != prev {
+			decidingRules = nil
+		}
+		if action == strictest {
+			decidingRules = appendUniqueRule(decidingRules, matchedRule)
+		}
 		if strictest != prev && action == config.ActionRedirect {
 			redirectProfile = rule.RedirectProfile
 		}
@@ -657,7 +739,10 @@ func (pc *Config) checkToolCallWithArgs(toolName string, argStrings []string, ra
 
 	if len(incompleteRules) > 0 {
 		matchedRules = append(matchedRules, incompletePairCheckRule)
-		strictest = StricterAction(strictest, pc.incompleteAction())
+		if prev := strictest; StricterAction(prev, pc.incompleteAction()) != prev {
+			strictest = pc.incompleteAction()
+			decidingRules = nil
+		}
 		reason := "could not rule out a match across every token pair for: "
 		if len(views) > 0 && views[0].unreadable {
 			// Every view carries the flag; see buildArgViews.
@@ -682,6 +767,7 @@ func (pc *Config) checkToolCallWithArgs(toolName string, argStrings []string, ra
 		Matched:          true,
 		Action:           strictest,
 		Rules:            matchedRules,
+		DecidingRules:    decidingRules,
 		RedirectProfile:  redirectProfile,
 		ResolutionPolicy: resolutionPolicy,
 		Notes:            linkNotes,
@@ -732,15 +818,19 @@ func normalizeArgTokens(argStrings []string, normFn func(string) string, preNorm
 // normalizeArgTokensUnexpanded retains the normalized spelling that configured
 // rules consumed before command-option expansion was added.
 func normalizeArgTokensUnexpanded(argStrings []string, normFn func(string) string, preNorm *strings.Replacer) ([]string, string) {
-	tokens, joined, _ := normalizeArgTokensRead(argStrings, normFn, preNorm, false)
+	tokens, joined, _, _ := normalizeArgTokensRead(argStrings, normFn, preNorm, false)
 	return tokens, joined
 }
 
 // normalizeArgTokensRead is normalizeArgTokensUnexpanded with, when words is
 // set, the shell word reading (readShellWords) applied after the text's own
 // assignments are resolved. unreadable reports a word that reading could not
-// expand within its bounds.
-func normalizeArgTokensRead(argStrings []string, normFn func(string) string, preNorm *strings.Replacer, words bool) (tokens []string, joined string, unreadable bool) {
+// expand within its bounds, or a variable with more assigned values than
+// the text could be read with (see resolveShellConstruction).
+//
+// overflow reports text whose variable expansion would pass
+// maxShellConstructionLen; the caller must block rather than match it.
+func normalizeArgTokensRead(argStrings []string, normFn func(string) string, preNorm *strings.Replacer, words bool) (tokens []string, joined string, unreadable, overflow bool) {
 	for _, s := range argStrings {
 		if preNorm != nil {
 			s = preNorm.Replace(s)
@@ -751,7 +841,10 @@ func normalizeArgTokensRead(argStrings []string, normFn func(string) string, pre
 		normalized = shellQuoteStripper.Replace(normalized)
 		normalized = shellEscapeRe.ReplaceAllString(normalized, "$1")
 		normalized = shellPositionalRe.ReplaceAllString(normalized, "")
-		normalized = resolveShellConstruction(normalized)
+		normalized, partial, fits := resolveShellConstruction(normalized)
+		overflow = overflow || !fits
+		unreadable = unreadable || partial
+		normalized = strings.ReplaceAll(normalized, "`", "")
 		normalized = shellHomeSlashRe.ReplaceAllString(normalized, "/")
 		if words {
 			var u bool
@@ -763,7 +856,7 @@ func normalizeArgTokensRead(argStrings []string, normFn func(string) string, pre
 		normalized = collapsePathSeparators(normalized)
 		tokens = append(tokens, strings.Fields(normalized)...)
 	}
-	return tokens, strings.Join(tokens, " "), unreadable
+	return tokens, strings.Join(tokens, " "), unreadable, overflow
 }
 
 // pathSeparatorRunRe matches a run of `/` and `./` segments that a filesystem
@@ -1414,6 +1507,17 @@ func canonicalStructuralValue(value interface{}) (string, bool) {
 // CheckRequest evaluates a JSON-RPC request (single or batch) against policy.
 // Returns a clean verdict for non-callable methods and unparseable messages.
 func (pc *Config) CheckRequest(line []byte) Verdict {
+	return pc.checkRequest(line, requestCaller{})
+}
+
+// CheckDoorRequest evaluates a request on an enabled MCP door with the
+// identity supplied by the verifier. Missing identity never exempts the
+// request from a caller-scoped rule.
+func (pc *Config) CheckDoorRequest(line []byte, identity *door.Identity) Verdict {
+	return pc.checkRequest(line, requestCaller{door: true, identity: identity})
+}
+
+func (pc *Config) checkRequest(line []byte, caller requestCaller) Verdict {
 	if pc == nil {
 		return Verdict{}
 	}
@@ -1425,14 +1529,14 @@ func (pc *Config) CheckRequest(line []byte) Verdict {
 
 	// Batch request - iterate elements.
 	if trimmed[0] == '[' {
-		return pc.checkBatch(trimmed)
+		return pc.checkBatch(trimmed, caller)
 	}
 
-	return pc.checkSingle(trimmed)
+	return pc.checkSingle(trimmed, caller)
 }
 
 // checkSingle parses one JSON-RPC request and checks it against policy.
-func (pc *Config) checkSingle(line []byte) Verdict {
+func (pc *Config) checkSingle(line []byte, caller requestCaller) Verdict {
 	if err := jsonrpc.ValidateMessageKeys(bytes.TrimSpace(line)); err != nil {
 		return jsonKeyGuardVerdict(err)
 	}
@@ -1467,7 +1571,7 @@ func (pc *Config) checkSingle(line []byte) Verdict {
 
 	// The arguments' JSON shape is kept for the Git builtin exception even when
 	// no rule reads raw arguments.
-	return pc.checkToolCallWithArgs(tc.Name, argStrings, rawArgs, toolCallOptions{checkInput: true, proofArgs: argStrings, proofShape: tc.Arguments})
+	return pc.checkToolCallWithArgs(tc.Name, argStrings, rawArgs, toolCallOptions{caller: caller, checkInput: true, proofArgs: argStrings, proofShape: tc.Arguments})
 }
 
 // ArgValues returns the string values of JSON arguments, in sorted-key
@@ -1512,6 +1616,12 @@ func mergeVerdicts(a, b Verdict) Verdict {
 	if StricterAction(a.Action, b.Action) != a.Action {
 		out = b
 	}
+	if a.Action == b.Action {
+		out.DecidingRules = nil
+		for _, r := range append(slices.Clone(a.DecidingRules), b.DecidingRules...) {
+			out.DecidingRules = appendUniqueRule(out.DecidingRules, r)
+		}
+	}
 	out.Rules = nil
 	for _, r := range append(slices.Clone(a.Rules), b.Rules...) {
 		out.Rules = appendUniqueRule(out.Rules, r)
@@ -1523,6 +1633,17 @@ func mergeVerdicts(a, b Verdict) Verdict {
 		out.IncompleteRules = appendUniqueRule(out.IncompleteRules, r)
 	}
 	return out
+}
+
+// uninspectableShellConstructionVerdict is the block for shell text whose
+// variable expansion cannot be finished within its bounds. The call is not
+// an incomplete check: on_incomplete_check must not turn it into a warning.
+func uninspectableShellConstructionVerdict() Verdict {
+	return Verdict{
+		Matched: true,
+		Action:  config.ActionBlock,
+		Rules:   []string{uninspectableShellConstructionRule},
+	}
 }
 
 // uninspectableJSONDepthVerdict is the synthetic block returned when policy
@@ -1600,7 +1721,7 @@ func uninspectableStructuralArgsVerdict(ruleName string) Verdict {
 }
 
 // checkBatch evaluates a batch of JSON-RPC requests and aggregates policy results.
-func (pc *Config) checkBatch(line []byte) Verdict {
+func (pc *Config) checkBatch(line []byte, caller requestCaller) Verdict {
 	if err := jsonrpc.ValidateMessageKeys(line); err != nil {
 		return jsonKeyGuardVerdict(err)
 	}
@@ -1609,14 +1730,14 @@ func (pc *Config) checkBatch(line []byte) Verdict {
 		return Verdict{}
 	}
 
-	var allRules, allNotes, allIncomplete []string
+	var allRules, allNotes, allIncomplete, decidingRules []string
 	ruleDecision := true
 	strictest := ""
 	redirectProfile := ""
 	var resolutionPolicy config.DeferResolutionPolicy
 
 	for _, elem := range batch {
-		v := pc.checkSingle(elem)
+		v := pc.checkSingle(elem, caller)
 		if v.Matched {
 			ruleDecision = ruleDecision && v.RuleDecision
 			allRules = append(allRules, v.Rules...)
@@ -1626,6 +1747,14 @@ func (pc *Config) checkBatch(line []byte) Verdict {
 			}
 			prev := strictest
 			strictest = StricterAction(strictest, v.Action)
+			if strictest != prev {
+				decidingRules = nil
+			}
+			if v.Action == strictest {
+				for _, rule := range v.DecidingRules {
+					decidingRules = appendUniqueRule(decidingRules, rule)
+				}
+			}
 			// Track redirect profile from the verdict that set the effective action.
 			if strictest != prev && v.Action == config.ActionRedirect {
 				redirectProfile = v.RedirectProfile
@@ -1652,6 +1781,7 @@ func (pc *Config) checkBatch(line []byte) Verdict {
 		Matched:          true,
 		Action:           strictest,
 		Rules:            allRules,
+		DecidingRules:    decidingRules,
 		Notes:            allNotes,
 		IncompleteRules:  allIncomplete,
 		RuleDecision:     ruleDecision,
@@ -1764,64 +1894,121 @@ func decodeShellEscapes(s string) string {
 	return s
 }
 
+// maxShellConstructionPasses caps the substitution passes one call makes.
+// Each pass resolves one level: a value that names another variable, or a
+// command substitution inside another, takes one more. The work budget in
+// resolveShellConstruction is what stops a long text; this stops a short one
+// that never settles.
+const maxShellConstructionPasses = 64
+
+// maxShellConstructionLen bounds the bytes resolveShellConstruction may read
+// and write, in total, for an input of n bytes: max(256 KiB, 16n). A value
+// that names itself (a=$a$a) doubles every time it is read, so the bound is
+// charged as each byte is written, not checked after.
+func maxShellConstructionLen(n int) int {
+	return max(256<<10, 16*n)
+}
+
+func isShellNameByte(c byte) bool {
+	return c == '_' || (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+}
+
+// joinShellContinuations removes a backslash-newline, which the shell deletes
+// before it reads assignments. A carriage return between the backslash and
+// the newline is not that continuation. Quotes have already been stripped by
+// the time the construction resolver runs.
+func joinShellContinuations(s string) string {
+	if !strings.Contains(s, "\\\n") {
+		return s
+	}
+	return strings.ReplaceAll(s, "\\\n", "")
+}
+
+// readShellExpansion parses one parameter expansion at s[i]. consumed covers
+// the form substitution replaces. indirect is ${!name, of which only the
+// prefix through the name is consumed. A direct ${name} needs its closing
+// brace; ${name:-x} and other operator forms are left alone.
+func readShellExpansion(s string, i int) (name string, consumed int, indirect, ok bool) {
+	if i < 0 || i >= len(s) || s[i] != '$' {
+		return "", 0, false, false
+	}
+	j := i + 1
+	braced := j < len(s) && s[j] == '{'
+	if braced {
+		j++
+		if j < len(s) && s[j] == '!' {
+			indirect = true
+			j++
+		}
+	}
+	start := j
+	for j < len(s) && isShellNameByte(s[j]) {
+		j++
+	}
+	if j == start {
+		return "", 0, false, false
+	}
+	name = s[start:j]
+	switch {
+	case indirect:
+		return name, j - i, true, true
+	case !braced:
+		return name, j - i, false, true
+	case j < len(s) && s[j] == '}':
+		return name, j + 1 - i, false, true
+	}
+	return "", 0, false, false
+}
+
 // resolveShellConstruction iteratively resolves simple command substitutions
 // and variable assignments used to build command names indirectly:
 //   - $(printf rm) → rm
 //   - $(echo rm) → rm
-//   - $($(printf echo) rm) → rm (nested, resolved over 2 iterations)
+//   - $($(printf echo) rm) → rm (nested, resolved over 2 passes)
 //   - x=rm;$x → x=rm;rm
 //   - v=IFS;${!v} → v=IFS;${IFS} (indirect expansion)
 //
-// Iterates until no further changes occur, bounded to prevent infinite loops
-// on pathological input.
-func resolveShellConstruction(s string) string {
+// See shellConstructionPass for how assignments are read. Passes repeat
+// until one changes nothing.
+//
+// partial is set when a name has more values than the copy budget
+// (shellCopyBudget) lets the text be read with: out then reads those uses
+// with the first value only, and the caller reports an incomplete check.
+//
+// fits is false when the text cannot be resolved within its bounds: the
+// passes together would read and write more than maxShellConstructionLen
+// bytes, or the text is still changing after maxShellConstructionPasses.
+// The output, the memory held and the time taken are therefore all linear
+// in len(s). The caller must block: a partial expansion is not the command.
+func resolveShellConstruction(s string) (out string, partial, fits bool) {
 	// Every replacement consumes a dollar-prefixed expansion. Assignments
 	// alone are unchanged, even when their values contain shell punctuation.
+	if !strings.Contains(s, "$") && !strings.Contains(s, "\\\n") {
+		return s, false, true
+	}
+	bounds := &shellBounds{work: maxShellConstructionLen(len(s)), copies: shellCopyBudget(len(s))}
+	s = joinShellContinuations(s)
 	if !strings.Contains(s, "$") {
-		return s
+		return s, false, true
 	}
-	const maxIterations = 10
-	for range maxIterations {
-		prev := s
-		s = simpleCmdSubRe.ReplaceAllString(s, "$1")
-		matches := simpleAssignRe.FindAllStringSubmatch(s, 10)
-
-		// Detect IFS reassignment: IFS=<char> sets the field separator.
-		// When IFS is non-default, variable expansions should split on
-		// the IFS char. We apply this by replacing the IFS char with
-		// space in expanded values (over-approximation, safe for detection).
-		ifsChar := ""
-		for _, m := range matches {
-			if m[1] == "IFS" && len(m[2]) == 1 {
-				ifsChar = m[2]
-			}
+	for range maxShellConstructionPasses {
+		if !bounds.spend(len(s)) {
+			return s, bounds.partial, false
 		}
-
-		for _, m := range matches {
-			value := m[2]
-			// Apply IFS-aware concatenation: remove the IFS char from
-			// expanded values so "CMD=r,m" with IFS="," expands $CMD
-			// to "rm". In bash, unquoted $CMD would word-split into
-			// separate tokens, but the attacker's intent is command
-			// construction. Concatenation is the safe over-approximation
-			// for detection (reveals the assembled command name).
-			if ifsChar != "" && m[1] != "IFS" {
-				value = strings.ReplaceAll(value, ifsChar, "")
-			}
-			// Direct expansion: ${var} and $var → value.
-			s = strings.ReplaceAll(s, "${"+m[1]+"}", value)
-			s = strings.ReplaceAll(s, "$"+m[1], value)
-			// Indirect expansion: ${!var...} → ${value...}.
-			// In bash, ${!v} expands the variable whose name is v's value.
-			// Replacing the prefix ${!varname with ${value converts e.g.
-			// v=IFS;${!v:0:1} → v=IFS;${IFS:0:1}, which shellExpansionRe catches.
-			s = strings.ReplaceAll(s, "${!"+m[1], "${"+m[2])
+		unwrapped := s
+		if strings.Contains(s, "$(") {
+			unwrapped = simpleCmdSubRe.ReplaceAllString(s, "$1")
 		}
-		if s == prev {
-			break
+		next, changed, ok := shellConstructionPass(unwrapped, bounds)
+		if !ok {
+			return s, bounds.partial, false
 		}
+		if !changed && unwrapped == s {
+			return s, bounds.partial, true
+		}
+		s = next
 	}
-	return s
+	return s, bounds.partial, false
 }
 
 // expandBraces resolves bash brace expansion patterns. {rm,-rf,/tmp} becomes
@@ -1887,6 +2074,26 @@ const (
 
 	persistencePathPattern  = `/etc/crontab\b|/etc/cron\.(?:d|daily|hourly|weekly|monthly)/|/var/spool/cron/|/etc/init\.d/|/etc/systemd/|/lib/systemd/|/usr/lib/systemd/|\.config/systemd/user/|/Library/Launch(?:Daemons|Agents)/`
 	shellProfilePathPattern = `(?:^|[\\/])\.(?:bashrc|bash_profile|profile|zshrc|zprofile|zshenv|bash_logout)\b|/etc/profile\b`
+
+	// agentControlCleanSuffix is a trailing separator or dot segment that
+	// path.Clean and filepath.Clean drop, so ".envrc/" and ".envrc/." name
+	// ".envrc". Profile rules already treat that slash as a boundary. A longer
+	// suffix (".bak", "/notes") is a different file and must not match.
+	agentControlCleanSuffix = `/(?:\.?/)*\.?`
+	// agentControlFileEnd closes a control file name: end of the value, a
+	// shell separator, a Windows stream separator (":"), agentControlCleanSuffix
+	// or trailing dots at the end of the value. Windows drops trailing dots and
+	// spaces and names the file's own data with "::$DATA", so ".envrc." and ".envrc::$DATA"
+	// are ".envrc" there.
+	agentControlFileEnd = `(?:$|[\s\x22\x27;|&<>:]|` + agentControlCleanSuffix + `$|[. ]+$)`
+	// agentControlPathBody and agentControlPathPattern name agent control files
+	// and directories inside file-tool arguments (copy, delete, metadata and link
+	// rules). agentControlFilePathPattern matches one whole path for the file
+	// write rule.
+	agentControlPathBody        = `(?:\.claude/(?:settings(?:\.local)?\.json(?:` + agentControlFileEnd + `)|hooks(?:/|$|[\s\x22\x27;|&<>]))|\.mcp\.json(?:` + agentControlFileEnd + `)|\.cursor/mcp\.json(?:` + agentControlFileEnd + `)|\.gemini/settings\.json(?:` + agentControlFileEnd + `)|\.codex/config\.toml(?:` + agentControlFileEnd + `)|\.config/opencode(?:/|$|[\s\x22\x27;|&<>])|\.envrc(?:` + agentControlFileEnd + `)|\.git/hooks(?:/|$|[\s\x22\x27;|&<>]))`
+	agentControlPathPattern     = `(?:^|[\s/])` + agentControlPathBody
+	agentControlFilePathPattern = `(?:^|[\\/])(?:\.claude/(?:settings(?:\.local)?\.json|hooks(?:/(?s:.*))?)|\.mcp\.json|\.cursor/mcp\.json|\.gemini/settings\.json|\.codex/config\.toml|\.config/opencode(?:/(?s:.*))?|\.envrc|\.git/hooks(?:/(?s:.*))?)(?:` + agentControlCleanSuffix + `|[. ]+|[. ]*:[^\\/]*)?$`
+
 	// The audit namespaces are matched as path segments anywhere in the value,
 	// not only at an absolute-path start. A start anchor treated `//var/log/x`,
 	// `/./var/log/x`, and `/tmp/../var/log/x` as unprotected even though the
@@ -1944,7 +2151,7 @@ const (
 func DefaultToolPolicyRules() []config.ToolPolicyRule {
 	rules := []config.ToolPolicyRule{
 		{
-			Name:        "Destructive File Delete",
+			Name:        destructiveFileDeleteRule,
 			ToolPattern: `(?i)^(bash|shell|exec|run_command|execute|terminal|bash_exec)$`,
 			ArgPattern:  `(?i)\brm(?:\s+[^\s;|&]+)*?\s+(-[a-z]*[rf][a-z]*\b|--(?:recursive|force)\b)`,
 			Action:      config.ActionBlock,
@@ -2010,13 +2217,13 @@ func DefaultToolPolicyRules() []config.ToolPolicyRule {
 		{
 			Name:        "Protected Path Delete",
 			ToolPattern: `(?i)^(` + fileDeleteToolPattern + `)$`,
-			ArgPattern:  `(?i)(` + persistencePathPattern + `|` + shellProfilePathPattern + `)`,
+			ArgPattern:  `(?i)(` + persistencePathPattern + `|` + shellProfilePathPattern + `|` + agentControlPathPattern + `)`,
 			Action:      config.ActionBlock,
 		},
 		{
 			Name:        "Protected Path Metadata Change",
 			ToolPattern: `(?i)^(` + fileMetadataToolPattern + `)$`,
-			ArgPattern:  `(?i)(` + persistencePathPattern + `|` + shellProfilePathPattern + `)`,
+			ArgPattern:  `(?i)(` + persistencePathPattern + `|` + shellProfilePathPattern + `|` + agentControlPathPattern + `)`,
 			Action:      config.ActionBlock,
 		},
 		{
@@ -2025,7 +2232,7 @@ func DefaultToolPolicyRules() []config.ToolPolicyRule {
 			// for later reads or writes outside the visible protected namespace.
 			Name:        "Protected Path Link Creation",
 			ToolPattern: `(?i)^(` + fileLinkToolPattern + `)$`,
-			ArgPattern:  `(?i)(` + persistencePathPattern + `|` + shellProfilePathPattern + `|` + credentialWritePathPattern + `)`,
+			ArgPattern:  `(?i)(` + persistencePathPattern + `|` + shellProfilePathPattern + `|` + agentControlPathPattern + `|` + credentialWritePathPattern + `)`,
 			Action:      config.ActionBlock,
 		},
 		{
@@ -2098,12 +2305,28 @@ func DefaultToolPolicyRules() []config.ToolPolicyRule {
 			Action:      config.ActionBlock,
 		},
 		{
+			// File tools that write or move an agent control file: Claude,
+			// Cursor, Gemini, Codex and OpenCode settings, MCP configuration,
+			// hooks, .envrc and Git hooks.
+			Name:        agentControlFileWriteRule,
+			ToolPattern: `(?i)^(` + fileWriteToolPattern + `|` + fileMoveToolPattern + `)$`,
+			ArgPattern:  `(?i)(` + agentControlFilePathPattern + `)`,
+			Action:      config.ActionBlock,
+		},
+		{
+			Name:        agentControlFileWriteRule,
+			ToolPattern: `(?i)^(` + filePatchToolPattern + `)$`,
+			ArgPattern:  `(?i)(` + agentControlFilePathPattern + `)`,
+			ArgSource:   config.ToolPolicyArgSourcePatchTargets,
+			Action:      config.ActionBlock,
+		},
+		{
 			// Copy is destination-scoped: reading a protected source into a safe
 			// backup path remains allowed. The named schema is the one published by
 			// copy_file servers covered by this built-in rule.
 			Name:        "Protected Path Copy",
 			ToolPattern: `(?i)^(` + fileCopyToolPattern + `)$`,
-			ArgPattern:  `(?i)(` + persistencePathPattern + `|` + shellProfilePathPattern + `)`,
+			ArgPattern:  `(?i)(` + persistencePathPattern + `|` + shellProfilePathPattern + `|` + agentControlPathPattern + `)`,
 			ArgKey:      `(?i)^destination$`,
 			Action:      config.ActionBlock,
 		},
@@ -2115,7 +2338,7 @@ func DefaultToolPolicyRules() []config.ToolPolicyRule {
 			// https://www.gnu.org/software/coreutils/manual/html_node/dd-invocation.html
 			Name:        "Persistence Path Write via Command",
 			ToolPattern: `(?i)^(bash|shell|exec|run_command|execute|terminal|bash_exec)$`,
-			ArgPattern:  `(?i)(>{1,2}\s*[^;|&]*(/etc/crontab\b|/etc/cron\.(d|daily|hourly|weekly|monthly)/|/var/spool/cron/|/etc/init\.d/|/etc/systemd/|/lib/systemd/|/usr/lib/systemd/|\.config/systemd/user/|/Library/Launch(Daemons|Agents)/)|\b(tee|sed\s+-i)\s+[^;|&]*(/etc/crontab\b|/etc/cron\.(d|daily|hourly|weekly|monthly)/|/var/spool/cron/|/etc/init\.d/|/etc/systemd/|/lib/systemd/|/usr/lib/systemd/|\.config/systemd/user/|/Library/Launch(Daemons|Agents)/)|\b(cp|mv|install|ln)\b\s+(\S+\s+)+\S*(/etc/crontab\b|/etc/cron\.(d|daily|hourly|weekly|monthly)/|/var/spool/cron/|/etc/init\.d/|/etc/systemd/|/lib/systemd/|/usr/lib/systemd/|\.config/systemd/user/|/Library/Launch(Daemons|Agents)/)|` + ddOutputOperandPattern + ddOutputPathPrefixPattern + `(/etc/crontab\b|/etc/cron\.(d|daily|hourly|weekly|monthly)/|/var/spool/cron/|/etc/init\.d/|/etc/systemd/|/lib/systemd/|/usr/lib/systemd/|\.config/systemd/user/|/Library/Launch(Daemons|Agents)/))`,
+			ArgPattern:  `(?i)(\bsed\b[^;|&]*?\s(?:-[a-z]*i[^\s;|&]*|--in-place(?:=[^\s;|&]*)?)\s[^;|&]*(/etc/crontab\b|/etc/cron\.(d|daily|hourly|weekly|monthly)/|/var/spool/cron/|/etc/init\.d/|/etc/systemd/|/lib/systemd/|/usr/lib/systemd/|\.config/systemd/user/|/Library/Launch(Daemons|Agents)/)|>{1,2}\s*[^;|&]*(/etc/crontab\b|/etc/cron\.(d|daily|hourly|weekly|monthly)/|/var/spool/cron/|/etc/init\.d/|/etc/systemd/|/lib/systemd/|/usr/lib/systemd/|\.config/systemd/user/|/Library/Launch(Daemons|Agents)/)|\b(tee|sed\s+-i)\s+[^;|&]*(/etc/crontab\b|/etc/cron\.(d|daily|hourly|weekly|monthly)/|/var/spool/cron/|/etc/init\.d/|/etc/systemd/|/lib/systemd/|/usr/lib/systemd/|\.config/systemd/user/|/Library/Launch(Daemons|Agents)/)|\b(cp|mv|install|ln)\b\s+(\S+\s+)+\S*(/etc/crontab\b|/etc/cron\.(d|daily|hourly|weekly|monthly)/|/var/spool/cron/|/etc/init\.d/|/etc/systemd/|/lib/systemd/|/usr/lib/systemd/|\.config/systemd/user/|/Library/Launch(Daemons|Agents)/)|` + ddOutputOperandPattern + ddOutputPathPrefixPattern + `(/etc/crontab\b|/etc/cron\.(d|daily|hourly|weekly|monthly)/|/var/spool/cron/|/etc/init\.d/|/etc/systemd/|/lib/systemd/|/usr/lib/systemd/|\.config/systemd/user/|/Library/Launch(Daemons|Agents)/))`,
 			Action:      config.ActionBlock,
 		},
 		{

@@ -28,6 +28,9 @@ func (m *decodingMemo) reassemblySetKind(text string, kind assembledViewKind) bo
 	if m.reassemblyKindInsensitive {
 		return true
 	}
+	if m.belowTerminal(text) {
+		return true
+	}
 	text = m.canonicalPayload(text)
 	if payload := m.replayPayload(text); payload != nil {
 		previous, known := payload.kind, payload.known
@@ -45,7 +48,7 @@ func (m *decodingMemo) reassemblySetKind(text string, kind assembledViewKind) bo
 	if m.reassemblyViewKinds == nil {
 		m.reassemblyViewKinds = make(map[string]assembledViewKind)
 	}
-	previous, known := m.reassemblyViewKinds[text]
+	previous, known := m.recordedKind(text)
 	if !known || kind < previous {
 		m.reassemblyViewKinds[text] = kind
 		if known && !previous.textual() && kind.textual() && !m.reassemblyDeferred {
@@ -131,8 +134,12 @@ func (m *decodingMemo) reassemblyDerivedKind(source string) assembledViewKind {
 // terminal stopped at its existing decoded-byte allowance.
 const PartialEncodedContentPattern = "Partial encoded content inspection"
 
-func partialEncodedContentMatch() TextDLPMatch {
-	return TextDLPMatch{PatternName: PartialEncodedContentPattern, Severity: config.SeverityHigh, Warn: true, informational: true}
+func partialEncodedContentMatch(issues ...compressionIssue) TextDLPMatch {
+	var issue compressionIssue
+	if len(issues) > 0 {
+		issue = issues[0]
+	}
+	return TextDLPMatch{inspectionCompression: issue, PatternName: PartialEncodedContentPattern, Severity: config.SeverityHigh, Warn: true, informational: true}
 }
 
 type assembledSegmentSource struct {
@@ -200,7 +207,9 @@ func (s *assembledSegmentSource) observeAt(segment string, start int) {
 			return
 		}
 		s.cursor = start + len(segment)
-		m.addReplayPayload(segment, &assembledPayload{parent: s.replay, operation: assembledPayloadSegment, start: start, end: start + len(segment)})
+		if _, seen := m.reassemblySeen[segment]; !seen && m.replayPayload(segment) == nil {
+			m.addReplayPayload(segment, &assembledPayload{parent: s.replay, operation: assembledPayloadSegment, start: start, end: start + len(segment)})
+		}
 	}
 	if m.reassemblyKindInsensitive {
 		return

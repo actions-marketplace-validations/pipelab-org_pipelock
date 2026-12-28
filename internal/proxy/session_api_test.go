@@ -25,6 +25,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 	"github.com/luckyPipewrench/pipelock/internal/session"
+	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
 
 const testSessionAPIToken = "test-session-api-token"
@@ -57,6 +58,38 @@ func newTestSessionAPIHandler(t *testing.T, sm *SessionManager) *SessionAPIHandl
 		Logger:        audit.NewNop(),
 		APIToken:      testSessionAPIToken,
 	})
+}
+
+func TestSessionAPI_RequiresProfilingWithTaintStore(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.KillSwitch.APIToken = testSessionAPIToken
+	p := newTestProxyWithConfig(t, cfg)
+	if p.sessionMgrPtr.Load() == nil || p.sessionAPI == nil {
+		t.Fatal("test requires the taint store and a configured session API")
+	}
+	for _, phase := range []struct {
+		profiling bool
+		status    int
+	}{
+		{false, http.StatusServiceUnavailable},
+		{true, http.StatusOK},
+		{false, http.StatusServiceUnavailable},
+	} {
+		if phase.profiling != p.CurrentConfig().SessionProfiling.Enabled {
+			next := p.CurrentConfig().Clone()
+			next.SessionProfiling.Enabled = phase.profiling
+			if !p.Reload(next, scanner.MustNew(next)) {
+				t.Fatal("reload rejected")
+			}
+		}
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/sessions", nil)
+		req.Header.Set("Authorization", "Bearer "+testSessionAPIToken)
+		w := httptest.NewRecorder()
+		p.sessionAPI.HandleList(w, req)
+		if w.Code != phase.status {
+			t.Fatalf("profiling=%t: status=%d, want %d; body=%s", phase.profiling, w.Code, phase.status, w.Body.String())
+		}
+	}
 }
 
 func TestSessionAPI_HandleList(t *testing.T) {
@@ -282,6 +315,39 @@ func TestSessionAPI_HandleInspect_AdaptiveRecoveryHint(t *testing.T) {
 	}
 }
 
+func TestSessionAPI_HandleInspect_InvocationAdaptiveRecoveryHint(t *testing.T) {
+	for _, key := range []string{"mcp-stdio-42", "mcp-http-99", "mcp-ws-7"} {
+		t.Run(key, func(t *testing.T) {
+			sm, cleanup := setupSessionAPITestManager(t)
+			defer cleanup()
+
+			sess := sm.GetOrCreate(key)
+			sess.RecordSignal(session.SignalBlock, 1.0)
+
+			handler := newTestSessionAPIHandler(t, sm)
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/sessions/"+key, nil)
+			req.Header.Set("Authorization", "Bearer "+testSessionAPIToken)
+			w := httptest.NewRecorder()
+
+			handler.HandleInspect(w, req)
+
+			if w.Code != http.StatusOK {
+				t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
+			}
+			var detail SessionDetail
+			if err := json.Unmarshal(w.Body.Bytes(), &detail); err != nil {
+				t.Fatalf("unmarshal: %v", err)
+			}
+			if detail.RecoverHint != invocationAdaptiveRecoverHint {
+				t.Fatalf("recover_hint = %q, want %q", detail.RecoverHint, invocationAdaptiveRecoverHint)
+			}
+			if strings.Contains(detail.RecoverHint, "pipelock session reset") {
+				t.Fatalf("invocation recover_hint recommended unavailable admin reset: %q", detail.RecoverHint)
+			}
+		})
+	}
+}
+
 func TestSessionAPI_HandleTask_Success(t *testing.T) {
 	sm, cleanup := setupSessionAPITestManager(t)
 	defer cleanup()
@@ -323,6 +389,46 @@ func TestSessionAPI_HandleTask_Success(t *testing.T) {
 	}
 	if sess.RiskSnapshot().Contaminated {
 		t.Fatal("task boundary should clear taint contamination")
+	}
+}
+
+// A response still being delivered keeps its exposure across the rotation, so
+// the API must not report the taint as cleared.
+func TestSessionAPI_HandleTask_ReportsRetainedExposure(t *testing.T) {
+	for _, held := range []bool{false, true} {
+		t.Run(map[bool]string{false: "nothing_held", true: "response_held"}[held], func(t *testing.T) {
+			sm, cleanup := setupSessionAPITestManager(t)
+			defer cleanup()
+			sess := sm.GetOrCreate("agent-a|10.0.0.1")
+			cfg := config.Defaults()
+			cfg.Taint.Enabled = true
+			observe, release := httpResponseFindingObserver(sess, cfg, "https://untrusted.vendor.example/stream", "text/event-stream", "forward_response")
+			observe(nil)
+			if !held {
+				release()
+			}
+			defer release()
+			handler := newTestSessionAPIHandler(t, sm)
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/v1/sessions/agent-a%7C10.0.0.1/task", strings.NewReader(`{"label":"new task"}`))
+			req.Header.Set("Authorization", "Bearer "+testSessionAPIToken)
+			w := httptest.NewRecorder()
+			handler.HandleTask(w, req)
+			if w.Code != http.StatusOK {
+				t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
+			}
+			var resp struct {
+				TaintCleared bool `json:"taint_cleared"`
+			}
+			if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+				t.Fatalf("unmarshal: %v", err)
+			}
+			if resp.TaintCleared == held {
+				t.Fatalf("taint_cleared=%v with held=%v", resp.TaintCleared, held)
+			}
+			if got := sess.RiskSnapshot().Level != session.TaintTrusted; got != held {
+				t.Fatalf("risk retained=%v want %v: %+v", got, held, sess.RiskSnapshot())
+			}
+		})
 	}
 }
 
@@ -1523,7 +1629,7 @@ func TestSessionManager_WithMutableIdentitySession_BlocksConcurrentWriteLock(t *
 
 	select {
 	case <-entered:
-	case <-time.After(time.Second):
+	case <-time.After(testwait.Deadline(time.Second)):
 		t.Fatal("mutation callback did not start")
 	}
 
@@ -1543,7 +1649,7 @@ func TestSessionManager_WithMutableIdentitySession_BlocksConcurrentWriteLock(t *
 	// the 50ms window pass before the goroutine even reaches sm.mu.Lock().
 	select {
 	case <-writerStarted:
-	case <-time.After(time.Second):
+	case <-time.After(testwait.Deadline(time.Second)):
 		t.Fatal("writer goroutine did not start")
 	}
 
@@ -1563,13 +1669,13 @@ func TestSessionManager_WithMutableIdentitySession_BlocksConcurrentWriteLock(t *
 		if res.err != nil {
 			t.Fatalf("unexpected mutation err: %v", res.err)
 		}
-	case <-time.After(time.Second):
+	case <-time.After(testwait.Deadline(time.Second)):
 		t.Fatal("mutation did not complete after release")
 	}
 
 	select {
 	case <-writerAcquired:
-	case <-time.After(time.Second):
+	case <-time.After(testwait.Deadline(time.Second)):
 		t.Fatal("concurrent writer did not acquire sm.mu after mutation completed")
 	}
 	close(writerRelease)
@@ -1643,7 +1749,7 @@ func TestSessionManager_WithMutableIdentitySession_BlocksEvictionDuringMutation(
 
 			select {
 			case <-entered:
-			case <-time.After(time.Second):
+			case <-time.After(testwait.Deadline(time.Second)):
 				t.Fatal("mutation callback did not start")
 			}
 
@@ -1657,7 +1763,7 @@ func TestSessionManager_WithMutableIdentitySession_BlocksEvictionDuringMutation(
 
 			select {
 			case <-evictStarted:
-			case <-time.After(time.Second):
+			case <-time.After(testwait.Deadline(time.Second)):
 				t.Fatal("evictor goroutine did not start")
 			}
 
@@ -1682,13 +1788,13 @@ func TestSessionManager_WithMutableIdentitySession_BlocksEvictionDuringMutation(
 					t.Fatal("mutation did not produce a task ID")
 				}
 				mutatedID = res.mutatedID
-			case <-time.After(time.Second):
+			case <-time.After(testwait.Deadline(time.Second)):
 				t.Fatal("mutation did not complete after release")
 			}
 
 			select {
 			case <-evictDone:
-			case <-time.After(time.Second):
+			case <-time.After(testwait.Deadline(time.Second)):
 				t.Fatal("eviction-triggering GetOrCreate did not resume after mutation completed")
 			}
 

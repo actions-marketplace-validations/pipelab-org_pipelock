@@ -11,6 +11,8 @@ import (
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
+	"github.com/luckyPipewrench/pipelock/internal/normalize"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
 
@@ -60,22 +62,23 @@ func TestSSEInjectionTailBoundsAndReset(t *testing.T) {
 	}
 	for _, current := range []string{"hello", " world", strings.Repeat("x", rollingTailSize+1)} {
 		tail.advance([]byte(current), false)
-		if len(tail.adjacent) > rollingTailSize || len(tail.spaced) > rollingTailSize {
-			t.Fatal("injection tail exceeded existing bound")
+		if tail.adjacent.Len() > normalize.StreamTailMaxBytes || tail.spaced.Len() > normalize.StreamTailMaxBytes {
+			t.Fatal("injection tail exceeded its bound")
 		}
 	}
 	tail.advance([]byte("next"), true)
-	if tail.adjacent != "next" || tail.spaced != "next" {
+	if tail.adjacent.String() != "next" || tail.spaced.String() != "next" {
 		t.Fatalf("reset retained prior text: %+v", tail)
 	}
-	tail = sseInjectionTail{spaced: "hello", adjacent: "hello "}
+	tail.state.retain(&tail.spaced, "hello", "", true)
+	tail.state.retain(&tail.adjacent, "hello ", "", true)
 	if views := tail.views("world"); len(views) != 1 {
 		t.Fatalf("equal views scanned twice: %q", views)
 	}
 }
 
 func BenchmarkGenericSSEInjectionCleanRepeatedContent(b *testing.B) {
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	sc := scanner.MustNew(cfg)
 	defer sc.Close()
 	wire := "data: The report\n\ndata:  is ready\n\ndata:  for review.\n\n"
@@ -90,7 +93,7 @@ func BenchmarkGenericSSEInjectionCleanRepeatedContent(b *testing.B) {
 }
 
 func BenchmarkA2AStreamInjectionCleanRepeatedContent(b *testing.B) {
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	sc := scanner.MustNew(cfg)
 	defer sc.Close()
 	cfg.A2AScanning.Enabled = true

@@ -12,6 +12,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/contract"
 	"github.com/luckyPipewrench/pipelock/internal/contract/inference/normalize"
+	"github.com/luckyPipewrench/pipelock/internal/mcp/a2amethods"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/jsonrpc"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/policy"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
@@ -27,8 +28,8 @@ type ReplayResult struct {
 	CandidateAction string
 	// Changed is true when OriginalAction != CandidateAction.
 	Changed bool
-	// EvidenceOnly is true for stateful surfaces (CEE, tool_scan) that
-	// cannot be replayed from a single entry in v1.
+	// EvidenceOnly is true when the record lacks state required to replay
+	// the verdict, including a verified caller for caller-scoped policy.
 	EvidenceOnly bool
 	// SummaryOnly is true when the capture has no scanner input and
 	// therefore cannot be replayed.
@@ -41,6 +42,8 @@ type ReplayResult struct {
 	SidecarDecrypted bool
 	// CandidateFindings holds findings produced by the candidate scanner.
 	CandidateFindings []Finding
+	// CallerSelectors explains which rules need a verified door caller.
+	CallerSelectors []string `json:",omitempty"`
 }
 
 // ReplayEngine replays captured scan decisions against a candidate config.
@@ -341,8 +344,33 @@ func (re *ReplayEngine) replayURL(summary CaptureSummary, scannerInput string) R
 		url = summary.Request.URL
 	}
 
-	result := re.sc.Scan(context.Background(), url)
+	// Replay runs captured traffic back to back, so the per-minute request limit
+	// would judge the replay's speed instead of the original request. The
+	// preflight scan runs every other check and never spends a slot.
+	result := re.sc.ScanPreflight(context.Background(), url)
+	if result.Allowed && isRateLimitOnlyBlock(summary) {
+		// Original refusal depended on the live 60-second request-rate window,
+		// which a single captured record lacks. Content checks still ran above,
+		// so a new content block is reported while an otherwise clean URL is
+		// marked evidence-only rather than a false "new_allow" regression.
+		return ReplayResult{
+			OriginalAction: summary.EffectiveAction,
+			EvidenceOnly:   true,
+		}
+	}
 	return re.urlResultToReplay(summary.EffectiveAction, result)
+}
+
+func isRateLimitOnlyBlock(summary CaptureSummary) bool {
+	if summary.EffectiveAction != config.ActionBlock || len(summary.EffectiveFindings) == 0 {
+		return false
+	}
+	for _, f := range summary.EffectiveFindings {
+		if f.PatternName != scanner.ScannerRateLimit {
+			return false
+		}
+	}
+	return true
 }
 
 // replayResponse replays a response injection scan. Returns summary-only
@@ -354,9 +382,7 @@ func (re *ReplayEngine) replayResponse(summary CaptureSummary, scannerInput stri
 			SummaryOnly:    true,
 		}
 	}
-
-	result := re.sc.ScanResponse(context.Background(), scannerInput)
-	return re.responseResultToReplay(summary.EffectiveAction, result)
+	return re.responseResultToReplay(summary.EffectiveAction, re.sc.ScanResponse(context.Background(), scannerInput))
 }
 
 // replayDLP replays a DLP text scan. Returns summary-only if scannerInput
@@ -379,6 +405,13 @@ func (re *ReplayEngine) replayToolPolicy(summary CaptureSummary) ReplayResult {
 	pc := policy.New(re.cfg.MCPToolPolicy)
 
 	toolName := summary.Request.ToolName
+	selectorTarget := toolName
+	if selectorTarget == "" {
+		selectorTarget, _ = a2amethods.Canonical(summary.Request.MCPMethod)
+	}
+	if notes := pc.CallerSelectorNotes(selectorTarget); len(notes) > 0 {
+		return ReplayResult{OriginalAction: summary.EffectiveAction, EvidenceOnly: true, CallerSelectors: notes}
+	}
 	argsJSON := summary.Request.ToolArgsJSON
 
 	var argStrings []string
@@ -471,6 +504,13 @@ func (re *ReplayEngine) responseResultToReplay(originalAction string, result sca
 				PatternName: m.PatternName,
 				MatchText:   m.MatchText,
 			})
+		}
+	}
+
+	for _, m := range result.WarnedMatches {
+		findings = append(findings, Finding{Kind: KindInjection, Action: config.ActionWarn, PatternName: m.PatternName})
+		if candidateAction == config.ActionAllow {
+			candidateAction = config.ActionWarn
 		}
 	}
 

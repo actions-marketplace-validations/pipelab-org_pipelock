@@ -34,6 +34,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/certgen"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/envelope"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
@@ -157,7 +158,7 @@ func newUploadHarness(t *testing.T, surface string, policy uploadPolicy) *upload
 	}
 	pool := x509.NewCertPool()
 	pool.AddCert(ca)
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.TLSInterception.Enabled = true
 	cfg.TLSInterception.MaxResponseBytes = 1024 * 1024
 	cfg.RequestBodyScanning.Enabled = true
@@ -756,9 +757,9 @@ func TestUploadInspectionMultipartBoundaries(t *testing.T) {
 	if !metadataFound {
 		t.Fatal("decoded filename signature is absent from metadata views")
 	}
-	_, incomplete := inspectUploadTextViews(t.Context(), buf.Bytes(), BodyScanRequest{ContentType: w.FormDataContentType(), MaxBytes: 4096}, texts)
-	if incomplete != "" {
-		t.Fatalf("multipart metadata interpreted as file bytes: %s", incomplete)
+	inspection := inspectUploadTextViews(t.Context(), buf.Bytes(), BodyScanRequest{ContentType: w.FormDataContentType(), MaxBytes: 4096}, texts)
+	if inspection.unread != "" {
+		t.Fatalf("multipart metadata interpreted as file bytes: %s", inspection.unread)
 	}
 }
 

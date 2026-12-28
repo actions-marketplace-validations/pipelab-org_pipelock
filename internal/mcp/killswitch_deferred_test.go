@@ -14,6 +14,7 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/deferred"
 	"github.com/luckyPipewrench/pipelock/internal/killswitch"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/transport"
@@ -40,7 +41,7 @@ func killSources() []killSource {
 	return []killSource{
 		{"sentinel_file", func(t *testing.T) (*killswitch.Controller, func()) {
 			path := filepath.Join(t.TempDir(), "kill")
-			cfg := config.Defaults()
+			cfg := configtest.Defaults()
 			cfg.KillSwitch.SentinelFile = path
 			cfg.KillSwitch.Message = deferKillTestMessage
 			return killswitch.New(cfg), func() {
@@ -122,7 +123,7 @@ func TestDeferredStdioKillSwitchCancelsHeldCallWithoutAnotherMessage(t *testing.
 				if rec.ErrorCode != -32004 {
 					t.Fatalf("blocked record code = %d, want -32004", rec.ErrorCode)
 				}
-			case <-time.After(5 * time.Second):
+			case <-time.After(testwait.Deadline(5 * time.Second)):
 				t.Fatal("cancelled call produced no client error")
 			}
 			if got := upstream.String(); got != "" {

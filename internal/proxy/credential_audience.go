@@ -95,7 +95,7 @@ func (p *Proxy) recordCredentialAudienceAllow(cfg *config.Config, ctx audit.LogC
 		return nil
 	}
 	recordCredentialAudienceAllow(p.logger, p.metrics, ctx, allow)
-	requireReceipts := cfg != nil && cfg.FlightRecorder.RequireReceipts
+	requireReceipts := p.legacyReceiptsRequired(cfg)
 	extension, err := json.Marshal(map[string]scanner.CredentialAudienceAllow{
 		credentialAudienceReceiptExtensionKey: allow,
 	})
@@ -196,13 +196,12 @@ func (p *Proxy) recordCredentialAudienceAllows(cfg *config.Config, ctx audit.Log
 	if len(selected) > 0 {
 		shard = selected[0]
 	}
-	var firstErr error
-	for _, allow := range uniqueCredentialAudienceAllows(allows) {
-		if err := p.recordCredentialAudienceAllow(cfg, ctx, allow, transport, method, target, requestID, agent, shard); err != nil && firstErr == nil {
-			firstErr = err
-		}
-	}
-	return firstErr
+	collectReceiptCredentialEvidence(receiptEffectContext(shard), allows)
+	return confirmCredentialAudienceAllows(shard, uniqueCredentialAudienceAllows(allows), func(opts receipt.EmitOpts, err error) (receipt.EmitOpts, error) {
+		return p.resolveNativeAdmission(cfg, opts, err)
+	}, func(allow scanner.CredentialAudienceAllow, reserved receipt.EmitOpts) error {
+		return p.recordCredentialAudienceAllow(cfg, ctx, allow, transport, method, target, requestID, agent, reserved)
+	})
 }
 
 func (rp *ReverseProxyHandler) recordCredentialAudienceAllow(cfg *config.Config, ctx audit.LogContext, allow scanner.CredentialAudienceAllow, method, target, requestID, agent string, selected ...receipt.EmitOpts) error {
@@ -210,7 +209,7 @@ func (rp *ReverseProxyHandler) recordCredentialAudienceAllow(cfg *config.Config,
 		return nil
 	}
 	recordCredentialAudienceAllow(rp.logger, rp.metrics, ctx, allow)
-	requireReceipts := cfg != nil && cfg.FlightRecorder.RequireReceipts
+	requireReceipts := rp.legacyReceiptsRequired(cfg)
 	extension, err := json.Marshal(map[string]scanner.CredentialAudienceAllow{
 		credentialAudienceReceiptExtensionKey: allow,
 	})
@@ -282,7 +281,7 @@ func (rp *ReverseProxyHandler) emitAllowPathReceipt(cfg *config.Config, opts rec
 			}
 			logFailure := func(err error) {
 				recordV2ReceiptEmitFailure(rp.metrics)
-				logV2EmitFailure(rp.logger, v2Opts, err)
+				logV2EmitFailure(rp.logger, rp.v2EmitFailLog(), v2Opts, err)
 			}
 			if required {
 				return emitRequiredV2(rp.v2EmitterPtr, v2Opts, logFailure)
@@ -372,9 +371,34 @@ func (rp *ReverseProxyHandler) recordCredentialAudienceAllows(cfg *config.Config
 	if len(selected) > 0 {
 		shard = selected[0]
 	}
+	effectCtx := receiptEffectContext(shard)
+	collectReceiptCredentialEvidence(effectCtx, allows)
+	unique := uniqueCredentialAudienceAllows(allows)
+	if err := confirmCredentialAudienceAllows(shard, unique, func(opts receipt.EmitOpts, err error) (receipt.EmitOpts, error) {
+		return rp.resolveNativeAdmission(cfg, opts, err)
+	}, func(allow scanner.CredentialAudienceAllow, reserved receipt.EmitOpts) error {
+		return rp.recordCredentialAudienceAllow(cfg, ctx, allow, method, target, requestID, agent, reserved)
+	}); err != nil {
+		return err
+	}
+	return reverseEgressTrackerFromContext(effectCtx).recordActiveAudienceAllows(effectCtx, unique)
+}
+
+// Reserve all decisions for this scan before writing its first allow. The
+// request's intent and terminal slots remain available even if admission fails.
+func confirmCredentialAudienceAllows(admission receipt.EmitOpts, allows []scanner.CredentialAudienceAllow, resolve func(receipt.EmitOpts, error) (receipt.EmitOpts, error), emit func(scanner.CredentialAudienceAllow, receipt.EmitOpts) error) error {
+	if len(allows) == 0 {
+		return nil
+	}
+	reserved, err := admission.ReserveNativeChild(len(allows))
+	reserved, err = resolve(reserved, err)
+	if err != nil {
+		return err
+	}
+	defer reserved.ReleaseNativeAdmission()
 	var firstErr error
-	for _, allow := range uniqueCredentialAudienceAllows(allows) {
-		if err := rp.recordCredentialAudienceAllow(cfg, ctx, allow, method, target, requestID, agent, shard); err != nil && firstErr == nil {
+	for _, allow := range allows {
+		if err := emit(allow, reserved); err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}

@@ -51,10 +51,13 @@ func TestMCPSandboxMetricsDialUsesBoundAddress(t *testing.T) {
 		return
 	}
 	skipChildWithoutSandboxLaunch(t)
-	_, port, err := net.SplitHostPort(testport.ListenAddrs(t, 1)[0])
-	if err != nil {
+	if err := runMCPSandboxMetricsDial(t, testport.Port(t)); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func runMCPSandboxMetricsDial(t *testing.T, port string) error {
+	t.Helper()
 	boundAddr := net.JoinHostPort("127.0.0.2", port)
 	// Answer the bound address until that listener is live, and a different
 	// local address afterwards, so the bridge's own lookup sees the drift.
@@ -91,10 +94,18 @@ done
 	runErr := cmd.ExecuteContext(ctx)
 	stderr := output.String()
 	if !strings.Contains(stderr, "metrics listening on "+boundAddr) {
-		t.Fatalf("metrics listener did not bind %s: %v\nstderr:\n%s", boundAddr, runErr, stderr)
+		return fmt.Errorf("metrics listener did not bind %s: %w\nstderr:\n%s", boundAddr, runErr, stderr)
 	}
 	dialStatus, readErr := os.ReadFile(filepath.Clean(filepath.Join(workspace, "metrics-dial")))
 	if readErr != nil || string(dialStatus) != "403\n403\n" {
-		t.Fatalf("sandboxed metrics dial = %q, %v; run error: %v\nstderr:\n%s", dialStatus, readErr, runErr, stderr)
+		runDetail := "<nil>"
+		if runErr != nil {
+			runDetail = runErr.Error()
+		}
+		if readErr != nil {
+			return fmt.Errorf("sandboxed metrics dial = %q: %w; run error: %s\nstderr:\n%s", dialStatus, readErr, runDetail, stderr)
+		}
+		return fmt.Errorf("sandboxed metrics dial = %q; run error: %s\nstderr:\n%s", dialStatus, runDetail, stderr)
 	}
+	return nil
 }

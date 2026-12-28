@@ -28,15 +28,17 @@ use the cross-implementation conformance suite.
 
 ## Verifying a single receipt
 
-Verification is **safe by default**: pin the trusted signer key with `--key` so
-the receipt is checked against a key you trust, not merely for internal
-consistency. The value is a hex key or a path to a public-key file.
+`pipelock verify-receipt` accepts a standalone ActionReceipt v1 or EvidenceReceipt v2
+JSON object. Pin the signer with `--key` to check the signature against a trusted
+public key. The value is a hex key or a path to a public-key file.
+
+Both Go commands accept regular standalone receipt files up to 8 MiB. Save input from a pipe or process substitution to a regular file before verifying it. The verifiers refuse ambiguous format fields and JSON numbers outside the interoperable exact range.
 
 ```bash
 pipelock verify-receipt receipt.json --key 70b991eb77816fc4ef0ae6a54d8a4119ddc5a16c9711c332c39e743079f6c63e
 ```
 
-Output on success:
+A pinned ActionReceipt v1 prints:
 
 ```text
 OK: receipt.json
@@ -51,12 +53,16 @@ OK: receipt.json
   Chain prev:  sha256:a1b2c3d4...
 ```
 
+A pinned EvidenceReceipt v2 also starts with `OK:` and shows the event ID, payload
+kind, timestamp, signer, chain sequence and predecessor hash. A standalone check
+verifies only the supplied receipt and reports containment as not assessed,
+because a single v2 receipt does not bind a posture capsule. Use `--chain DIR` to check chain continuity
+and evaluate the proof of the chain's end.
+
 ### Unpinned (structural-only) verification
 
-Without `--key`, the verifier can confirm the signature is self-consistent and
-the hash linkage holds, but it cannot prove *who* signed the receipt. That is
-not a pass on its own, so an unpinned run prints a loud banner and **exits
-non-zero**:
+Without `--key`, the verifier checks the signature against the key declared in
+the receipt. An unpinned run reports `UNPINNED` and **exits nonzero** by default:
 
 ```text
 UNPINNED: receipt.json
@@ -73,8 +79,10 @@ have the key on hand):
 pipelock verify-receipt receipt.json --allow-unpinned
 ```
 
-Exit code 0 means valid (and signer-pinned, unless you passed `--allow-unpinned`);
-exit code 1 means invalid, malformed, or unpinned without `--allow-unpinned`.
+Exit code 0 means the signature check passed with a pinned key or you explicitly
+accepted an unpinned result, and the report was written. Exit code 1 means
+invalid, malformed, unpinned without `--allow-unpinned`, or the report could not
+be written.
 
 ## Verifying a Fleet Receipt Report
 
@@ -105,6 +113,7 @@ pipelock conductor fleet report \
   --storage-dir /var/lib/pipelock/conductor \
   --org-id example-org \
   --fleet-id prod \
+  --trusted-audit-key 'id=audit-key-1,org=example-org,fleet=prod,instance=follower-1,file=/etc/pipelock/keys/follower-1.pub' \
   --from 2026-06-13T00:00:00Z \
   --to 2026-06-14T00:00:00Z \
   --signing-key /etc/pipelock/keys/fleet-report.key \
@@ -114,10 +123,40 @@ pipelock conductor fleet report \
 The mint command reads stored audit-batch envelopes and payloads locally. The
 remote `conductor audit query` API stays metadata-only.
 
-Pin the fleet-report public key. Pass the signer's 64-hex Ed25519 public key (or
-a file containing it) to `--key`; the verifier binds it to the report's signer
-key id and checks the Ed25519 signature, so the report's key id can be a human
-label like `fleet-report-key` rather than the public-key hex:
+Both report versions need the trusted audit keys for the selected batches.
+Repeat `--trusted-audit-key` for each signer. Use `file=` for a versioned
+`pipelock-ed25519-public-v1` file, such as the public file saved by
+`pipelock keygen`. Use `inline=` for the raw public hex from
+`pipelock signing key export-public`. Use independently trusted records
+to confirm which key belonged to each follower during the report window.
+A current enrollment alone cannot establish who held an earlier key.
+
+If the command reports `no enrolled audit key`, supply the missing audit keys.
+For `conductor signature verification failed`, check the pin for the
+`key_id` in the error. Its `id=` must match that value, its org, fleet and
+instance scope must cover the follower that sent the batch, and its public
+key must be that signer's key.
+
+Use distinct audit key IDs across followers and rotations. The command
+rejects duplicate IDs even with different instance scopes. If two keys
+share an ID, a window that needs both cannot be signed with those inputs.
+Preserve the original batches and pins. Do not widen a key's scope or
+rename a signer in historical evidence.
+
+Choose whole-second RFC3339 bounds for both report versions. The window
+includes arrivals at `--from` and excludes arrivals at `--to`. To cover a
+full minute, use the start of the next minute as the end. Time zone offsets
+and zero fractions such as `.000Z` are accepted. Nonzero fractions stop
+report creation because the signed bounds have whole-second precision.
+Earlier producers could query fractional bounds and omit the fractions
+when signing. Keep the original query alongside those reports. Verification
+of an archived report cannot recover the omitted fractions.
+
+Pin the report signer's Ed25519 public key with `--key`. Supply its 64 hex
+characters or a public key file. For a signer label such as
+`fleet-report-key`, pass exactly one trusted report key. With multiple
+keys the verifier can only look up a signer by public-key hex. For a report
+from before a rotation, use the trusted key for that period.
 
 ```bash
 pipelock verify-receipt fleet-receipt.dsse.json --fleet-report --key fleet-report.pub
@@ -125,20 +164,25 @@ pipelock verify-receipt fleet-receipt.dsse.json --fleet-report --key fleet-repor
 
 ### Piping a report out of a distroless pod
 
-The Conductor ships as a distroless image with no shell, `cat`, or `tar`, so an
-operator cannot extract a minted file from the pod. Pass `--out -` to write the
-DSSE envelope to stdout (the human-readable summary then goes to stderr) and pipe
-it straight into the offline verifier:
+The distroless Conductor image has no shell, `cat` or `tar`. Pass `--out -`
+to write the DSSE envelope to stdout and the summary to stderr. Save stdout
+to a new file in a private directory. Verify the file after the export
+succeeds. Passing a pipe as `/dev/stdin` can fail during path resolution.
+The shell refuses to overwrite an existing file. A failed export can leave
+an empty or partial file. Use a new filename in both commands for a retry.
 
 ```bash
-kubectl exec deploy/conductor -- pipelock conductor fleet report \
+(
+  umask 077
+  set -C
+  kubectl exec deploy/conductor -- pipelock conductor fleet report \
   --storage-dir /var/lib/pipelock/conductor \
   --org-id example-org --fleet-id prod \
+  --trusted-audit-key 'id=audit-key-1,org=example-org,fleet=prod,instance=follower-1,file=/etc/pipelock/keys/follower-1.pub' \
   --from 2026-06-13T00:00:00Z --to 2026-06-14T00:00:00Z \
   --signing-key /etc/pipelock/keys/fleet-report.key \
   --out - > fleet-receipt.dsse.json
-
-pipelock verify-receipt fleet-receipt.dsse.json --fleet-report --key fleet-report.pub
+) && pipelock verify-receipt fleet-receipt.dsse.json --fleet-report --key fleet-report.pub
 ```
 
 Output when the signature and arithmetic verify:
@@ -159,7 +203,10 @@ FLEET RECEIPT VALID PREFIX, END UNPROVEN: fleet-receipt.dsse.json
 
 The command exits 3 here. Neither fleet report format binds a final endpoint or proves that no batch is missing from either end of the window, so a verified report is a valid prefix rather than a complete record. Add `--allow-prefix` to return exit 0 while keeping the `VALID PREFIX, END UNPROVEN` label; the flag does not prove report completeness. A report that fails its signature, structure, or arithmetic checks still exits 1. The mediated fraction covers only the observed actions in the included batches. A `Reported dropped actions` line appears when followers reported dropping actions, and that total must equal the sum of the source batches' signed dropped counts.
 
-Without `--key`, the verifier can check structure and self-consistency only. It
+Without `--key`, the verifier can check structure and self-consistency only,
+and only when the report's signer key ID is the public key in hex. A report
+signed with a label such as `fleet-report-key` needs `--key`. Without it, the
+command exits 1 even with `--allow-unpinned`. For a report with a hex key ID, it
 prints `FLEET RECEIPT UNPINNED` and exits non-zero unless `--allow-unpinned` is
 passed. That acknowledgement still leaves the end unproven and exits 3 unless
 `--allow-prefix` is also passed. Fleet reports do not accept `--expect-head`,
@@ -175,6 +222,131 @@ grouping; offline L1 does not replay those payloads or prove an honest restart.
 See [the v2 contract](../specs/fleet-receipt-v2.md) and
 [v2 verification](../specs/fleet-receipt-v2-verification.md) for the v2 wire
 format, and [Fleet Receipt Report v1](../specs/fleet-receipt-v1.md) for v1.
+
+### Comparing one recorder run with a fleet report
+
+After an outage, a follower can resume delivery while earlier records are
+still missing from a report. Enterprise operators can compare a stopped copy
+of one recorder run with an existing signed v2 report. Use the exact session
+ID from the recorder and public keys you trust independently for this fleet,
+follower and time period. Check enrollment and key history separately if a
+name was reused or a key changed.
+
+```bash
+pipelock conductor fleet compare \
+  --report fleet-receipt.dsse.json --report-key fleet-report.pub \
+  --recorder-dir ./offline-recorder --recorder-key follower-1.pub \
+  --org-id example-org --fleet-id prod --instance-id follower-1 \
+  --session proxy.run.0123456789abcdef0123456789abcdef
+```
+
+The command reads local files and prints JSON counts. It never opens the
+follower queue or the receiver database. Keep the original files unchanged.
+Point `--recorder-dir` at one stopped recorder root. Set `--session` to the
+exact session ID, without a path. Include the entire run from sequence zero,
+even an empty file left by rotation. That file contributes no records and
+cannot prove a clean stop.
+
+If a crash left complete lines without a final checkpoint, the comparison
+can count those entries as `uncheckpointed`. If a record lacks its final
+newline, the command refuses the comparison and prints no counts. Keep
+the original bytes. Adding a newline or trimming a partial entry would
+change the evidence.
+
+The command reads the selected run twice and checks that both reads saw
+the same bytes. It accepts up to 1 MiB per record and 8 MiB for the signed
+report. Supply the report and both public keys as regular files. Use paths
+without symlinks for those files and the recorder directory. Each key file
+can contain up to 1 MiB.
+
+When you create a report, `--limit` caps the number of batches. The signed
+history can include sessions outside the selected window, so even a
+one-batch report can exceed 8 MiB. Keep the report intact. You can still
+[verify the report](#verifying-a-fleet-receipt-report) separately.
+That check cannot tell you which local records match.
+
+If the 30-second comparison deadline expires, the command gives no verdict.
+Keep the complete copy and try again on a faster or less busy machine.
+Verification is mostly CPU work, so faster storage alone may not help.
+Removing files can hide gaps.
+
+The comparison supports recorder entry version 2 and a single trusted
+recorder key. Use the existing verifiers for archived v1 reports and
+receipt v3 streams.
+
+For a session in a receipt group, copy the entire evidence directory,
+including the other members, signed manifests and native Agent Evidence
+Levels (AEL) files. The group must verify as `GROUP_VALID`. An incomplete group
+cannot establish the selected session's end. Keep the original evidence
+and use [group verification](#receipt-groups-with-multiple-chains) to inspect it.
+
+A missing newline can be in any member. For a group check, find the
+opening manifest (`receipt-group-<id>-open.json`) that lists the selected
+session. Use that group ID and pass the trusted `--recorder-key` file
+to `verify-receipt` as `--key`. If the directory spans multiple epochs,
+use the epoch's relative path for `--location`. Keep the verifier
+output private. It can name files and sessions.
+
+Each count in `recorded` splits into five groups.
+
+| Group | What the comparison established |
+|---|---|
+| `matched` | The report lists the same run, range, entry count, byte length, SHA-256 of the exact JSONL bytes and checkpoint hash. |
+| `local_only` | A local checkpoint range has no overlap in this report. Check the report window and retention before concluding anything about loss. |
+| `conflicting` | An overlapping batch disagrees with the local segment. A shorter range can end at the same checkpoint and still omit records. |
+| `uncheckpointed` | No signed checkpoint range includes these entries. They follow the last checkpoint, or a crash left them before the session resumed. |
+| `opening_outside_batch` | A signed session opening preceded its batch and the rest of that segment matches exactly. |
+
+When entries follow the last checkpoint, `uncheckpointed_tail` gives
+their inclusive `first_seq` and `last_seq` and their counts. If the run
+has no checkpoint, the tail covers the whole run. These counts are
+already in `uncheckpointed`. Subtract them to find uncovered entries
+earlier in the run. Every completed batch can match while the last
+decision is still missing from the report.
+
+The recorder writes the group opening and its checkpoint before the
+follower attaches its audit observer. They can appear under `local_only`
+even when every fetch receipt matches. Look for `group_openings` and
+`checkpoints` alongside the action and decision counts. The comparison
+returns nonzero for that difference. It does not count either entry as a
+missing request.
+
+Even with one chain, setting `flight_recorder.checkpoint_interval` to `1`
+puts the session opening in its own checkpoint range. Both entries can
+precede the observer. Look for one `session_actions` entry and one
+checkpoint under `local_only`. The comparison returns `differences` even
+when all fetch actions and decisions match.
+
+For recordings made with `receipt_chains` above `1`, check `local_only`
+and `conflicting` for gaps beyond the opening. On followers that shared
+one batch buffer across v2 sessions, interleaved entries could prevent
+the follower from sending some or all batches.
+`declared_drops` covers actions the follower reports losing before enqueue.
+It can stay at zero when no later batch arrives. A receiver refusal or
+exhausted retries after enqueue won't appear in that count, even if a
+later batch arrives. If you kept follower metrics, also check
+`pipelock_conductor_audit_deliveries_total{outcome="drop"}` for that period.
+
+Where the report includes a range for this run, `local_only_position`
+breaks down unmatched local records before, between and after its ranges.
+Check `fetch_actions` and `fetch_decisions` separately. Session controls
+also count as actions. A `report_only_batches` count means there was no
+corresponding checkpoint range in this copy. `declared_drops` counts dropped
+action receipts reported by the selected batches. These drops can overlap
+local counts or come from another chain on the same follower. Keep them
+separate when reconciling a run.
+
+Exit 0 means `matched_selection`. The local end verified, all selected
+batches matched, and the comparison found no uncheckpointed entries,
+declared drops, unknown or pruned history, or arrivals outside the signed
+window. Differences and partial results return nonzero with counts. Invalid
+inputs return nonzero without a verdict. The signed window describes receipt
+time. Older reports can omit fractional seconds from the original query.
+
+The result relies on the report signer for the batch identities and envelope
+digests. It cannot identify which delivery attempt was accepted, verify what
+a caller received, prove the end of a fleet report or establish continuity
+between runs. Repeat the comparison separately for each run.
 
 ## Verifying a receipt chain
 
@@ -227,7 +399,7 @@ Receipt mode verifies both signed receipt subsequences and checks the recorder h
 
 A valid receipt prefix prints `VALID PREFIX, END UNPROVEN` and exits 3. Exit 0 requires proof of the endpoint for the declared scope: a terminal signed `session_close` binding the final head, sequence, and count; a whole-recorder transcript root covered by its trailing signed checkpoint (both only in a per-run session); a complete receipt-group close; or an independently known final receipt hash or sequence supplied with `--expect-head` or `--expect-seq`. A signer key establishes trust in the signer, not the endpoint. Restart links and recovery seals don't prove an end.
 
-A run's EvidenceReceipt v2 chain has no terminal record, so in receipt-chain mode a single-chain recorder run that recorded v2 receipts reports `VALID PREFIX, END UNPROVEN` and exits 3 even after a clean shutdown. A directory written with `flight_recorder.receipt_chains` above 1 is checked as a receipt group instead, and a closed group that verifies exits 0 with `GROUP_VALID`. Verify a recorder directory with `pipelock verify-receipt --chain <dir> --whole-recorder`, which proves the end from the run's transcript root. The standalone `pipelock-verifier`, the TypeScript and Rust verifiers, and the in-repository Python reference verifier have no whole-recorder mode; with them, pin the end with `--expect-head` or `--expect-seq` from an independently retained head, or accept the prefix explicitly with `--allow-prefix`. The published PyPI package `pipelock-verify` 0.4.1 has none of these options. It checks only the ActionReceipt v1 chain in a recorder file, has no end proof, and exits 0 when that chain verifies, so its result doesn't replace `--whole-recorder`.
+A run's EvidenceReceipt v2 chain has no terminal record, so in receipt-chain mode a single-chain recorder run that recorded v2 receipts reports `VALID PREFIX, END UNPROVEN` and exits 3 even after a clean shutdown. A directory written with `flight_recorder.receipt_chains` above 1 is checked as a receipt group instead, and a closed group that verifies exits 0 with `GROUP_VALID`. Verify a recorder directory with `pipelock verify-receipt --chain <dir> --whole-recorder`, which proves the end from the run's transcript root. The standalone `pipelock-verifier`, the TypeScript and Rust verifiers, and the in-repository Python reference verifier have no whole-recorder mode; with them, pin the end with `--expect-head` or `--expect-seq` from an independently retained head, or accept the prefix explicitly with `--allow-prefix`. The published PyPI package `pipelock-verify` 0.5.0 lacks these options on its v1/v2 chain reader. That reader checks the ActionReceipt v1 and EvidenceReceipt v2 chains in a recorder file, has no v1/v2 chain end proof, and exits 0 when those chains verify, so its result doesn't replace `--whole-recorder` (its separate `pipelock-verify v3` reader accepts `--expect-head` and `--expect-seq` pins on v3 streams).
 
 Pipelock has recorded each run under its own per-run session (`<base>.run.<id>`) since v3.6.0. Older releases recorded every run under one shared session such as `proxy` and resumed that chain after each restart, so a close or seal there doesn't show that nothing came after it. Those chains exit 3. In receipt-chain mode, pin the endpoint with `--expect-head` or `--expect-seq`. Under `--whole-recorder` a receipt pin can't authenticate the recorder entries, so it never proves the end there; use `--allow-prefix` to accept the prefix.
 
@@ -341,11 +513,25 @@ error, including a directory with several chains and no `--session`.
 
 ### Receipt groups with multiple chains
 
-Set `flight_recorder.receipt_chains` to 2–32 to enable signed receipt groups. The Go, TypeScript, Rust, and in-repository Python verifiers check the complete group with pinned signer keys. The published PyPI package `pipelock-verify` 0.4.1 verifies the ActionReceipt v1 chain in each shard file, but not the EvidenceReceipt v2 chain or the group; use `pipelock verify-receipt`, `pipelock-verifier`, `@pipelock/verifier-ts` 0.6.15 or `pipelock-verifier-rs` 0.6.15 for group evidence. The default of one chain keeps the existing single-chain format.
+Set `flight_recorder.receipt_chains` to 2–32 to enable signed receipt groups. The Go, TypeScript, Rust, and in-repository Python verifiers check the complete group with pinned signer keys. The published PyPI package `pipelock-verify` 0.5.0 verifies ActionReceipt v1 and EvidenceReceipt v2 chains in a standalone file starting at sequence zero, not the group or later rotated shard files that begin after sequence zero; use `pipelock verify-receipt`, `pipelock-verifier`, `@pipelock/verifier-ts` 0.6.23 or `pipelock-verifier-rs` 0.6.23 for group evidence. The default of one chain keeps the existing single-chain format.
 
 With `flight_recorder.receipt_chains > 1`, one process writes several independent run sessions. A signed group opening lists their exact session IDs and signer. Each shard has its own signed `session_open`, action and evidence receipts, `session_close`, transcript root, and final checkpoint. The signed group close names every final shard head. A restarted process writes a new group and a signed transition to its predecessor.
 
 Before a restarted proxy listens, it verifies a closed terminal group's shards against their signed opening and close, including the recorder hash chain, checkpoint signatures, ActionReceipt v1 and EvidenceReceipt v2 chains, transcript roots and native AEL heads. Required transitions also verify their predecessor heads. An unclosed terminal group or transition predecessor requires a verified complete prefix and proof that its writer is gone, with a recovery seal for a torn tail. Other sessions in the directory retain whole-v1-chain verification against the pinned keys. Native AEL inventory verifies signed run ownership and each run's present complete records, requiring a signed native close when the recorder run is complete. Historical inventory-only sessions don't gain checkpoint-signature or v2-chain verification from this startup check.
+
+If startup reports a missing transition, stop the recorder and repair the
+terminal group with the private key that signed its opening.
+
+```bash
+pipelock evidence repair-group-transition --dir <evidence-dir> --group <group-id> --key-file <opening-key>
+```
+
+Add `--prior-signer <hex-key>` for each earlier signer after a rotation. Repair
+verifies the predecessor and the successor's signed shard openings before
+publishing the missing transition. It requires all successor shard openings and
+their native AEL files. If the interruption left one missing or unreadable,
+preserve the directory for investigation. The repaired group still reports
+`GROUP_INCOMPLETE` if it lacks a signed close.
 
 Startup shares proofs within that restart and verifies independent shards in parallel, bounded by the shard membership and Go's `GOMAXPROCS`. Restart time still grows with the amount of recorded history, including history before an empty successor. While verification reads bytes or authenticates records, `pipelock run` reports progress to systemd through `EXTEND_TIMEOUT_USEC`, using the 90-second startup budget that `contain install` writes as `TimeoutStartSec`. The first extension is sent as soon as work is observed. Further extensions are spaced at least 45 seconds (half the budget) apart and sent only while progress was observed. A failure to send an extension is logged once and disables further extensions, after which systemd enforces its own start timeout. A verifier that stops progressing for 90 seconds permanently loses extension eligibility. Pipelock sends `READY=1` only after verification and listener binding. Without a systemd notification socket, startup performs the same verification without sending progress notifications.
 
@@ -360,7 +546,7 @@ pipelock-verifier chain /var/lib/pipelock/evidence --dir --group <group-id> --ke
 
 Every native AEL run claimed by a pinned signed `session_open` has its present newline-terminated records authenticated against that signer, including when the recorder tail is open or truncated. A final fragment without a newline is ignored as a torn live write, even when it is valid JSON or the file has no complete line yet. The same rule applies to receipt entries in group verification. A torn tail alone leaves an open group incomplete; a bad newline-terminated record makes the group invalid. An open neighbor is reported explicitly. A signed recovery seal separately checks damaged final bytes before it can attach; those bytes do not become group entries. A completed recorder run also requires the signed native AEL close. Every native AEL line is limited to 1 MiB including its newline, blank lines included, in all four verifiers. The Python verifier holds each other session it checks in memory, so it refuses a session larger than 1 GiB as `GROUP_INVALID` and names the Go verifier, which streams those sessions. Evidence filenames use the last dash to separate session from sequence; nonnumeric or overflowing sequence suffixes map to zero, and two names for one session and sequence are invalid.
 
-Each native AEL run stream is limited to 256 MiB in the Go, TypeScript, Rust, and in-repository Python verifiers, and the writer doesn't stop before that limit. A run whose stream passes it can't publish a close that verification accepts, Go verification reports `native AEL stream exceeds 256 MiB`, and with `flight_recorder.receipt_chains` above 1 a restart over that run is refused with the same error before it publishes a successor. A single-chain restart starts a new run and leaves the old one unverifiable. In a 200,000-request run across eight chains the largest native stream was about 28 MB, which puts the limit near 1.9 million requests for that workload; other shard counts and event mixes reach it at different counts. With `flight_recorder.receipt_chains` above 1 under sustained load, restart Pipelock on a schedule that keeps each run well inside the figure you measure for your own traffic.
+Each native AEL run stream is limited to 256 MiB in the Go, TypeScript, Rust, and in-repository Python verifiers. The writer reserves room for admitted evidence and the signed native close. If any shard cannot reserve the next unit, all shards stop admitting work. Pipelock lets admitted work settle, closes open streams with signed terminal evidence, seals the run and exits 1 for a supervised restart. With multiple chains, it verifies each shard head before publishing the signed group close. The first 16 DLP advisory warnings per unit are signed individually, and an additional signed warning carries the overflow count per pattern. The audit log records every warning. Before forwarding a request that matches credential-audience or issuer-cookie allows, Pipelock reserves one receipt slot per allow. If the reservation fails, Pipelock refuses the request before forwarding it. Go verification reports `native AEL stream exceeds 256 MiB` for an oversized stream, including older streams already on disk. Startup verifies the preceding native evidence before opening a successor. If startup refuses an oversized predecessor, preserve the original evidence directory and set `flight_recorder.dir` to a new empty directory for the restart. The new directory begins a separate evidence history.
 
 Group verification compares directory entry names and file metadata before and after reading the evidence, including native AEL files. It also checks the signatures and hashes of evidence it reads. The directory comparison does not hash every file twice: a concurrent rewrite that preserves both size and modification time may escape that change check. Verify a stable snapshot of the evidence directory when another process could modify it.
 
@@ -707,6 +893,12 @@ are the values the emitter was configured with; arbitrary payload values are
 client parts. Unknown fields and caller-chosen member names are always client
 parts.
 
+Standard HTTP methods can participate as one fixed piece in v1 and v3 action
+receipt reconstruction. A custom method remains client text. Typed taint
+levels, timestamps, and Browser Shield counters stay in the direct views
+without increasing the reconstruction width. Taint source URLs, receipt
+references, and match reasons still participate as client content.
+
 The decision text Pipelock formats for a receipt (the v1 `pattern` and the v2
 `payload.rule_id`, such as `status=200 bytes=2 reason=complete`) is scanned
 alone, in the joined value list and as structured JSON, but is not a
@@ -731,9 +923,22 @@ text, and is refused whole when they would build more. A receipt with more
 client parts is ordinary evidence, so width alone doesn't refuse it. Pipelock
 then runs every pair, in both orders, when that work and the number of
 combinations stay inside those same limits, and every order of 3 when those fit
-too. The combinations that hold one fixed value run at the widest of those
-sizes that fits the same limits. The receipt is refused whole when even the
-pairs don't fit. A secret split into five or more pieces, into four pieces in
+too. Pipelock checks the cost of the corresponding search with one fixed
+piece before building any fragments. Receipts of at most 20 client parts try
+the 4-part fixed-piece search and fall back to the complete 3-part fixed-piece
+search when the 4-part bridged term exceeds the budget, so admission stays
+monotonic across the 20-part boundary; even when the client-only search covers
+pairs, the fixed-piece search always requires the complete 3-part search (pairs
+of client values joined with one fixed piece). When the complete 3-part
+fixed-piece search exceeds its budget, Pipelock refuses
+the receipt. Contract, session, and task fields count as client atoms alongside
+taint-source URLs and match reasons: with typical fixed values (~7), the
+16,910-combination budget admits roughly 27 client atoms, leaving only about
+2 atoms of headroom at the default `taint.recent_sources: 10`. Receipts that
+combine 10 taint sources with contract and session metadata can therefore be
+refused; lower `taint.recent_sources` if your deployment records wide contract
+or session metadata on the same receipts. Required mode refuses the operation
+if it cannot record the required receipt. A secret split into five or more pieces, into four pieces in
 any order other than forward or reverse, or into three pieces on a receipt too
 wide for the 3-part search, is outside that bound and isn't reassembled. Joins
 of 4 run only on a receipt of at most 20 client parts.
@@ -886,7 +1091,7 @@ surface that fits your downstream audit pipeline:
 | Go (in-tree reference) | `sdk/audit-packet/` and `cmd/pipelock-verifier/` | Server-side audit pipelines, CI workflows, EvidenceReceipt v2 receipt/chain verification |
 | TypeScript | [`sdk/verifiers/ts/`](../../sdk/verifiers/ts/) | Node-based audit / SIEM, browser-side evidence inspection |
 | Rust | [`sdk/verifiers/rust/`](../../sdk/verifiers/rust/) | Embedded use, audit-platform sidecars, no-runtime environments |
-| Python (companion) | [`pipelock-verify-python`](https://github.com/luckyPipewrench/pipelock-verify-python) | Python-based audit pipelines and Jupyter analysis. Verifies ActionReceipt v1 chains and individual EvidenceReceipt v2 envelopes; install from PyPI as `pipelock-verify`. It doesn't verify receipt groups or chain end proof. |
+| Python (companion) | [`pipelock-verify-python`](https://github.com/pipelab-org/pipelock-verify-python) | Python-based audit pipelines and Jupyter analysis. Verifies ActionReceipt v1 and EvidenceReceipt v2 chains, individual v1 and v2 receipts, and v3-core evidence (`pipelock-verify v3` in 0.5.0 and later); install from PyPI as `pipelock-verify`. It doesn't verify receipt groups or v1/v2 chain end proof; its `v3` reader accepts `--expect-head` and `--expect-seq` stream pins. |
 | Browser wasm (Go implementation) | `cmd/pipelock-verifier-wasm/` | In-browser receipt and chain verification without treating wasm as an independent fifth implementation |
 
 The browser group verifier accepts ZIP bundles up to 8 MiB compressed and 32 MiB uncompressed, with a 32 MiB limit per entry. Larger bundles report `GROUP_INCOMPLETE` with an unsupported-size message. Use a host verifier for those bundles; host native AEL streams have a 256 MiB file limit.
@@ -897,6 +1102,43 @@ change that breaks any verifier fails the release before the tag. The
 verifier-CI workflow runs these tests on every PR.
 
 For TypeScript and Rust CLI directory verification, `--dir` defaults to the legacy `proxy` session. Pass `--session-id proxy.run.<id>` for a full run chain, using the full ID from its evidence filename. A direct JSONL file argument checks only that shard.
+
+### Receipt v3 readers
+
+This table describes Pipelock 3.9.0 and later. Older Pipelock release binaries and `pipelock-verify` releases before 0.5.0 do not read v3. Check the provenance of your verifier build before using it to appraise v3 evidence.
+
+| Reader (3.9.0) | V3-only evidence | Directory with both legacy and v3 evidence |
+|---|---|---|
+| `pipelock verify-receipt --chain <dir>` | Verifies | Verifies the v3 streams and checks legacy evidence against the cutover inventory |
+| Standalone Go `pipelock-verifier chain --dir <dir>` | Verifies | Verifies the v3 streams and checks legacy evidence against the cutover inventory |
+| Browser wasm verifier built from this source | Verifies within browser limits | Verifies within browser limits |
+| TypeScript (`@pipelock/verifier-ts`), Rust (`pipelock-verifier-rs`), and Python (`pipelock-verify` 0.5.0 and later) v3 readers | Verify v3-core | Return `USE_HOST_VERIFIER` as an unsupported finding (exit 3 unless an invalid finding forces exit 1). Use `pipelock verify-receipt --chain <dir>`. |
+
+The TypeScript, Rust, and Python implementations also return `USE_HOST_VERIFIER` when a stream pins a non-empty cutover inventory, even if you pass only v3 stream files. They have separate commands or APIs for legacy evidence. The browser v3 verifier returns `USE_HOST_VERIFIER` when its input exceeds its archive limits. See the [v3 result and exit codes](../cli/verify-receipt.md#receipt-v3).
+
+Legacy evidence readers such as `pipelock logs`, `pipelock report`, dashboard evidence views, and fleet reports refuse v3. `pipelock doctor` checks writer prerequisites and directs you to the verifier for v3 evidence. The [reader inventory](../security/receipt-readers.json) lists each reader's role. Plan which workflows need legacy evidence before switching a recorder directory.
+
+### Count caller assertions
+
+For a v3 reader that lists `--caller-summary` in its help, run either command.
+
+```bash
+pipelock verify-receipt --key "$signer" --caller-summary "$stream"
+pipelock-verifier v3 --key "$signer" --caller-summary "$stream"
+```
+
+The Go commands keep the verification JSON on standard output. A separate
+line on standard error counts v3 action records for a pinned `VALID` result.
+`none` means the record makes no caller authentication assertion.
+`mcp_door_verified` means the mediator recorded a caller verified by the MCP
+HTTP listener. The verifier checks the signed statement. It does not repeat
+the original authentication or print the caller's identifiers in the summary.
+
+Several phases of one decision can each carry an assertion. The counts cannot
+tell you how many clients connected or how the proxy selected a policy.
+Unpinned results, accepted gaps and incomplete histories leave the summary
+unavailable. Legacy receipts lack this field. Treat a v1 actor as a recorded
+label even when its signature and chain verify.
 
 ## Audit Packet v0 schema
 
@@ -960,13 +1202,13 @@ go test ./sdk/conformance/ -run TestGenerateGoldenFiles -update
 5. Reject `broken-chain.jsonl`: chain verification must fail at seq 3.
 
 A reference Python verifier is available at
-[pipelock-verify-python](https://github.com/luckyPipewrench/pipelock-verify-python).
+[pipelock-verify-python](https://github.com/pipelab-org/pipelock-verify-python).
 First-party TypeScript and Rust verifiers ship in-tree under
 `sdk/verifiers/ts/` and `sdk/verifiers/rust/`; the standalone
 `pipelock-verifier` Go CLI ships under `cmd/pipelock-verifier/`. The Go,
 TypeScript, and Rust implementations validate the same canonical conformance
-vectors; the Python companion continues to cover the v1 chain surface noted
-above.
+vectors; the Python companion covers the ActionReceipt v1, EvidenceReceipt v2,
+and Receipt v3-core surfaces noted above. Its v3 reader accepts `--expect-head` and `--expect-seq` pins to prove each pinned stream's endpoint; receipt groups and v1/v2 chain end proof remain unsupported.
 
 ## Exporting the signer key
 
@@ -987,3 +1229,36 @@ file named by `flight_recorder.signing_key_path`.
 - [Mediation envelope guide](mediation-envelope.md) for receipt ID correlation
 - [Receipt transport coverage](receipt-transports.md) for the per-transport emission matrix and error-path receipt coverage
 - [Configuration reference](../configuration.md#flight-recorder-v21) for all recorder fields
+
+## Enable v3 receipts
+
+These steps require Pipelock 3.9.0 or later. For verification commands and compatibility, see [receipt v3 readers](#receipt-v3-readers).
+
+Set `flight_recorder.receipt_format: v3` in the configuration for
+`pipelock run` or `pipelock mcp proxy`. Enable the flight recorder, set
+`flight_recorder.dir` and `flight_recorder.signing_key_path`, and use a
+single receipt chain. Restart after changing the format or v3 coverage
+settings. V3 does not support MCP tool policy redirect rules,
+`dashboard_snapshot`, `flight_recorder.evidence_health`, or
+`flight_recorder.anchor`. Remove redirect rules before switching.
+
+Held calls on MCP stdio and the stdio-to-HTTP bridge use the v3 stream for
+approval and restart recovery. A child call needs its own approval and waits
+until every ancestor has confirmed its send intent and cleared its last release
+check. It may reach the upstream before a committed ancestor does. If an
+inventory or policy reload permits a child before its parent commits to send,
+the proxy discards that approval. The child stays held for an operator
+decision, which waits for the parent to commit before allowing the call, a
+later inventory or reload result, or its timeout. On shutdown,
+the HTTP bridge waits for held-call callbacks to settle their receipts. Outputs
+with write deadlines are interrupted after the shutdown grace period. For
+outputs without write deadlines, shutdown waits for an ongoing write to return.
+
+Receipt v3 confirms an intent before forwarding each complete WebSocket message or ping/pong. Concurrent intents can share a disk sync. The writer appends the observed outcome after delivery and can flush it with the next intent or at its idle deadline. If a crash loses that outcome before confirmation, verification reports `outcome_unknown` for the intent. HTTP, MCP and WebSocket receipts share the same writer.
+
+To cut over an existing evidence directory, stop the legacy writer and
+restart with v3 enabled and the same directory. V3 preserves and inventories
+the existing legacy chains. Keep that inventory with the receipts and all
+trusted signer keys. After a clean shutdown, verify the directory with
+`pipelock verify-receipt --chain EVIDENCE_DIR --key SIGNER_PUBLIC_KEY`.
+Use a fresh directory if you switch back to legacy.

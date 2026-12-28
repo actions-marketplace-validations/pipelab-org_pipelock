@@ -172,10 +172,9 @@ type SessionAPIHandler struct {
 	// reverse.go uses when no richer Edition is wired in.
 	resolveAgentIdentity func(*http.Request) edition.AgentIdentity
 
-	// stateConfig returns the live config whose default_agent_identity decides
-	// which bucket a header-carrying request's state is keyed to, so whoami
-	// reports the same session_key real traffic from this caller lands in. Nil
-	// (or a nil result) reports the unprojected key.
+	// stateConfig gates access to the daemon's session manager and lets whoami
+	// project identity onto the same session key used by proxied traffic.
+	// Standalone MCP gates the operator API at its entry point.
 	stateConfig func() *config.Config
 }
 
@@ -202,9 +201,10 @@ type SessionAPIOptions struct {
 	// same no-registry fallback reverse.go uses without a richer Edition.
 	ResolveAgentIdentity func(*http.Request) edition.AgentIdentity
 
-	// Config returns the live proxy config. Whoami uses it to apply the same
-	// default-identity state projection as proxied traffic. Nil reports the
-	// declared identity's own key.
+	// Config returns the live proxy config. Session routes use it to check
+	// whether profiling is enabled, and whoami uses it for identity
+	// projection. With no callback, the caller controls route availability
+	// through SessionMgrPtr.
 	Config func() *config.Config
 }
 
@@ -314,6 +314,12 @@ func (h *SessionAPIHandler) authenticate(w http.ResponseWriter, r *http.Request)
 }
 
 func (h *SessionAPIHandler) loadManager(w http.ResponseWriter) *SessionManager {
+	if h.stateConfig != nil {
+		if cfg := h.stateConfig(); cfg == nil || !cfg.SessionProfiling.Enabled {
+			http.Error(w, "session profiling disabled", http.StatusServiceUnavailable)
+			return nil
+		}
+	}
 	sm := h.smPtr.Load()
 	if sm == nil {
 		http.Error(w, "session profiling disabled", http.StatusServiceUnavailable)
@@ -909,6 +915,7 @@ type SessionDetail struct {
 // evidence (event excerpt) crossed the threshold, and when the next
 // automatic de-escalation will fire.
 type SessionExplanation struct {
+	TaintLevel           string                       `json:"taint_level,omitempty"`
 	FindingKinds         []session.HostileFindingKind `json:"finding_kinds,omitempty"`
 	Key                  string                       `json:"key"`
 	Tier                 string                       `json:"tier"`
@@ -942,8 +949,10 @@ type SessionTerminateResult struct {
 }
 
 type taskRequest struct {
-	Label  string `json:"label"`
-	Reason string `json:"reason"`
+	Label      string                  `json:"label"`
+	Reason     string                  `json:"reason"`
+	TaskID     string                  `json:"task_id"`
+	Permission *session.TaskPermission `json:"permission"`
 }
 
 type trustOverrideRequest struct {
@@ -1022,6 +1031,18 @@ func (h *SessionAPIHandler) HandleAirlock(w http.ResponseWriter, r *http.Request
 		http.Error(w, "session not found", http.StatusNotFound)
 		return
 	}
+	if tier != tierNone {
+		if cfg := sm.AirlockConfig(); cfg == nil || !cfg.Enabled {
+			h.logSessionAdmin("airlock_disabled", clientIP, key, "airlock is not enabled", http.StatusConflict)
+			http.Error(w, "airlock is not enabled; set airlock.enabled before assigning a quarantine tier", http.StatusConflict)
+			return
+		}
+		if to != tier {
+			h.logSessionAdmin("airlock_not_assigned", clientIP, key, from+"->"+to, http.StatusConflict)
+			http.Error(w, "airlock tier was not assigned", http.StatusConflict)
+			return
+		}
+	}
 
 	h.logSessionAdmin("airlock_ok", clientIP, key, from+"->"+to, http.StatusOK)
 
@@ -1080,7 +1101,16 @@ func (h *SessionAPIHandler) HandleTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	prev, current, cleared, found, taskErr := sm.BeginNewTask(key, req.Label)
+	if req.Permission != nil {
+		h.handleTaskPermission(w, sm, key, clientIP, req)
+		return
+	}
+	if req.TaskID != "" {
+		http.Error(w, "task_id requires a permission", http.StatusBadRequest)
+		return
+	}
+
+	prev, current, cleared, retained, found, taskErr := sm.beginNewTask(key, req.Label)
 	if !found {
 		h.logSessionAdmin("task_not_found", clientIP, key, "session not found", http.StatusNotFound)
 		http.Error(w, "session not found", http.StatusNotFound)
@@ -1109,13 +1139,45 @@ func (h *SessionAPIHandler) HandleTask(w http.ResponseWriter, r *http.Request) {
 		TaintCleared            bool   `json:"taint_cleared"`
 		RuntimeOverridesCleared int    `json:"runtime_overrides_cleared"`
 	}{
-		Key:                     key,
-		PreviousTaskID:          prev.CurrentTaskID,
-		CurrentTaskID:           current.CurrentTaskID,
-		CurrentTaskLabel:        current.CurrentTaskLabel,
-		TaintCleared:            true,
+		Key:              key,
+		PreviousTaskID:   prev.CurrentTaskID,
+		CurrentTaskID:    current.CurrentTaskID,
+		CurrentTaskLabel: current.CurrentTaskLabel,
+		// A response still being delivered keeps its exposure in the new task.
+		TaintCleared:            !retained,
 		RuntimeOverridesCleared: cleared,
 	})
+}
+
+func (h *SessionAPIHandler) handleTaskPermission(w http.ResponseWriter, sm *SessionManager, key, clientIP string, req taskRequest) {
+	if req.Label != "" {
+		http.Error(w, "a permission does not rotate or relabel the task", http.StatusBadRequest)
+		return
+	}
+	// Keep this distinct from /trust and task rotation. A verified launch
+	// session can accept an exact grant without clearing its exposure.
+	sm.mu.RLock()
+	sess := sm.sessions[key]
+	var err error
+	if sess != nil {
+		err = sess.installTaskPermission(req.TaskID, *req.Permission)
+	}
+	sm.mu.RUnlock()
+	if sess == nil {
+		http.Error(w, "session not found", http.StatusNotFound)
+		return
+	}
+	if err != nil {
+		status := http.StatusBadRequest
+		if errors.Is(err, errTaskPermissionGeneration) {
+			status = http.StatusConflict
+		}
+		h.logSessionAdmin("task_permission_rejected", clientIP, key, err.Error(), status)
+		http.Error(w, err.Error(), status)
+		return
+	}
+	h.logSessionAdmin("task_permission_installed", clientIP, key, req.Reason, http.StatusNoContent)
+	w.WriteHeader(http.StatusNoContent)
 }
 
 // HandleTrust grants a runtime trust override bound to the current task.
@@ -1281,7 +1343,15 @@ func (h *SessionAPIHandler) HandleInspect(w http.ResponseWriter, r *http.Request
 		RecentEvents:       adminSnap.RecentEvents,
 	}
 	if detail.EscalationLevelInt > 0 {
-		detail.RecoverHint = adaptiveRecoverHint
+		kind := detail.Kind
+		if kind == "" {
+			kind, _, _ = classifySessionKey(key)
+		}
+		if kind == sessionKindInvocation {
+			detail.RecoverHint = invocationAdaptiveRecoverHint
+		} else {
+			detail.RecoverHint = adaptiveRecoverHint
+		}
 	}
 	if detail.AdaptiveScopes == nil {
 		detail.AdaptiveScopes = []AdaptiveScopeSnapshot{}
@@ -1563,6 +1633,7 @@ func buildExplanation(snap sessionAdminSnapshot, airlockCfg *config.Airlock) Ses
 	}
 
 	exp := SessionExplanation{
+		TaintLevel:         snap.TaintLevel,
 		Key:                snap.Key,
 		FindingKinds:       snap.FindingKinds,
 		Tier:               tier,

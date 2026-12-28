@@ -551,9 +551,8 @@ func TestReverseSessionProfilingAnomalyBlockEmitsReceipt(t *testing.T) {
 // path enforces a taint ASK verdict: a write carried under UNTRUSTED (not
 // hostile) external taint resolves to PolicyAsk, and with no HITL approver
 // wired the ask is refused, so the request is denied with the taint_policy
-// layer. Distinct from TestReverseTaintFromResponseBlocksLaterRequest, which
-// exercises the hostile PolicyBlock arm; this covers the PolicyAsk arm and the
-// refused-ask block. Untrusted taint is seeded with the same production
+// layer. This covers the PolicyAsk arm and the refused-ask block.
+// Untrusted taint is seeded with the same production
 // observation helper the response path uses (an external read with no
 // injection), then a write from that identity is asked-and-refused.
 func TestReverseTaintAskRefusedWithoutApproverBlocks(t *testing.T) {
@@ -563,6 +562,8 @@ func TestReverseTaintAskRefusedWithoutApproverBlocks(t *testing.T) {
 	if !cfg.Taint.Enabled {
 		t.Fatal("precondition: taint must be enabled by default")
 	}
+	// Strict keeps the untrusted-exposure publish hold this test exercises.
+	cfg.Taint.Policy = config.ModeStrict
 	// Taint risk state lives in the session store, so session profiling must be
 	// on (anomaly action stays warn so only the taint control produces a block).
 	cfg.SessionProfiling.Enabled = true
@@ -594,6 +595,10 @@ func TestReverseTaintAskRefusedWithoutApproverBlocks(t *testing.T) {
 	resp := reverseParityRequest(t, rp, http.MethodPost, "http://reverse.example/publish", clientHost+":9300", []byte("payload"))
 	if resp.Code != http.StatusForbidden {
 		t.Fatalf("write under untrusted taint with the ask refused (no approver) must be denied, got %d: %s", resp.Code, resp.Body.String())
+	}
+	hint := session.TaintApprovalUnavailableHintFor(session.ActionClassPublish, session.TaintRemedyUnsupportedSurface)
+	if resp.Header().Get("X-Pipelock-Hint") != hint || !strings.Contains(resp.Body.String(), hint) {
+		t.Fatalf("hint=%q body=%s", resp.Header().Get("X-Pipelock-Hint"), resp.Body.String())
 	}
 	headerID := resp.Header().Get(blockreason.HeaderRecordedReceipt)
 	closeRecorder()

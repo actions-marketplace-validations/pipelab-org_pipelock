@@ -3,13 +3,39 @@
 
 package scanner
 
-import (
-	"encoding/base64"
-	"encoding/hex"
-	"strings"
+import "github.com/luckyPipewrench/pipelock/internal/normalize"
 
-	"github.com/luckyPipewrench/pipelock/internal/normalize"
-)
+func (m *responseMatchMemo) decodeEvent() *ResponseEvent {
+	if m == nil || m.outboundMatch != nil {
+		return nil
+	}
+	return m.event
+}
+
+func (s *Scanner) decodeEventPass(content string, suppress coreResponseSuppressor, recoverQP, core bool, memo *responseMatchMemo) responseMatchSet {
+	if memo.decodesToNothing(content, recoverQP) {
+		return responseMatchSet{}
+	}
+	d := newResponseDecodeMemo(s, core, suppress)
+	d.event = memo.decodeEvent()
+	if memo != nil {
+		d.screen = memo.screenWork
+	}
+	set := d.recursiveMode(content, 0, recoverQP)
+	if d.decoded == 0 && memo != nil {
+		memo.undecodable = &responseDecodeVisit{content: content, recoverQP: recoverQP}
+	}
+	return markFragmentBoundaries(set, content)
+}
+
+// decodesToNothing reports that an earlier pass of this scan walked the same
+// text and every decoded view it produced was proven empty for the core and
+// the configured patterns alike. The walk depends on the pass only through the
+// matches of the views it decodes, so both passes take the same steps and
+// find nothing.
+func (m *responseMatchMemo) decodesToNothing(content string, recoverQP bool) bool {
+	return m != nil && m.undecodable != nil && *m.undecodable == responseDecodeVisit{content: content, recoverQP: recoverQP}
+}
 
 // responseDecodeMemo belongs to one decoded matching pass. It preserves the
 // depth-first traversal and its source projections, but shares codec results
@@ -18,19 +44,20 @@ import (
 // must still be produced in the original order. All keys compare exact bytes.
 // It does not own or change the text-DLP inspection budgets.
 type responseDecodeMemo struct {
+	event           *ResponseEvent
 	scanner         *Scanner
 	core            bool
 	suppress        coreResponseSuppressor
 	evidence        int
-	decoded         map[responseDecodeKey]string
+	carriers        responseCarrierDecoder
 	emptyTrees      map[responseDecodeVisit]struct{}
 	emptyNormalized map[string]struct{}
+	visitDecoded    func(string, string) bool
+	stopVisiting    bool
+	decoded         int // decoded views submitted for matching
+	screen          *responseScreenWork
 }
 
-type responseDecodeKey struct {
-	content  string
-	encoding *base64.Encoding
-}
 type responseDecodeVisit struct {
 	content   string
 	depth     int
@@ -38,7 +65,7 @@ type responseDecodeVisit struct {
 }
 
 func newResponseDecodeMemo(s *Scanner, core bool, suppress coreResponseSuppressor) *responseDecodeMemo {
-	m := &responseDecodeMemo{scanner: s, core: core, decoded: make(map[responseDecodeKey]string), emptyTrees: make(map[responseDecodeVisit]struct{}), emptyNormalized: make(map[string]struct{})}
+	m := &responseDecodeMemo{scanner: s, core: core, carriers: responseCarrierDecoder{memo: make(map[responseDecodeKey]string)}, emptyTrees: make(map[responseDecodeVisit]struct{}), emptyNormalized: make(map[string]struct{})}
 	m.suppress = func(matches []ResponseMatch) []ResponseMatch {
 		if len(matches) > 0 {
 			m.evidence++
@@ -51,36 +78,29 @@ func newResponseDecodeMemo(s *Scanner, core bool, suppress coreResponseSuppresso
 	return m
 }
 
-func (m *responseDecodeMemo) decode(content string, encoding *base64.Encoding) string {
-	key := responseDecodeKey{content, encoding}
-	if text, ok := m.decoded[key]; ok {
-		return text
-	}
-	var decoded []byte
-	var err error
-	if encoding == nil {
-		decoded, err = hex.DecodeString(content)
-	} else {
-		decoded, err = encoding.DecodeString(content)
-	}
-	text := ""
-	if err == nil {
-		text = string(decoded)
-	}
-	m.decoded[key] = text
-	return text
-}
-
 func (m *responseDecodeMemo) normalized(content, label string) responseMatchSet {
 	if _, ok := m.emptyNormalized[content]; ok {
 		return responseMatchSet{}
 	}
+	if m.visitDecoded != nil {
+		m.stopVisiting = !m.visitDecoded(content, label)
+		m.emptyNormalized[content] = struct{}{}
+		return responseMatchSet{}
+	}
+	if m.screen == nil {
+		m.screen = m.scanner.newResponseScreenWork()
+	}
+	if verdict := m.screen.verdict(content, false); verdict.clean() {
+		m.emptyNormalized[content] = struct{}{}
+		return responseMatchSet{}
+	}
+	m.decoded++
 	before := m.evidence
 	var set responseMatchSet
 	if m.core {
-		set = m.scanner.matchDecodedCoreNormalized(content, label, m.suppress)
+		set = m.scanner.matchDecodedCoreNormalized(content, label, m.suppress, m.event.decoded(m.scanner, content))
 	} else {
-		set = m.scanner.matchDecodedNormalized(content, label, m.suppress)
+		set = m.scanner.matchDecodedNormalizedMemo(content, label, m.suppress, m.event.decoded(m.scanner, content))
 	}
 	if len(set.matches) == 0 && before == m.evidence {
 		m.emptyNormalized[content] = struct{}{}
@@ -89,7 +109,7 @@ func (m *responseDecodeMemo) normalized(content, label string) responseMatchSet 
 }
 
 func (m *responseDecodeMemo) recursiveMode(content string, depth int, recoverQP bool) (out responseMatchSet) {
-	if depth >= responseDecodeMaxDepth {
+	if depth >= responseDecodeMaxDepth || m.stopVisiting {
 		return responseMatchSet{}
 	}
 	key := responseDecodeVisit{content: content, depth: depth, recoverQP: recoverQP}
@@ -102,19 +122,28 @@ func (m *responseDecodeMemo) recursiveMode(content string, depth int, recoverQP 
 			m.emptyTrees[key] = struct{}{}
 		}
 	}()
-	if decoded := normalize.DecodeTags(content); decoded != content {
+	if decoded, ok := responseDecodeTagView(content); ok {
 		if found := m.normalized(decoded, ViewUnicodeTagsDecoded); len(found.matches) > 0 {
 			return mapResponseTransformSources(found, content, ViewUnicodeTagsDecoded)
+		}
+		if m.stopVisiting {
+			return responseMatchSet{}
 		}
 		if found := m.recursiveMode(normalize.ForMatching(decoded), depth+1, true); len(found.matches) > 0 {
 			return mapResponseTransformSources(found, content, ViewUnicodeTagsDecoded)
 		}
 	}
+	if m.stopVisiting {
+		return responseMatchSet{}
+	}
 	if normalize.ContainsTags(content) {
-		if stripped := normalize.StripZeroWidth(content); hasQuotedPrintable(stripped) {
+		if stripped, ok := responseDecodeQuotedPrintableSource(content); ok {
 			if found := m.recursiveMode(stripped, depth+1, recoverQP); len(found.matches) > 0 {
 				return mapResponseStrippedSources(found, content)
 			}
+		}
+		if m.stopVisiting {
+			return responseMatchSet{}
 		}
 		source := content
 		content = normalize.ForMatching(content)
@@ -129,103 +158,46 @@ func (m *responseDecodeMemo) recursiveMode(content string, depth int, recoverQP 
 				return set
 			}
 		}
+		if m.stopVisiting {
+			return responseMatchSet{}
+		}
 		if set := m.recursiveMode(view.text, depth+1, true); len(set.matches) > 0 {
 			set = mapTextEncodingViewSources(set, content, view)
 			if len(set.matches) > 0 {
 				return set
 			}
 		}
-	}
-
-	// Strategy 1: whole-content decode.
-	stripped := canonicalMixedBase64(stripResponseDecodeWhitespace(content))
-
-	for _, enc := range []*base64.Encoding{
-		base64.StdEncoding, base64.URLEncoding,
-		base64.RawStdEncoding, base64.RawURLEncoding,
-	} {
-		if d := m.decode(stripped, enc); d != "" {
-			if decodedSet := m.normalized(d, ViewBase64Decoded); len(decodedSet.matches) > 0 {
-				return mapResponseDecodeFinding(decodedSet, d, content, 0, false)
-			}
-			// Always recurse on successful decode. The depth limit is the
-			// safety bound; gating on hasEncodedRun lets attackers bypass
-			// by splitting or punctuating the inner encoded layer.
-			if decodedSet := m.recursiveMode(d, depth+1, true); len(decodedSet.matches) > 0 {
-				return mapResponseDecodeFinding(decodedSet, d, content, 0, false)
-			}
-		}
-	}
-	if d := m.decode(stripped, nil); d != "" {
-		if decodedSet := m.normalized(d, ViewHexDecoded); len(decodedSet.matches) > 0 {
-			return mapResponseDecodeFinding(decodedSet, d, content, 0, true)
-		}
-		if decodedSet := m.recursiveMode(d, depth+1, true); len(decodedSet.matches) > 0 {
-			return mapResponseDecodeFinding(decodedSet, d, content, 0, true)
+		if m.stopVisiting {
+			return responseMatchSet{}
 		}
 	}
 
-	// Strategy 2: segment-level decode with recursion.
-	if decodedSet := m.segments(content, depth); len(decodedSet.matches) > 0 {
-		return decodedSet
-	}
-
-	return responseMatchSet{}
-}
-
-// segments extracts contiguous base64-alphabet runs from
-// content, decodes each individually, and checks for injection patterns.
-// Recurses on decoded segments to catch multi-layer encoding.
-func (m *responseDecodeMemo) segments(content string, depth int) responseMatchSet {
-	if depth >= responseDecodeMaxDepth {
-		return responseMatchSet{}
-	}
-	segments := extractEncodedRunSpans(content, minSegmentDecodeLen)
-	for _, seg := range segments {
-		for _, enc := range []*base64.Encoding{
-			base64.StdEncoding, base64.URLEncoding,
-			base64.RawStdEncoding, base64.RawURLEncoding,
-		} {
-			if d := m.decode(canonicalMixedBase64(seg.text), enc); d != "" && isPrintableText([]byte(d)) {
-				if decodedSet := m.normalized(d, ViewBase64Decoded); len(decodedSet.matches) > 0 {
-					return mapResponseDecodeFinding(decodedSet, d, seg.text, seg.start, false)
-				}
-				if decodedSet := m.recursiveMode(d, depth+1, true); len(decodedSet.matches) > 0 {
-					return mapResponseDecodeFinding(decodedSet, d, seg.text, seg.start, false)
-				}
+	var decodedSet responseMatchSet
+	m.carriers.visitBase64HexCarriers(content, printableResponseCarrierText, nil, func(carrier responseDecodedCarrier) bool {
+		label := ViewBase64Decoded
+		if carrier.hex {
+			label = ViewHexDecoded
+		}
+		found := m.normalized(carrier.text, label)
+		if m.stopVisiting {
+			return false
+		}
+		if len(found.matches) == 0 {
+			// Recurse on every admitted decode. The depth limit bounds
+			// punctuated or split carriers in the next layer.
+			found = m.recursiveMode(carrier.text, depth+1, true)
+			if len(found.matches) == 0 {
+				return !m.stopVisiting
 			}
 		}
-		if d := m.decode(seg.text, nil); d != "" && isPrintableText([]byte(d)) {
-			if decodedSet := m.normalized(d, ViewHexDecoded); len(decodedSet.matches) > 0 {
-				return mapResponseDecodeFinding(decodedSet, d, seg.text, seg.start, true)
-			}
-			if decodedSet := m.recursiveMode(d, depth+1, true); len(decodedSet.matches) > 0 {
-				return mapResponseDecodeFinding(decodedSet, d, seg.text, seg.start, true)
-			}
-		}
-	}
-	return responseMatchSet{}
+		decodedSet = mapResponseDecodeFinding(found, carrier.text, carrier.source.text, carrier.source.start, carrier.hex)
+		return false
+	})
+	return decodedSet
 }
 
 // Source offsets are needed only for findings, not for empty decode attempts.
 func mapResponseDecodeFinding(set responseMatchSet, decoded, source string, offset int, hexEncoded bool) responseMatchSet {
 	_, offsets := stripDecodeWhitespace(source, offset)
 	return mapDecodedSources(set, decoded, offsets, hexEncoded)
-}
-
-func stripResponseDecodeWhitespace(content string) string {
-	if !strings.ContainsAny(content, " \n\r\t") {
-		return content
-	}
-	var stripped strings.Builder
-	stripped.Grow(len(content))
-	for i := 0; i < len(content); i++ {
-		switch content[i] {
-		case ' ', '\n', '\r', '\t':
-			continue
-		default:
-			stripped.WriteByte(content[i])
-		}
-	}
-	return stripped.String()
 }

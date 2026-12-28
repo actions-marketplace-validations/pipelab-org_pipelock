@@ -4,6 +4,7 @@
 package certgen
 
 import (
+	"bytes"
 	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -21,6 +22,8 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 )
@@ -80,12 +83,13 @@ func GenerateCA(org string, validity time.Duration) (*x509.Certificate, *ecdsa.P
 // DigitalSignature because the leaf key is always ECDSA P-256 (RFC 5480
 // Section 3); ExtKeyUsage defaults to server-auth when left empty.
 type LeafOptions struct {
-	CommonName  string
-	DNSNames    []string
-	IPAddresses []net.IP
-	URIs        []*url.URL
-	ExtKeyUsage []x509.ExtKeyUsage
-	TTL         time.Duration
+	CommonName            string
+	DNSNames              []string
+	IPAddresses           []net.IP
+	URIs                  []*url.URL
+	ExtKeyUsage           []x509.ExtKeyUsage
+	TTL                   time.Duration
+	CRLDistributionPoints []string
 }
 
 // GenerateLeaf creates a server leaf certificate for a hostname or IP, signed
@@ -141,15 +145,16 @@ func GenerateLeafCert(ca *x509.Certificate, caKey crypto.PrivateKey, opts LeafOp
 	}
 
 	template := &x509.Certificate{
-		SerialNumber: serial,
-		Subject:      pkix.Name{CommonName: opts.CommonName},
-		NotBefore:    time.Now().Add(-1 * time.Hour), // backdate 1h for clock skew tolerance
-		NotAfter:     time.Now().Add(opts.TTL),
-		KeyUsage:     x509.KeyUsageDigitalSignature, // ECDSA: DigitalSignature only (RFC 5480 Section 3)
-		ExtKeyUsage:  extKeyUsage,
-		DNSNames:     opts.DNSNames,
-		IPAddresses:  opts.IPAddresses,
-		URIs:         opts.URIs,
+		SerialNumber:          serial,
+		Subject:               pkix.Name{CommonName: opts.CommonName},
+		NotBefore:             time.Now().Add(-1 * time.Hour), // backdate 1h for clock skew tolerance
+		NotAfter:              time.Now().Add(opts.TTL),
+		KeyUsage:              x509.KeyUsageDigitalSignature, // ECDSA: DigitalSignature only (RFC 5480 Section 3)
+		ExtKeyUsage:           extKeyUsage,
+		DNSNames:              opts.DNSNames,
+		IPAddresses:           opts.IPAddresses,
+		URIs:                  opts.URIs,
+		CRLDistributionPoints: opts.CRLDistributionPoints,
 	}
 
 	certDER, err := x509.CreateCertificate(rand.Reader, template, ca, &leafKey.PublicKey, caKey)
@@ -182,7 +187,23 @@ func SaveCAForce(certPath, keyPath string, cert *x509.Certificate, key *ecdsa.Pr
 	return writeCAFiles(filepath.Clean(certPath), filepath.Clean(keyPath), cert, key)
 }
 
+// EncodeCA returns the PEM forms of a CA certificate and key, as LoadCA reads
+// them, for a caller that publishes the files itself.
+func EncodeCA(cert *x509.Certificate, key *ecdsa.PrivateKey) (certPEM, keyPEM []byte, err error) {
+	keyDER, err := x509.MarshalECPrivateKey(key)
+	if err != nil {
+		return nil, nil, fmt.Errorf("marshal CA key: %w", err)
+	}
+	certPEM = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Raw})
+	keyPEM = pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
+	return certPEM, keyPEM, nil
+}
+
 func writeCAFiles(certPath, keyPath string, cert *x509.Certificate, key *ecdsa.PrivateKey) error {
+	certPEM, keyPEM, err := EncodeCA(cert, key)
+	if err != nil {
+		return err
+	}
 	if err := os.MkdirAll(filepath.Dir(certPath), 0o750); err != nil {
 		return fmt.Errorf("create cert directory: %w", err)
 	}
@@ -190,16 +211,10 @@ func writeCAFiles(certPath, keyPath string, cert *x509.Certificate, key *ecdsa.P
 		return fmt.Errorf("create key directory: %w", err)
 	}
 
-	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Raw})
 	if err := os.WriteFile(certPath, certPEM, 0o600); err != nil {
 		return fmt.Errorf("write CA cert: %w", err)
 	}
 
-	keyDER, err := x509.MarshalECPrivateKey(key)
-	if err != nil {
-		return fmt.Errorf("marshal CA key: %w", err)
-	}
-	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
 	if err := os.WriteFile(keyPath, keyPEM, 0o600); err != nil {
 		_ = os.Remove(certPath) // clean up cert if key write fails
 		return fmt.Errorf("write CA key: %w", err)
@@ -293,7 +308,16 @@ func installCAForOS(w io.Writer, certPath, goos string) error {
 		_, _ = fmt.Fprintf(w, "  sudo update-ca-certificates\n\n")
 		_, _ = fmt.Fprintf(w, "  # RHEL/Fedora:\n")
 		_, _ = fmt.Fprintf(w, "  sudo cp %q /etc/pki/ca-trust/source/anchors/pipelock-ca.crt\n", certPath)
-		_, _ = fmt.Fprintf(w, "  sudo update-ca-trust extract\n")
+		_, _ = fmt.Fprintf(w, "  sudo update-ca-trust extract\n\n")
+		_, _ = fmt.Fprintf(w, "For Chrome or Chromium, add the CA to the browser user's NSS database.\n")
+		_, _ = fmt.Fprintf(w, "Run as that user (certutil is in libnss3-tools, nss-tools, mozilla-nss-tools or nss):\n\n")
+		_, _ = fmt.Fprintf(w, "  nssdb=\"$HOME/.pki/nssdb\"\n")
+		_, _ = fmt.Fprintf(w, "  if [ ! -f \"$nssdb/cert9.db\" ] && [ -f \"$HOME/.local/share/pki/nssdb/cert9.db\" ]; then\n")
+		_, _ = fmt.Fprintf(w, "    nssdb=\"$HOME/.local/share/pki/nssdb\"\n")
+		_, _ = fmt.Fprintf(w, "  fi\n")
+		_, _ = fmt.Fprintf(w, "  mkdir -p \"$nssdb\"\n")
+		_, _ = fmt.Fprintf(w, "  certutil -d \"sql:$nssdb\" -A -t C,, -n \"Pipelock CA\" -i '%s'\n\n", strings.ReplaceAll(certPath, "'", "'\\''"))
+		_, _ = fmt.Fprintf(w, "Then restart the browser. pipelock contain install does this for the contained agent.\n")
 	case "darwin":
 		_, _ = fmt.Fprintf(w, "Installing CA certificate on macOS...\n\n")
 		_, _ = fmt.Fprintf(w, "Run (requires admin password):\n\n")
@@ -316,12 +340,17 @@ type cachedCert struct {
 
 // CertCache is a bounded, TTL-based certificate cache.
 type CertCache struct {
-	mu      sync.RWMutex
-	certs   map[string]*cachedCert
-	maxSize int
-	ca      *x509.Certificate
-	caKey   crypto.PrivateKey
-	ttl     time.Duration
+	mu            sync.RWMutex
+	certs         map[string]*cachedCert
+	maxSize       int
+	ca            *x509.Certificate
+	caKey         crypto.PrivateKey
+	ttl           time.Duration
+	crlURLs       []string
+	crlGeneration uint64
+	crlDER        []byte
+	crlNextUpdate time.Time
+	crlNumber     *big.Int
 }
 
 // NewCertCache creates a certificate cache that generates leaf certs on demand.
@@ -346,36 +375,49 @@ func NewCertCache(ca *x509.Certificate, caKey crypto.PrivateKey, ttl time.Durati
 
 // Get returns a cached cert or generates a new one.
 func (c *CertCache) Get(host string) (*tls.Certificate, error) {
-	c.mu.RLock()
-	if entry, ok := c.certs[host]; ok && time.Now().Before(entry.expiresAt) {
+	for {
+		c.mu.RLock()
+		if entry, ok := c.certs[host]; ok && time.Now().Before(entry.expiresAt) {
+			c.mu.RUnlock()
+			return entry.cert, nil
+		}
+		urls := slices.Clone(c.crlURLs)
+		generation := c.crlGeneration
 		c.mu.RUnlock()
-		return entry.cert, nil
+		opts := LeafOptions{CommonName: host, TTL: c.ttl, CRLDistributionPoints: urls}
+		if ip := net.ParseIP(host); ip != nil {
+			opts.IPAddresses = []net.IP{ip}
+		} else {
+			opts.DNSNames = []string{host}
+		}
+		leaf, err := GenerateLeafCert(c.ca, c.caKey, opts)
+		if err != nil {
+			return nil, err
+		}
+
+		c.mu.Lock()
+		if generation != c.crlGeneration {
+			c.mu.Unlock()
+			continue
+		}
+		defer c.mu.Unlock()
+
+		// Double-check after acquiring write lock.
+		if entry, ok := c.certs[host]; ok && time.Now().Before(entry.expiresAt) {
+			return entry.cert, nil
+		}
+
+		c.certs[host] = &cachedCert{
+			cert:      leaf,
+			expiresAt: time.Now().Add(c.ttl),
+		}
+
+		if len(c.certs) > c.maxSize {
+			c.evictLocked()
+		}
+
+		return leaf, nil
 	}
-	c.mu.RUnlock()
-
-	leaf, err := GenerateLeaf(c.ca, c.caKey, host, c.ttl)
-	if err != nil {
-		return nil, err
-	}
-
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	// Double-check after acquiring write lock.
-	if entry, ok := c.certs[host]; ok && time.Now().Before(entry.expiresAt) {
-		return entry.cert, nil
-	}
-
-	c.certs[host] = &cachedCert{
-		cert:      leaf,
-		expiresAt: time.Now().Add(c.ttl),
-	}
-
-	if len(c.certs) > c.maxSize {
-		c.evictLocked()
-	}
-
-	return leaf, nil
 }
 
 // Size returns the number of cached certificates.
@@ -406,4 +448,82 @@ func (c *CertCache) evictLocked() {
 		}
 		delete(c.certs, oldestHost)
 	}
+}
+
+// Matches reports whether the immutable issuer and cache settings are unchanged.
+func (c *CertCache) Matches(ca *x509.Certificate, ttl time.Duration, maxSize int) bool {
+	return bytes.Equal(c.ca.Raw, ca.Raw) && c.ttl == ttl && c.maxSize == maxSize
+}
+
+// CAPEM returns the public issuer certificate used to sign intercepted leaves.
+func (c *CertCache) CAPEM() []byte {
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: c.ca.Raw})
+}
+
+// CanSignCRL reports whether the issuer permits certificate revocation lists
+// and carries the subject key identifier x509.CreateRevocationList requires.
+func (c *CertCache) CanSignCRL() bool {
+	return c.ca.KeyUsage&x509.KeyUsageCRLSign != 0 && len(c.ca.SubjectKeyId) > 0
+}
+
+// SetCRLDistributionPoints changes leaf CDPs and invalidates previously minted leaves.
+// Issuers without CRL signing usage retain the previous no-CDP behavior.
+func (c *CertCache) SetCRLDistributionPoints(urls []string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.CanSignCRL() {
+		urls = nil
+	}
+	if slices.Equal(c.crlURLs, urls) {
+		return
+	}
+	c.crlURLs = slices.Clone(urls)
+	c.crlGeneration++
+	clear(c.certs)
+}
+
+// GenerateCRL signs an empty X.509 CRL. This is a compatibility statement for
+// short-lived interception leaves, not a per-certificate revocation service.
+func GenerateCRL(ca *x509.Certificate, key crypto.PrivateKey, number *big.Int, now time.Time) ([]byte, error) {
+	if ca == nil {
+		return nil, errors.New("certgen: nil CA certificate")
+	}
+	signer, ok := key.(crypto.Signer)
+	if !ok {
+		return nil, errors.New("certgen: CRL requires a signing key")
+	}
+	if number == nil || number.Sign() < 0 {
+		return nil, errors.New("certgen: CRL requires a nonnegative number")
+	}
+	der, err := x509.CreateRevocationList(rand.Reader, &x509.RevocationList{
+		Number: number, ThisUpdate: now.Add(-time.Minute), NextUpdate: now.Add(24 * time.Hour),
+	}, ca, signer)
+	if err != nil {
+		return nil, fmt.Errorf("create CRL: %w", err)
+	}
+	return der, nil
+}
+
+// CRL returns a signed DER CRL, refreshing one hour before its 24-hour expiry.
+// The number increases on refresh and starts at the current Unix nanosecond.
+func (c *CertCache) CRL() ([]byte, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.crlLocked(time.Now())
+}
+
+func (c *CertCache) crlLocked(now time.Time) ([]byte, error) {
+	if len(c.crlDER) > 0 && now.Before(c.crlNextUpdate.Add(-time.Hour)) {
+		return slices.Clone(c.crlDER), nil
+	}
+	number := big.NewInt(now.UnixNano())
+	if c.crlNumber != nil && number.Cmp(c.crlNumber) <= 0 {
+		number.Add(c.crlNumber, big.NewInt(1))
+	}
+	der, err := GenerateCRL(c.ca, c.caKey, number, now)
+	if err != nil {
+		return nil, err
+	}
+	c.crlDER, c.crlNumber, c.crlNextUpdate = der, number, now.Add(24*time.Hour).Truncate(time.Second)
+	return slices.Clone(der), nil
 }

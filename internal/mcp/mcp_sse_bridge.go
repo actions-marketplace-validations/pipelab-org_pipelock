@@ -13,6 +13,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/luckyPipewrench/pipelock/internal/ael"
+	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/httpstream"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/transport"
 )
@@ -58,9 +60,13 @@ type listenerStateMessageWriter struct {
 }
 
 func (w *listenerStateMessageWriter) WriteMessage(msg []byte) error {
+	return w.writeMessageBefore(msg, nil)
+}
+
+func (w *listenerStateMessageWriter) writeMessageBefore(msg []byte, beforeWrite func()) error {
 	var writeErr error
 	if !w.state.commitIfActive(func() {
-		writeErr = w.writer.WriteMessage(msg)
+		writeErr = writeMCPMessageBefore(w.writer, msg, beforeWrite)
 	}) {
 		w.denied = true
 		dropMCPDenial(w.opts, mcpListenerAdmissionDenialAudit(), "response")
@@ -70,6 +76,10 @@ func (w *listenerStateMessageWriter) WriteMessage(msg []byte) error {
 }
 
 func (sw *sseMessageWriter) WriteMessage(msg []byte) error {
+	return sw.writeMessageBefore(msg, nil)
+}
+
+func (sw *sseMessageWriter) writeMessageBefore(msg []byte, beforeWrite func()) error {
 	sw.mu.Lock()
 	defer sw.mu.Unlock()
 	if sw.responseWriter != nil && sw.writeTimeout > 0 {
@@ -80,6 +90,9 @@ func (sw *sseMessageWriter) WriteMessage(msg []byte) error {
 	}
 	if len(msg) > transport.MaxLineSize {
 		return fmt.Errorf("message too large: %d bytes", len(msg))
+	}
+	if listener, ok := sw.w.(*mcpListenerDenialWriter); ok && !listener.claimEffectReply() {
+		return io.ErrClosedPipe
 	}
 	// The first write may commit headers even when it fails part way. Wrote
 	// must reflect that attempt so the handler aborts instead of appending a
@@ -93,6 +106,9 @@ func (sw *sseMessageWriter) WriteMessage(msg []byte) error {
 			return fmt.Errorf("writing adaptive refusal: %w", err)
 		}
 	} else {
+		if beforeWrite != nil {
+			beforeWrite()
+		}
 		lines := bytes.Split(msg, []byte("\n"))
 		for _, line := range lines {
 			if _, err := (httpstream.Writer{Writer: sw.w}).Write([]byte("data: ")); err != nil {
@@ -173,7 +189,10 @@ func startGETStream(
 				_, _ = fmt.Fprintf(safeLogW, "pipelock: GET stream resuming: kill switch cleared\n")
 			}
 
-			reader, err := httpClient.OpenGETStream(ctx)
+			scanErr, err := scanGETStream(ctx, httpClient, safeClientOut, safeLogW, opts, tracker)
+			if errors.Is(scanErr, ael.ErrCapacity) || errors.Is(err, ael.ErrCapacity) {
+				return
+			}
 			if err != nil {
 				_, _ = fmt.Fprintf(safeLogW, "pipelock: GET stream: %v\n", err)
 				// Permanent error - server does not support GET streams.
@@ -196,15 +215,8 @@ func startGETStream(
 			// Reset backoff on successful connection.
 			backoff = time.Second
 
-			_, scanErr := ForwardScanned(reader, safeClientOut, safeLogW, tracker, opts)
 			if scanErr != nil {
 				_, _ = fmt.Fprintf(safeLogW, "pipelock: GET stream scan error: %v\n", scanErr)
-				if errors.Is(scanErr, transport.ErrIncompleteResponse) && ctx.Err() == nil {
-					// A subscription has no pending JSON-RPC request identity.
-					// Record its interrupted transport separately from outcomes
-					// for complete messages already delivered on the stream.
-					emitMCPStandaloneStreamReceipt(opts, safeLogW, mcpStreamReceipt(opts, http.MethodGet), "200", httpstream.Incomplete)
-				}
 				logMCPIncompleteResponse(safeLogW, opts, http.MethodGet, scanErr)
 			}
 
@@ -229,4 +241,76 @@ func (w *listenerStateMessageWriter) writeDeniedMessage(msg []byte) error {
 		return context.Canceled
 	}
 	return err
+}
+
+// scanGETStream returns stream and setup errors separately so reconnect keeps
+// its existing backoff and terminal-error handling.
+func scanGETStream(ctx context.Context, client *transport.HTTPClient, writer transport.MessageWriter, logW io.Writer, opts MCPProxyOpts, tracker *RequestTracker) (scanErr, setupErr error) {
+	admission, err := opts.admitNativeRequest(logW)
+	if err != nil {
+		return nil, err
+	}
+	defer admission.ReleaseNativeAdmission()
+	streamCtx, stop := httpstream.WithCapacityGrace(ctx, nil, admission.NativeLease, opts.shutdownGrace())
+	defer stop()
+	opts.nativeAdmission = admission
+	transportReceiptOpts := opts.snapshotScanPolicy().pinReceiptWriters()
+	transportAdmission, err := admitDurableTransport(transportReceiptOpts, http.MethodGet, opts.AuthorityDestination)
+	if err != nil {
+		logReceiptEmitFailure(logW, err, true, config.ActionForward)
+		return nil, err
+	}
+	effect := mcpV3NetworkExchange{ctx: streamCtx, opts: transportReceiptOpts, log: logW}
+	if err := effect.admit(MCPFrame{Method: http.MethodGet}, transportAdmission); err != nil {
+		return nil, err
+	}
+	defer effect.finish()
+	if effect.send != nil && streamCtx.Err() != nil {
+		return nil, streamCtx.Err()
+	}
+	effect.sent = true
+	reader, err := client.OpenObservedGETStream(streamCtx, effect.observe)
+	if err != nil {
+		switch {
+		case errors.Is(context.Cause(streamCtx), ael.ErrCapacity):
+			warnTransportAdmission(logW, transportReceiptOpts, transportAdmission, nativeCapacityReason)
+			err = ael.ErrCapacity
+		case httpstream.Reason(streamCtx, err) == httpstream.Cancelled:
+			recordTransportAdmissionResult(logW, transportReceiptOpts, transportAdmission, "cancelled", httpstream.Cancelled)
+		default:
+			warnTransportAdmission(logW, transportReceiptOpts, transportAdmission, "upstream_error")
+		}
+		return nil, err
+	}
+	warnContext, stopWarnings := opts.nativeWarningContext(streamCtx, admission)
+	opts.WarnContext = warnContext
+	// Subscription events are independent of pending POST replies.
+	opts.v3Session = nil
+	defer stopWarnings()
+
+	_, scanErr = scanMCPHTTPResponse(streamCtx, reader, effect.streamWriter(writer, true), logW, tracker, opts)
+	if errors.Is(scanErr, ael.ErrCapacity) || errors.Is(context.Cause(streamCtx), ael.ErrCapacity) {
+		if transportAdmission.ActionID != "" {
+			recordTransportAdmissionResult(logW, transportReceiptOpts, transportAdmission, "cancelled", nativeCapacityReason)
+		} else {
+			recordListenerStreamError(ctx, logW, opts, TrackedRequestOutcome{Receipt: mcpStreamReceipt(opts, http.MethodGet)}, true, ael.ErrCapacity)
+		}
+		return ael.ErrCapacity, nil
+	}
+
+	if transportAdmission.ActionID != "" {
+		switch {
+		case scanErr == nil && streamCtx.Err() == nil:
+			recordTransportAdmissionResult(logW, transportReceiptOpts, transportAdmission, "completed", "stream_completed")
+		case httpstream.Reason(streamCtx, scanErr) == httpstream.Cancelled:
+			recordTransportAdmissionResult(logW, transportReceiptOpts, transportAdmission, "cancelled", httpstream.Cancelled)
+		default:
+			warnTransportAdmission(logW, transportReceiptOpts, transportAdmission, httpstream.Incomplete)
+		}
+	} else if errors.Is(scanErr, transport.ErrIncompleteResponse) && ctx.Err() == nil {
+		// A subscription has no pending request identity. Sign its own
+		// terminal diagnostic while its stream reservation is active.
+		emitMCPStandaloneStreamReceipt(opts, logW, mcpStreamReceipt(opts, http.MethodGet), "200", httpstream.Incomplete)
+	}
+	return scanErr, nil
 }

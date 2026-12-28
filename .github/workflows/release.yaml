@@ -15,6 +15,8 @@ on:
       # v1/v2 pointers. Strict SemVer remains enforced in the release-preflight
       # gate (check-release-ready.sh), which is the fail-closed check.
       - 'v[0-9]*.[0-9]*.[0-9]*'
+      # Preview builds have their own workflow, preview.yaml.
+      - '!v*-preview.*'
 
 # Serialize release publications so two overlapping tag pushes cannot race on the
 # GoReleaser uploads or a shared force-updated major tag (an older run could
@@ -39,6 +41,7 @@ jobs:
       contents: read
     outputs:
       image_namespace: ${{ steps.release-identity.outputs.image_namespace }}
+      version: ${{ steps.release-identity.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -55,17 +58,19 @@ jobs:
           set -euo pipefail
           namespace="$(scripts/release-image-namespace.sh "$REPOSITORY")"
           echo "image_namespace=${namespace}" >> "$GITHUB_OUTPUT"
+          # GoReleaser's {{ .Version }} for this tag: the tag without its leading v.
+          echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
       # The readiness gate's release-surface registry derives public figures
       # from the runtime stats test (go test), so the preflight needs the same
       # pinned toolchain as the other release jobs rather than whatever Go the
       # runner image ships. Without it a tag fails here, after it is cut.
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
-          go-version: '1.26.11'
+          go-version: '1.26.12'
           check-latest: true
           cache: false
       - name: Verify Go version
-        run: test "$(go env GOVERSION)" = "go1.26.11"
+        run: test "$(go env GOVERSION)" = "go1.26.12"
       - name: Release-readiness gate
         # The gate asserts the release keyring secret is present BEFORE any build runs, so
         # it has to receive that secret. Without this mapping the check reads an empty value
@@ -74,117 +79,21 @@ jobs:
           RELEASE_KEYRING_HEX: ${{ secrets.RELEASE_KEYRING_HEX }}
         run: scripts/check-release-ready.sh "$GITHUB_REF_NAME"
 
+  # Both supported Go versions, both builds, every race shard. If the same
+  # workflow already passed cleanly on this exact commit, it runs a short set
+  # and links that run instead of repeating it (scripts/release_test_plan.py).
   release-tests:
     needs: [release-preflight]
-    runs-on: ubuntu-latest
-    timeout-minutes: 40
     permissions:
       contents: read
-    # Both Go versions pipelock supports (see AGENTS.md: "CI tests Go 1.26 and
-    # 1.27") are proven here before a tag, even though pull-request CI now
-    # runs only the 1.26 floor. A tagged release must not ship having been
-    # verified on just one of the two versions we claim to support.
-    name: release-tests (${{ matrix.suite.name }}, go${{ matrix.go.version }}, ${{ matrix.shard }})
-    strategy:
-      fail-fast: false
-      matrix:
-        suite:
-          - name: default
-            tags: ''
-          - name: enterprise
-            tags: enterprise
-        shard: ['proxy-0', 'proxy-1', 'proxy-2', 'proxy-3', 'proxy-4', 'proxy-5', 'proxy-6', 'proxy-7', 'proxy-8', 'scanner-0', 'scanner-1', 'scanner-2', 'scanner-3', 'scanner-4', 'mcp-0', 'mcp-1', 'mcp-2', 'mcp-3', 'mcp-4', 'mcp-5', 'mcp-6', 'mcp-7', 'runtime-0', 'runtime-1', 'rest-0', 'rest-1', 'rest-2', 'rest-3', 'rest-4', 'rest-5', 'rest-6', 'rest-7']
-        # 1.26.11 is the floor and mirrors the pin already verified in ci.yaml's
-        # govulncheck job. It includes the net/http fix for GO-2026-6859.
-        # Keep this pin in lockstep with that job. The matrix guard checks only
-        # supported Go minors, not these exact patch versions.
-        go:
-          - version: '1.26.11'
-            expected: go1.26.11
-          - version: '1.27.4'
-            expected: go1.27.4
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
-        with:
-          go-version: ${{ matrix.go.version }}
-          check-latest: true
-          cache: false
-
-      - name: Verify Go version
-        run: |
-          got="$(go env GOVERSION)"
-          echo "GOVERSION=$got"
-          test "$got" = "${{ matrix.go.expected }}"
-
-      - name: Verify dependencies
-        run: bash scripts/ci-retry.sh go mod verify
-
-      - name: Download dependencies
-        run: bash scripts/ci-retry.sh go mod download
-
-      - name: Verify shard coverage
-        env:
-          GO_TEST_TAGS: ${{ matrix.suite.tags }}
-          TEST_SHARD: ${{ matrix.shard }}
-        run: |
-          set -euo pipefail
-
-          python3 -m unittest scripts.test_ci_test_packages scripts.test_race_test_shape
-
-          tmpdir="$(mktemp -d)"
-          trap 'rm -rf "$tmpdir"' EXIT
-
-          if [ -n "$GO_TEST_TAGS" ]; then
-            go list -tags "$GO_TEST_TAGS" ./... | sort > "$tmpdir/all.txt"
-          else
-            go list ./... | sort > "$tmpdir/all.txt"
-          fi
-
-          # Sub-shards of one package tree (proxy-N, scanner-N) share its
-          # package list, so the first stands for all of them here; the
-          # partition check below proves they divide its tests exactly.
-          : > "$tmpdir/shards.txt"
-          for shard in proxy-0 scanner-0 mcp-0 runtime-0 rest-0 rest-1 rest-2 rest-3 rest-4 rest-5 rest-6 rest-7; do
-            if [ -n "$GO_TEST_TAGS" ]; then
-              python3 scripts/ci_test_packages.py --tags "$GO_TEST_TAGS" --shard "$shard"
-            else
-              python3 scripts/ci_test_packages.py --shard "$shard"
-            fi | tr ' ' '\n' >> "$tmpdir/shards.txt"
-          done
-          sort "$tmpdir/shards.txt" > "$tmpdir/shards.sorted.txt"
-
-          diff -u "$tmpdir/all.txt" "$tmpdir/shards.sorted.txt"
-
-          # Every test go test -list reports for this job's package tree must
-          # be selected by exactly one of the tree's sub-shards. The check
-          # covers every sub-shard of the tree, so its first sub-shard runs it
-          # once instead of compiling the test list in each.
-          if [[ "$TEST_SHARD" == *-0 ]]; then
-            python3 scripts/ci_test_packages.py --tags "$GO_TEST_TAGS" --shard "$TEST_SHARD" --check-partition
-          fi
-
-      - name: Run tests
-        env:
-          GO_TEST_TAGS: ${{ matrix.suite.tags }}
-          TEST_SHARD: ${{ matrix.shard }}
-        run: |
-          set -euo pipefail
-
-          race_args=("--shard" "$TEST_SHARD")
-          if [ -n "$GO_TEST_TAGS" ]; then
-            race_args=("--tags" "$GO_TEST_TAGS" "${race_args[@]}")
-          fi
-          scripts/run-race-test.sh "${race_args[@]}"
+      actions: read
+    uses: ./.github/workflows/release-tests.yaml
 
   # Source-tree conformance proves the implementations agree. This gate proves
   # the packages customers can install accept a receipt from this candidate
-  # and reject a changed copy.
+  # and reject a changed copy. It runs beside release-tests; release-build needs both.
   release-verifier-install:
-    needs: [release-tests]
+    needs: [release-preflight]
     runs-on: ubuntu-latest
     timeout-minutes: 25
     permissions:
@@ -195,9 +104,9 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
 
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
-          go-version: '1.26.11'
+          go-version: '1.26.12'
           check-latest: true
           cache: false
 
@@ -208,15 +117,15 @@ jobs:
         run: |
           got="$(go env GOVERSION)"
           echo "GOVERSION=$got"
-          test "$got" = "go1.26.11"
+          test "$got" = "go1.26.12"
 
       # zizmor 1.29.0 treats the empty cache value as enabled; setup-node treats it as disabled.
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0; zizmor: ignore[cache-poisoning]
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0; zizmor: ignore[cache-poisoning]
         with:
           node-version: '24'
           cache: ''
 
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
 
@@ -229,13 +138,34 @@ jobs:
       - name: Install and verify customer receipt verifiers
         run: scripts/release-verifier-install-gate.sh --tag "$GITHUB_REF_NAME"
 
+  # The tag's public targets, built once at the tag's own version and smoke-run
+  # natively on every platform, with no signing and no write token. release-build
+  # packages these binaries (the GoReleaser adopt hook) and checks the packaged
+  # archives and the pipelock and pipelock-init images against them
+  # (scripts/frozen_artifact.py bind and bind-image) before attestation or promotion.
+  release-freeze:
+    needs: [release-preflight]
+    # The workflow default is no permissions, and a called workflow cannot
+    # raise its caller's ceiling; the shared build needs to read the tagged tree.
+    permissions:
+      contents: read
+    uses: ./.github/workflows/frozen-build.yaml
+    with:
+      version: ${{ needs.release-preflight.outputs.version }}
+      label: release
+    secrets:
+      LICENSE_PUBLIC_KEY: ${{ secrets.LICENSE_PUBLIC_KEY }}
+      RULES_KEYRING_HEX: ${{ secrets.RULES_KEYRING_HEX }}
+      RELEASE_KEYRING_HEX: ${{ secrets.RELEASE_KEYRING_HEX }}
+
   release-build:
-    needs: [release-preflight, release-tests, release-verifier-install]
+    needs: [release-preflight, release-tests, release-verifier-install, release-freeze]
     runs-on: ubuntu-latest
     env:
       IMAGE_NAMESPACE: ${{ needs.release-preflight.outputs.image_namespace }}
     outputs:
       image_namespace: ${{ needs.release-preflight.outputs.image_namespace }}
+      receipt_archive_id: ${{ steps.receipt-archive.outputs.artifact-id }}
       pipelock_index: ${{ steps.platform-digests.outputs.pipelock_index }}
       pipelock_init_index: ${{ steps.platform-digests.outputs.pipelock_init_index }}
       license_service_index: ${{ steps.platform-digests.outputs.license_service_index }}
@@ -255,9 +185,9 @@ jobs:
         with:
           fetch-depth: 0
 
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
-          go-version: '1.26.11'
+          go-version: '1.26.12'
           check-latest: true
           cache: false
 
@@ -265,7 +195,7 @@ jobs:
         run: |
           got="$(go env GOVERSION)"
           echo "GOVERSION=$got"
-          test "$got" = "go1.26.11"
+          test "$got" = "go1.26.12"
 
       - name: Verify dependencies
         run: bash scripts/ci-retry.sh go mod verify
@@ -283,7 +213,7 @@ jobs:
         run: make reproducible-build-check
 
       - name: Login to GHCR
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -432,6 +362,18 @@ jobs:
           echo "GoReleaser version: $got"
           echo "$tool_dir" >> "$GITHUB_PATH"
 
+      # The frozen, smoke-tested binaries. GoReleaser's post-build hook
+      # (scripts/frozen_artifact.py adopt) packages these exact bytes instead
+      # of its own rebuild, so the pipelock and pipelock-verifier executables in
+      # the archives and the pipelock images never depend on a second build
+      # reproducing the first. license-service is still built here.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.release-freeze.outputs.artifact_id }}
+          merge-multiple: true
+          digest-mismatch: error
+          path: ${{ runner.temp }}/frozen
+
       # Keep the GitHub Release private while the artifact set is assembled and
       # checked. GoReleaser publishes only staging image tags; the consumer
       # version and latest manifests are promoted after attestation completes.
@@ -444,6 +386,19 @@ jobs:
           LICENSE_PUBLIC_KEY: ${{ secrets.LICENSE_PUBLIC_KEY }}
           RULES_KEYRING_HEX: ${{ secrets.RULES_KEYRING_HEX }}
           RELEASE_KEYRING_HEX: ${{ secrets.RELEASE_KEYRING_HEX }}
+          PIPELOCK_FROZEN_DIR: ${{ runner.temp }}/frozen
+          # Without this GoReleaser picks any tag on the commit, and a Preview
+          # may have been published from the same one.
+          GORELEASER_CURRENT_TAG: ${{ github.ref_name }}
+
+      # The draft is still private. Each pipelock and pipelock-verifier archive
+      # GoReleaser just packaged must carry exactly the frozen, smoke-tested
+      # executable, and checksums.txt must name its real digest; a difference stops the
+      # release here, before the self-update manifest, attestation or promotion.
+      - name: Bind the packaged archives to the frozen bytes
+        env:
+          FROZEN: ${{ runner.temp }}/frozen
+        run: python3 scripts/frozen_artifact.py bind dist "$FROZEN"
 
       - name: Generate and upload self-update release manifest
         env:
@@ -456,6 +411,18 @@ jobs:
             -tag "$GITHUB_REF_NAME" \
             -commit "$release_commit"
           gh release upload "$GITHUB_REF_NAME" dist/release.json --clobber
+
+      # The exact archive and checksums file release-receipt-check runs from.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: receipt-archive
+        with:
+          name: packaged-linux-amd64-release-${{ github.sha }}
+          overwrite: true
+          path: |
+            dist/pipelock_${{ needs.release-preflight.outputs.version }}_linux_amd64.tar.gz
+            dist/checksums.txt
+          if-no-files-found: error
+          retention-days: 30
 
       - name: Generate SBOM
         env:
@@ -529,7 +496,9 @@ jobs:
             index_digest="$("$tool_dir/crane" digest "${repository}:${staging_tag}")"
             printf '%s_index=%s\n' "$name" "$index_digest" >> "$GITHUB_OUTPUT"
             for arch in amd64 arm64; do
-              child_digest="$("$tool_dir/crane" manifest "${repository}:${staging_tag}" | jq -er --arg arch "$arch" '
+              # Read the children from the index digest captured above, never the
+              # tag again: the index attested and promoted later is this one.
+              child_digest="$("$tool_dir/crane" manifest "${repository}@${index_digest}" | jq -er --arg arch "$arch" '
                 [.manifests[] | select(
                   .platform.os == "linux" and
                   .platform.architecture == $arch
@@ -547,6 +516,57 @@ jobs:
           resolve_image pipelock "${IMAGE_NAMESPACE}/pipelock"
           resolve_image pipelock_init "${IMAGE_NAMESPACE}/pipelock-init"
           resolve_image license_service "${IMAGE_NAMESPACE}/pipelock-license-service"
+
+      # The pipelock and pipelock-init images (each copies the linux pipelock to
+      # /pipelock) must carry exactly the frozen, smoke-tested binary for their
+      # architecture. These digests are the ones attested and promoted later.
+      # license-service is not a public release target and is not frozen.
+      - name: Bind the release images to the frozen bytes
+        env:
+          FROZEN: ${{ runner.temp }}/frozen
+          PIPELOCK_AMD64: ${{ steps.platform-digests.outputs.pipelock_amd64 }}
+          PIPELOCK_ARM64: ${{ steps.platform-digests.outputs.pipelock_arm64 }}
+          PIPELOCK_INIT_AMD64: ${{ steps.platform-digests.outputs.pipelock_init_amd64 }}
+          PIPELOCK_INIT_ARM64: ${{ steps.platform-digests.outputs.pipelock_init_arm64 }}
+        run: |
+          set -euo pipefail
+          bind() {
+            local repository="$1" arch="$2" digest="$3"
+            [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::no ${repository} ${arch} digest"; exit 1; }
+            crane export "${IMAGE_NAMESPACE}/${repository}@${digest}" - \
+              | python3 scripts/frozen_artifact.py bind-image "$FROZEN" "$arch"
+          }
+          bind pipelock amd64 "$PIPELOCK_AMD64"
+          bind pipelock arm64 "$PIPELOCK_ARM64"
+          bind pipelock-init amd64 "$PIPELOCK_INIT_AMD64"
+          bind pipelock-init arm64 "$PIPELOCK_INIT_ARM64"
+
+      # Start every container by the digest that ships, before any tag that people
+      # use points at it. Only the -staging tags exist yet. The limit also covers
+      # a Docker call that never returns.
+      - name: Start the release containers
+        timeout-minutes: 15
+        env:
+          TAG: ${{ github.ref_name }}
+          PIPELOCK_AMD64: ${{ steps.platform-digests.outputs.pipelock_amd64 }}
+          PIPELOCK_ARM64: ${{ steps.platform-digests.outputs.pipelock_arm64 }}
+          PIPELOCK_INIT_AMD64: ${{ steps.platform-digests.outputs.pipelock_init_amd64 }}
+          PIPELOCK_INIT_ARM64: ${{ steps.platform-digests.outputs.pipelock_init_arm64 }}
+          LICENSE_SERVICE_AMD64: ${{ steps.platform-digests.outputs.license_service_amd64 }}
+          LICENSE_SERVICE_ARM64: ${{ steps.platform-digests.outputs.license_service_arm64 }}
+        run: |
+          set -euo pipefail
+          start() {
+            local repository="$1" arch="$2" digest="$3"
+            [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::no ${repository} ${arch} digest"; exit 1; }
+            scripts/start-release-image.sh "$repository" "${IMAGE_NAMESPACE}/${repository}@${digest}" "$arch" "${TAG#v}"
+          }
+          start pipelock amd64 "$PIPELOCK_AMD64"
+          start pipelock arm64 "$PIPELOCK_ARM64"
+          start pipelock-init amd64 "$PIPELOCK_INIT_AMD64"
+          start pipelock-init arm64 "$PIPELOCK_INIT_ARM64"
+          start pipelock-license-service amd64 "$LICENSE_SERVICE_AMD64"
+          start pipelock-license-service arm64 "$LICENSE_SERVICE_ARM64"
 
       # Attach a CycloneDX SBOM for every platform-specific image, not a source
       # dependency list that says nothing about the image base or architecture.
@@ -837,7 +857,7 @@ jobs:
           exit 1
 
       - name: Set up Helm
-        uses: Azure/setup-helm@9bc31f4ebc9c6b171d7bfbaa5d006ae7abdb4310 # v5.0.1
+        uses: Azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
         with:
           version: v3.21.3
 
@@ -956,8 +976,23 @@ jobs:
             dist-chart/pipelock-*.tgz
             dist/release-images.json
 
+  # The packaged linux/amd64 archive's own executable serves ordinary synthetic
+  # traffic and every request must have valid signed receipts. Read-only, and
+  # nothing is promoted or published unless it passes.
+  release-receipt-check:
+    needs: [release-preflight, release-freeze, release-build]
+    permissions:
+      contents: read
+    uses: ./.github/workflows/receipt-check.yaml
+    with:
+      version: ${{ needs.release-preflight.outputs.version }}
+      label: release
+      frozen_artifact_id: ${{ needs.release-freeze.outputs.artifact_id }}
+      freeze_attempt: ${{ needs.release-freeze.outputs.attempt }}
+      archive_artifact_id: ${{ needs.release-build.outputs.receipt_archive_id }}
+
   release-promote:
-    needs: [release-build]
+    needs: [release-tests, release-build, release-freeze, release-receipt-check]
     runs-on: ubuntu-latest
     # Approval wait does not count against this; it bounds the promotion itself
     # so a hung registry call cannot hold the release-publication concurrency
@@ -967,6 +1002,7 @@ jobs:
     permissions:
       contents: write
       packages: write
+      actions: read
     env:
       IMAGE_NAMESPACE: ${{ needs.release-build.outputs.image_namespace }}
     outputs:
@@ -978,14 +1014,28 @@ jobs:
         with:
           fetch-depth: 0
 
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+      # The release is still a private draft. The tests ran before the approval
+      # wait and before any retry, so ask again whether the reused run still counts.
+      - name: Confirm the reused test run still counts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REUSED: ${{ needs.release-tests.outputs.reused }}
+        run: |
+          set -euo pipefail
+          if [ "$REUSED" = false ]; then
+            echo "This release ran every test itself."
+            exit 0
+          fi
+          python3 scripts/release_test_plan.py --confirm --sha "$GITHUB_SHA" --repo "$GITHUB_REPOSITORY"
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
-          go-version: '1.26.11'
+          go-version: '1.26.12'
           check-latest: true
           cache: false
 
       - name: Verify Go version
-        run: test "$(go env GOVERSION)" = "go1.26.11"
+        run: test "$(go env GOVERSION)" = "go1.26.12"
 
       - name: Download promotion inputs
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -1009,14 +1059,14 @@ jobs:
           echo "$tool_dir" >> "$GITHUB_PATH"
 
       - name: Login to GHCR for promotion
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Set up Helm
-        uses: Azure/setup-helm@9bc31f4ebc9c6b171d7bfbaa5d006ae7abdb4310 # v5.0.1
+        uses: Azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
         with:
           version: v3.21.3
 
@@ -1116,6 +1166,27 @@ jobs:
                   raise SystemExit(f"Homebrew checksum for {name} does not match signed release.json")
           PY
 
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.release-freeze.outputs.artifact_id }}
+          merge-multiple: true
+          digest-mismatch: error
+          path: ${{ runner.temp }}/frozen
+
+      # Before this job promotes images (and before the chart), the draft's
+      # signed manifest must verify for this tag and commit, its checksums.txt
+      # must be the one that manifest names, its pipelock and pipelock-verifier
+      # archives must carry the frozen, smoke-tested executables, and it must
+      # hold no other .tar.gz, .tgz or .zip archive. SBOMs and other assets are
+      # not checked here.
+      - name: Bind the draft release to the frozen bytes before promotion
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_KEYRING_HEX: ${{ secrets.RELEASE_KEYRING_HEX }}
+          FROZEN: ${{ runner.temp }}/frozen
+          RECEIPT_ARCHIVE_SHA256: ${{ needs.release-receipt-check.outputs.archive_sha256 }}
+        run: scripts/release-bind-draft.sh "$GITHUB_REF_NAME" "$FROZEN"
+
       - name: Promote verified image manifests
         env:
           TAG: ${{ github.ref_name }}
@@ -1130,12 +1201,9 @@ jobs:
           LICENSE_SERVICE_ARM64_DIGEST: ${{ needs.release-build.outputs.license_service_arm64 }}
         run: |
           set -euo pipefail
-          remote_stable_tags="$(git ls-remote --tags --refs origin 'refs/tags/v*')"
-          newest_stable="$(printf '%s\n' "$remote_stable_tags" | awk '{sub("refs/tags/v", "", $2); print $2}' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1)"
-          test -n "$newest_stable" || { echo "::error::could not determine newest stable release tag"; exit 1; }
           promote_image() {
             local repository="$1" index_digest="$2" version="${TAG#v}"
-            local tags existing latest_digest
+            local tags existing
             tags="$(crane ls "$repository")" || { echo "::error::could not list tags for ${repository}"; exit 1; }
             if grep -Fxq "$version" <<<"$tags"; then
               existing="$(crane digest "${repository}:${version}")"
@@ -1143,15 +1211,7 @@ jobs:
             else
               crane copy --no-clobber "${repository}@${index_digest}" "${repository}:${version}"
             fi
-            if [[ "$version" != *-* ]]; then
-              if [[ "$newest_stable" = "$version" ]]; then
-                latest_digest="$(crane digest "${repository}:latest" 2>/dev/null || true)"
-                if [[ "$latest_digest" != "$index_digest" ]]; then
-                  crane copy "${repository}@${index_digest}" "${repository}:latest"
-                fi
-                test "$(crane digest "${repository}:latest")" = "$index_digest"
-              fi
-            fi
+            # :latest moves in release-point-latest, only after the release is public.
             test "$(crane digest "${repository}:${version}")" = "$index_digest"
           }
           promote_platform_image() {
@@ -1243,7 +1303,7 @@ jobs:
               exit 1
             }
             chart_digest="$(printf '%s\n' "$chart_lookup_output" | awk '$1 == "Digest:" { print $2 }')"
-          elif printf '%s\n' "$chart_lookup_output" | grep -qE ': not found$'; then
+          elif grep -qE ': not found$' <<<"$chart_lookup_output"; then
             echo "chart not published yet; attestation must succeed first"
           else
             echo "::error::could not determine whether chart ${chart_version} exists"
@@ -1359,13 +1419,13 @@ jobs:
           test "$("$tool_dir/crane" version)" = "${CRANE_VERSION#v}"
           echo "$tool_dir" >> "$GITHUB_PATH"
 
-      - uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - uses: Azure/setup-helm@9bc31f4ebc9c6b171d7bfbaa5d006ae7abdb4310 # v5.0.1
+      - uses: Azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
         with:
           version: v3.21.3
 
@@ -1422,31 +1482,34 @@ jobs:
             echo "If this creates the GHCR chart package, make it public under Package settings before sharing the install command."
           } >>"$GITHUB_STEP_SUMMARY"
 
-  # The consumer-facing publishes: the Homebrew formula, the GitHub Release
-  # leaving draft (which is what `pipelock update` reads), and the floating
+  # The consumer-facing publishes: the GitHub Release leaving draft (which is
+  # what `pipelock update` reads), then the Homebrew formula and the floating
   # major tag. They wait for chart attestation and publication so either
   # failure stops the release while it is still a draft. The job holds no signing permissions
   # and needs no environment approval: it runs only after the approved
   # release-promote job succeeded.
   release-publish:
-    needs: [release-promote, release-attest-chart, release-publish-chart]
+    needs: [release-promote, release-attest-chart, release-publish-chart, release-freeze, release-receipt-check]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
       contents: write
+    outputs:
+      published: ${{ steps.publish.outputs.published }}
+      release_id: ${{ steps.publish.outputs.release_id }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
 
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
-          go-version: '1.26.11'
+          go-version: '1.26.12'
           check-latest: true
           cache: false
 
       - name: Verify Go version
-        run: test "$(go env GOVERSION)" = "go1.26.11"
+        run: test "$(go env GOVERSION)" = "go1.26.12"
 
       - name: Download promotion inputs
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -1458,18 +1521,189 @@ jobs:
           HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
         run: scripts/homebrew-tap-preflight.sh
 
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.release-freeze.outputs.artifact_id }}
+          merge-multiple: true
+          digest-mismatch: error
+          path: ${{ runner.temp }}/frozen
+
+      # Promote only after the proof gate, Kubernetes digest bundle, chart
+      # push, and chart attestation have all succeeded. The draft kept GitHub
+      # Release assets private while those checks ran. Container images and
+      # the chart are pushed by release-promote and are not made atomic with
+      # this step; they stay unreachable through `pipelock update` and the
+      # floating tag until it runs.
+      # `pipelock update` verifies release.json against release.json.sig before
+      # trusting an update, so a release published without that signature leaves
+      # self-update unable to verify anything. v3.1.0 shipped in exactly that
+      # state. Signing is offline by design and cannot move into CI, so this
+      # refuses to leave draft until the signature has been uploaded, rather
+      # than publishing and discovering the gap from a user report.
+      # Verification and promotion share one step on purpose. Release assets stay
+      # mutable while the release is a draft, so a separate verify step leaves a
+      # window in which the verified manifest or signature can be replaced before
+      # the release goes public. Re-reading the assets and promoting without an
+      # intervening step boundary keeps that window as small as this surface
+      # allows. It does not make the pair atomic, which GitHub does not offer, so
+      # the digests that were verified are recorded in the job log as the record
+      # of what the decision was made against.
+      - name: Reverify the release manifest signature and publish
+        id: publish
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_KEYRING_HEX: ${{ secrets.RELEASE_KEYRING_HEX }}
+          FROZEN: ${{ runner.temp }}/frozen
+          RECEIPT_ARCHIVE_SHA256: ${{ needs.release-receipt-check.outputs.archive_sha256 }}
+        run: |
+          set -euo pipefail
+          verify_dir="$RUNNER_TEMP/release-manifest-verify"
+          rm -rf "$verify_dir"
+          mkdir -p "$verify_dir"
+          if ! gh release download "$GITHUB_REF_NAME" \
+                 --pattern release.json --pattern release.json.sig \
+                 --dir "$verify_dir" --clobber; then
+            echo "::error::release.json.sig is not attached to ${GITHUB_REF_NAME}. Sign dist/release.json offline (pipelock-release-manifest --sign-only) and upload it before publishing."
+            exit 1
+          fi
+          go run ./cmd/pipelock-release-manifest --verify --manifest "$verify_dir/release.json"
+          manifest_tag="$(jq -r .tag "$verify_dir/release.json")"
+          manifest_commit="$(jq -r .commit "$verify_dir/release.json")"
+          test "$manifest_tag" = "$GITHUB_REF_NAME" || {
+            echo "::error::signed release manifest is for ${manifest_tag}, not ${GITHUB_REF_NAME}"
+            exit 1
+          }
+          test "$manifest_commit" = "$(git rev-parse "${GITHUB_REF_NAME}^{}")" || {
+            echo "::error::signed release manifest names commit ${manifest_commit}, which is not the commit ${GITHUB_REF_NAME} points at"
+            exit 1
+          }
+          echo "verified asset digests:"
+          sha256sum "$verify_dir/release.json" "$verify_dir/release.json.sig"
+          # Draft assets stay mutable until publication. Re-read every .tar.gz,
+          # .tgz and .zip archive, checksums.txt and the signed manifest attached to the draft
+          # and require the frozen, smoke-tested executables and the signed
+          # checksums.txt digest, in this same step as publication.
+          # GitHub cannot publish only if the assets are unchanged, and an asset
+          # cannot be rewritten in place: replacing one gives it a new ID. So the
+          # asset identities read before the binding must still be the ones
+          # attached after publication; otherwise the job fails and tries to
+          # return the release to draft. If the published assets cannot be read
+          # at all, the result is unknown and the same happens. This detects a
+          # swap after publication; it cannot recall a download made in between,
+          # and the return to draft can itself fail, in which case the error says
+          # the release may still be public. A withdrawal trades availability
+          # (Homebrew and direct downloads stop until an operator checks the
+          # assets and republishes) for not leaving unverified bytes public.
+          # Every read and edit below acts on one release, found by tag once and
+          # then addressed by its ID, so a different release later created under
+          # the same tag can be neither published nor withdrawn by this step, and
+          # the snapshots compared before and after publication include the
+          # release's tag, so retagging it is detected like an asset change.
+          # These checks catch accidental or concurrent edits to the draft. They
+          # cannot stop someone with release write access, who could publish any
+          # bytes without this workflow at all.
+          release_id="$(gh release view "$GITHUB_REF_NAME" --json databaseId --jq .databaseId)"
+          [[ "$release_id" =~ ^[0-9]+$ ]] || { echo "::error::could not read ${GITHUB_REF_NAME}'s release ID"; exit 1; }
+          release_api="repos/${GITHUB_REPOSITORY}/releases/${release_id}"
+          test "$(gh api "$release_api" --jq .tag_name)" = "$GITHUB_REF_NAME" || {
+            echo "::error::release ${release_id} is not ${GITHUB_REF_NAME}'s release"
+            exit 1
+          }
+          # One read gives the tag, the draft state and the assets together.
+          # The snapshots compare tag and assets; the draft state after
+          # publication must say the release is public.
+          release_state() {
+            gh api "$release_api" --jq '[.tag_name, .draft, ([.assets[] | [.name, .id, .size, .digest]] | sort)]'
+          }
+          assets() {
+            release_state | jq -c 'del(.[1])'
+          }
+          # The withdrawal itself can fail (for example during an API outage);
+          # the error then says the release may still be public, and the step
+          # still fails.
+          withdraw() {
+            if gh api -X PATCH "$release_api" -F draft=true > /dev/null; then
+              echo "it is back in draft"
+            else
+              echo "returning it to draft also failed, so it may still be public"
+            fi
+          }
+          # The draft state comes from the same read as the bound snapshot. A
+          # rerun (for example to finish the floating tag update) that finds the
+          # release already public does not edit it at all; the checks after
+          # publication still apply.
+          state_before="$(release_state)"
+          was_draft="$(jq -r '.[1]' <<< "$state_before")"
+          bound="$(jq -c 'del(.[1])' <<< "$state_before")"
+          test "$(jq -r '.[0]' <<< "$bound")" = "$GITHUB_REF_NAME" || {
+            echo "::error::release ${release_id} is no longer ${GITHUB_REF_NAME}'s release"
+            exit 1
+          }
+          jq -c '.[1]' <<< "$bound" > "$verify_dir/assets.json"
+          # GitHub marks a newly published release as the latest one unless told
+          # otherwise, and installed copies update to the latest release. A
+          # prerelease or a patch for an older line must not take it.
+          make_latest="$(scripts/release-is-newest.sh "$GITHUB_REF_NAME")"
+          # A tag with a suffix, such as v1.2.3-beta.1, is labelled a prerelease.
+          case "$GITHUB_REF_NAME" in *-*) prerelease=true ;; *) prerelease=false ;; esac
+          echo "publishing ${GITHUB_REF_NAME} with make_latest=${make_latest} prerelease=${prerelease}"
+          # The downloaded bytes must hash to these GitHub-computed digests, so
+          # what is checked is what this snapshot, and the one after
+          # publication, names.
+          scripts/release-bind-draft.sh "$GITHUB_REF_NAME" "$FROZEN" "$verify_dir/assets.json"
+          # A failed edit may still have published (a lost response), so any
+          # failure is treated as unknown: the step tries to return the release
+          # to draft and fails.
+          if [ "$was_draft" = true ] && ! gh api -X PATCH "$release_api" -F draft=false -F prerelease="$prerelease" -f make_latest="$make_latest" > /dev/null; then
+            state="$(withdraw)"
+            echo "::error::publishing ${GITHUB_REF_NAME} failed or its result is unknown; ${state}"
+            exit 1
+          fi
+          published=""
+          for attempt in 1 2 3; do
+            if state_after="$(release_state)" && published="$(jq -c 'del(.[1])' <<< "$state_after")"; then
+              break
+            fi
+            published=""
+            sleep $((attempt * 5))
+          done
+          if [ -z "$published" ]; then
+            state="$(withdraw)"
+            echo "::error::could not read ${GITHUB_REF_NAME}'s assets after publication; ${state}. Compare gh api ${release_api} with the bound listing below, then rerun this job to republish"
+            echo "bound listing: $bound"
+            exit 1
+          fi
+          if [ "$published" != "$bound" ]; then
+            state="$(withdraw)"
+            echo "::error::release tag or assets changed between the frozen-bytes binding and publication; ${GITHUB_REF_NAME}: ${state}"
+            echo "bound listing: $bound"
+            echo "published listing: $published"
+            exit 1
+          fi
+          # A concurrent edit can return the release to draft with tag and
+          # assets unchanged; publication succeeded only if the release is public.
+          if [ "$(jq -r '.[1]' <<< "$state_after")" != false ]; then
+            echo "::error::${GITHUB_REF_NAME} is not public after the publish edit (draft again); nothing after this step runs"
+            exit 1
+          fi
+          # From here each customer pointer moves on its own: one that fails
+          # still fails the run, but does not hold back the others.
+          echo "published=true" >> "$GITHUB_OUTPUT"
+          echo "release_id=${release_id}" >> "$GITHUB_OUTPUT"
+
+      # Homebrew points at this release's public download URLs, so it moves only
+      # once they answer. A failure here leaves brew on the previous release.
       - name: Publish Homebrew formula
         env:
           GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
           TAG_NAME: ${{ github.ref_name }}
+          # The tap credential is only for the tap; releases are read with this one.
+          RELEASE_READ_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          version="${TAG_NAME#v}"
-          remote_stable_tags="$(git ls-remote --tags --refs origin 'refs/tags/v*')"
-          newest_stable="$(printf '%s\n' "$remote_stable_tags" | awk '{sub("refs/tags/v", "", $2); print $2}' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1)"
-          test -n "$newest_stable" || { echo "::error::could not determine newest stable release tag"; exit 1; }
-          if [[ "$version" != "$newest_stable" ]]; then
-            echo "Not updating Homebrew for ${TAG_NAME}; newest stable release is v${newest_stable}"
+          newest="$(GH_TOKEN="$RELEASE_READ_TOKEN" scripts/release-is-newest.sh "$TAG_NAME")"
+          if [ "$newest" != true ]; then
+            echo "Not updating Homebrew: ${TAG_NAME} is not the newest stable release"
             exit 0
           fi
           formula="dist/homebrew/Formula/pipelock.rb"
@@ -1496,62 +1730,14 @@ jobs:
             exit 1
           fi
 
-      # Promote only after the proof gate, Kubernetes digest bundle, chart
-      # push, and chart attestation have all succeeded. The draft kept GitHub
-      # Release assets private while those checks ran. Container images and
-      # the chart are pushed by release-promote and are not made atomic with
-      # this step; they stay unreachable through `pipelock update` and the
-      # floating tag until it runs.
-      # `pipelock update` verifies release.json against release.json.sig before
-      # trusting an update, so a release published without that signature leaves
-      # self-update unable to verify anything. v3.1.0 shipped in exactly that
-      # state. Signing is offline by design and cannot move into CI, so this
-      # refuses to leave draft until the signature has been uploaded, rather
-      # than publishing and discovering the gap from a user report.
-      # Verification and promotion share one step on purpose. Release assets stay
-      # mutable while the release is a draft, so a separate verify step leaves a
-      # window in which the verified manifest or signature can be replaced before
-      # the release goes public. Re-reading the assets and promoting without an
-      # intervening step boundary keeps that window as small as this surface
-      # allows. It does not make the pair atomic, which GitHub does not offer, so
-      # the digests that were verified are recorded in the job log as the record
-      # of what the decision was made against.
-      - name: Reverify the release manifest signature and publish
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASE_KEYRING_HEX: ${{ secrets.RELEASE_KEYRING_HEX }}
-        run: |
-          set -euo pipefail
-          verify_dir="$RUNNER_TEMP/release-manifest-verify"
-          rm -rf "$verify_dir"
-          mkdir -p "$verify_dir"
-          if ! gh release download "$GITHUB_REF_NAME" \
-                 --pattern release.json --pattern release.json.sig \
-                 --dir "$verify_dir" --clobber; then
-            echo "::error::release.json.sig is not attached to ${GITHUB_REF_NAME}. Sign dist/release.json offline (pipelock-release-manifest --sign-only) and upload it before publishing."
-            exit 1
-          fi
-          go run ./cmd/pipelock-release-manifest --verify --manifest "$verify_dir/release.json"
-          manifest_tag="$(jq -r .tag "$verify_dir/release.json")"
-          manifest_commit="$(jq -r .commit "$verify_dir/release.json")"
-          test "$manifest_tag" = "$GITHUB_REF_NAME" || {
-            echo "::error::signed release manifest is for ${manifest_tag}, not ${GITHUB_REF_NAME}"
-            exit 1
-          }
-          test "$manifest_commit" = "$(git rev-parse "${GITHUB_REF_NAME}^{}")" || {
-            echo "::error::signed release manifest names commit ${manifest_commit}, which is not the commit ${GITHUB_REF_NAME} points at"
-            exit 1
-          }
-          echo "verified asset digests:"
-          sha256sum "$verify_dir/release.json" "$verify_dir/release.json.sig"
-          gh release edit "$GITHUB_REF_NAME" --draft=false
-
       # Move the floating major tag for this tag's major line, and only when
       # this tag is the newest stable release in that line. A prerelease or an
       # older patch still publishes its immutable version, but cannot move a
       # consumer-facing pointer backward.
       - name: Update floating major tag for GitHub Action
+        if: ${{ !cancelled() && steps.publish.outputs.published == 'true' }}
         env:
+          GH_TOKEN: ${{ github.token }}
           TAG_NAME: ${{ github.ref_name }}
         run: |
           set -euo pipefail
@@ -1562,14 +1748,9 @@ jobs:
             echo "Not moving any floating tag: ${TAG_NAME} is not an exact vX.Y.Z product tag"
             exit 0
           fi
-          remote_stable_tags="$(git ls-remote --tags --refs origin "refs/tags/v${major}.*")"
-          latest_stable_tag="$(printf '%s\n' "$remote_stable_tags" | awk '{sub("refs/tags/", "", $2); print $2}' | grep -E "^v${major}\.[0-9]+\.[0-9]+$" | sort -V | tail -n 1 || true)"
-          if [[ -z "$latest_stable_tag" ]]; then
-            echo "Cannot determine the newest stable v${major} tag from origin" >&2
-            exit 1
-          fi
-          if [[ "$TAG_NAME" != "$latest_stable_tag" ]]; then
-            echo "Not moving v${major}: ${TAG_NAME} is not the newest stable tag in the v${major} line (newest is ${latest_stable_tag:-none})"
+          newest="$(scripts/release-is-newest.sh "$TAG_NAME" --same-major)"
+          if [ "$newest" != true ]; then
+            echo "Not moving v${major}: ${TAG_NAME} is not the newest stable release in the v${major} line"
             exit 0
           fi
           git config user.name "github-actions[bot]"
@@ -1582,3 +1763,83 @@ jobs:
           git tag -fa "v${major}" "${TAG_NAME}^{}" -m "Update v${major} to ${TAG_NAME}"
           git push origin "$floating_ref" --force-with-lease="${floating_ref}:${remote_oid}"
           echo "Moved floating tag v${major} to ${TAG_NAME}"
+
+  # Container :latest is a customer pointer like Homebrew and the floating tag,
+  # so it moves only after the release is public. A failure here leaves :latest
+  # on the previous release, and rerunning this job finishes it.
+  release-point-latest:
+    needs: [release-build, release-publish]
+    # Needs a published release, not a finished release-publish job: a failed
+    # Homebrew or floating tag update there does not keep :latest back.
+    if: ${{ !cancelled() && needs.release-publish.outputs.published == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE_NAMESPACE: ${{ needs.release-build.outputs.image_namespace }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install verified crane
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CRANE_VERSION: v0.21.9
+          CRANE_LINUX_AMD64_SHA256: 5c16d8ddb971cb1d5e6ed8b1e743da8224414eeba2c2762d8f1a61b2f095699e
+        run: |
+          set -euo pipefail
+          tool_dir="$RUNNER_TEMP/crane-${CRANE_VERSION}"
+          archive="go-containerregistry_Linux_x86_64.tar.gz"
+          mkdir -p "$tool_dir"
+          gh release download "$CRANE_VERSION" --repo google/go-containerregistry --pattern "$archive" --dir "$tool_dir"
+          printf '%s  %s\n' "$CRANE_LINUX_AMD64_SHA256" "$tool_dir/$archive" | sha256sum --check
+          tar -xzf "$tool_dir/$archive" -C "$tool_dir" crane
+          test "$("$tool_dir/crane" version)" = "${CRANE_VERSION#v}"
+          echo "$tool_dir" >> "$GITHUB_PATH"
+
+      - name: Login to GHCR for promotion
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # A rerun of this job alone must not point customers at a release that was
+      # withdrawn or replaced meanwhile, so it asks about the exact release the
+      # publishing step verified, by ID.
+      - name: Move container latest tags
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          RELEASE_ID: ${{ needs.release-publish.outputs.release_id }}
+          PIPELOCK_INDEX_DIGEST: ${{ needs.release-build.outputs.pipelock_index }}
+          PIPELOCK_INIT_INDEX_DIGEST: ${{ needs.release-build.outputs.pipelock_init_index }}
+          LICENSE_SERVICE_INDEX_DIGEST: ${{ needs.release-build.outputs.license_service_index }}
+        run: |
+          set -euo pipefail
+          version="${TAG#v}"
+          newest="$(scripts/release-is-newest.sh "$TAG")"
+          if [ "$newest" != true ]; then
+            echo "Not moving :latest: ${TAG} is not the newest stable release"
+            exit 0
+          fi
+          # "latest" or "tags/..." here would ask GitHub about another release.
+          [[ "$RELEASE_ID" =~ ^[0-9]+$ ]] || { echo "::error::no verified release ID for ${TAG}: '${RELEASE_ID}'"; exit 1; }
+          public="$(gh api "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" --jq '"\(.tag_name) \(.draft) \(.prerelease)"')" || public=unknown
+          test "$public" = "${TAG} false false" || { echo "::error::the release verified for ${TAG} (${RELEASE_ID}) is not public now (${public}); leaving :latest alone"; exit 1; }
+          [[ "$IMAGE_NAMESPACE" =~ ^ghcr\.io/[a-z0-9-]+$ ]] || { echo "::error::IMAGE_NAMESPACE is not a registry namespace: '${IMAGE_NAMESPACE}'"; exit 1; }
+          point_latest() {
+            local repository="$1" index_digest="$2"
+            [[ "$index_digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::invalid index digest for ${repository}: '${index_digest}'"; exit 1; }
+            test "$(crane digest "${repository}:${version}")" = "$index_digest"
+            if [[ "$(crane digest "${repository}:latest" 2>/dev/null || true)" != "$index_digest" ]]; then
+              crane copy "${repository}@${index_digest}" "${repository}:latest"
+            fi
+            test "$(crane digest "${repository}:latest")" = "$index_digest"
+          }
+          point_latest "${IMAGE_NAMESPACE}/pipelock" "$PIPELOCK_INDEX_DIGEST"
+          point_latest "${IMAGE_NAMESPACE}/pipelock-init" "$PIPELOCK_INIT_INDEX_DIGEST"
+          point_latest "${IMAGE_NAMESPACE}/pipelock-license-service" "$LICENSE_SERVICE_INDEX_DIGEST"

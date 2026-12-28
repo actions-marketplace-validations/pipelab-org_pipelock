@@ -22,14 +22,21 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/media"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
+	"github.com/luckyPipewrench/pipelock/internal/shield"
 	"golang.org/x/net/html/charset"
 )
 
 const issuerQueryReceiptExtensionKey = "entropy_issuer_query_allow"
 
-// issuerQueryKind records how a value came to be issued, so the receipt for an
-// allowance says which rule admitted it.
+const issuerQueryReplayReceiptKey = "entropy_issuer_query_replay_allow"
+
+// issuerJoinedViewReceiptKey labels a DLP joined-view allowance, which is not
+// a query entropy decision.
+const issuerJoinedViewReceiptKey = "dlp_issuer_joined_view_allow"
+
+// issuerQueryKind identifies the evidence behind an allowance receipt.
 type issuerQueryKind string
 
 const (
@@ -38,6 +45,12 @@ const (
 	// issuerQueryOAuthRedirect: an OAuth authorization server redirected to a
 	// redirect_uri on another host that the same session had declared to it.
 	issuerQueryOAuthRedirect issuerQueryKind = "declared_oauth_redirect"
+	// issuerQueryJoinedView: the request's exact URL was served by its own
+	// origin, so DLP views that only join its query values were skipped.
+	issuerQueryJoinedView issuerQueryKind = "issued_joined_view"
+	// issuerQueryReplay: an earlier request carrying this exact raw query
+	// received a response from the same origin.
+	issuerQueryReplay issuerQueryKind = "exact_query_replay"
 )
 
 // issuerQueryMaxRedirects bounds the OAuth redirect_uri declarations kept per
@@ -91,6 +104,23 @@ type issuerQueryStore struct {
 	// own origin linked to. They live apart from values so a page that links
 	// to hundreds of assets cannot push a paging token out of its list.
 	paths map[string][][32]byte
+	// urls holds keyed digests of whole URLs a response served from its own
+	// origin: scheme, host, port, escaped path and the exact raw query. Only an
+	// exact match relieves the DLP views that join query values, so values the
+	// origin served in separate links cannot be recombined by the agent.
+	urls map[string][][32]byte
+	// resources holds keyed digests of exact resource paths on another origin
+	// that a root HTML or CSS response declared (issuer_resource.go).
+	// derivedPaths holds same-origin paths named by a response that was itself
+	// reached through such a declaration, so a same-origin hop cannot turn a
+	// cross-origin permission into a fresh root.
+	resources    map[string][][32]byte
+	derivedPaths map[string][][32]byte
+	// ownFiles holds files a root page declared on its own origin after its
+	// link budget ran out (lateSameOriginFiles). They get a declared resource's
+	// narrow relief, but they aren't a grant from another origin, so
+	// resourceDerived never reads them.
+	ownFiles map[string][][32]byte
 	// documents holds keyed digests of the origins that served the session an
 	// HTML document. A request's page-origin value is accepted only for an
 	// origin in this list, so a header the agent wrote cannot name one.
@@ -101,11 +131,21 @@ type issuerQueryStore struct {
 	// deliveries coordinates only matching follow-ups while headers are being
 	// flushed. It never grants authority and does not evict delivered evidence.
 	deliveries map[string]*issuedRedirectDeliverySet
+	// Resource body notifications have their own equally bounded pool, so a
+	// slow body cannot consume the capacity needed to deliver redirect headers.
+	// Both pools contain only notifications, never positive authority.
+	resourceDeliveries map[string]*issuedRedirectDeliverySet
 	// ids retains exact origin-bound proofs independently of learning history.
 	// Each entry points to its permanent destination bucket so cache pressure
 	// cannot evict a frozen destination's irreplaceable proofs.
-	ids  map[string]*issuerIDCache
-	used map[string]time.Time
+	ids map[string]*issuerIDCache
+	// numericLedger is the separate process-lifetime sent-history ledger for
+	// 8-14 digit numeric tokens, carried across positive generations with its
+	// own lock and budgets so numeric traffic never freezes server_issued_id.
+	numericLedger  *issuerNumericLedger
+	numericRetired bool
+	numericIDs     map[string]*issuerNumericCache
+	used           map[string]time.Time
 }
 
 func newIssuerQueryStore() *issuerQueryStore {
@@ -120,18 +160,28 @@ func newIssuerQueryStoreWithReader(reader io.Reader) *issuerQueryStore {
 	if _, err := io.ReadFull(reader, ledger.key[:]); err != nil {
 		ledger.disabled = true
 	}
-	return newIssuerQueryGeneration(ledger)
+	numericLedger := newIssuerNumericLedger(reader)
+	if ledger.disabled {
+		numericLedger.disabled = true
+	}
+	return newIssuerQueryGeneration(ledger, numericLedger)
 }
 
-func newIssuerQueryGeneration(ledger *issuerIDLedger) *issuerQueryStore {
+func newIssuerQueryGeneration(ledger *issuerIDLedger, numericLedger *issuerNumericLedger) *issuerQueryStore {
 	return &issuerQueryStore{
 		issuerIDLedger: ledger,
+		numericLedger:  numericLedger,
 		sessions:       make(map[string][]issuerQueryEntry),
 		redirects:      make(map[string][][32]byte),
 		paths:          make(map[string][][32]byte),
+		urls:           make(map[string][][32]byte),
+		resources:      make(map[string][][32]byte),
+		derivedPaths:   make(map[string][][32]byte),
+		ownFiles:       make(map[string][][32]byte),
 		documents:      make(map[string][][32]byte),
 		locations:      make(map[string][]issuedLocationEntry),
 		ids:            make(map[string]*issuerIDCache),
+		numericIDs:     make(map[string]*issuerNumericCache),
 		used:           make(map[string]time.Time),
 	}
 }
@@ -140,10 +190,15 @@ func newIssuerQueryGeneration(ledger *issuerIDLedger) *issuerQueryStore {
 // same ledger. Retiring under the shared lock orders it against every record
 // and mint already in progress on s.
 func (s *issuerQueryStore) nextGeneration() *issuerQueryStore {
-	next := newIssuerQueryGeneration(s.issuerIDLedger)
+	next := newIssuerQueryGeneration(s.issuerIDLedger, s.numericLedger)
 	s.mu.Lock()
 	s.retired = true
 	s.mu.Unlock()
+	if s.numericLedger != nil {
+		s.numericLedger.mu.Lock()
+		s.numericRetired = true
+		s.numericLedger.mu.Unlock()
+	}
 	return next
 }
 
@@ -169,9 +224,8 @@ func (ic *InterceptContext) issuerEvidenceRuntimeStore() *issuerQueryStore {
 	if ic == nil || ic.Proxy == nil || !issuerCookieEnabled(ic.Config) {
 		return nil
 	}
-	runtime := ic.Proxy.issuerCookieRuntime.Load()
-	if runtime == nil || (ic.IssuerRuntime != nil && ic.IssuerRuntime != runtime) ||
-		(ic.IssuerRuntime == nil && runtime.cfg != ic.Config) {
+	runtime := ic.currentIssuerRuntime()
+	if runtime == nil {
 		return nil
 	}
 	return runtime.query
@@ -228,6 +282,10 @@ func (s *issuerQueryStore) admitSessionLocked(session string) {
 	delete(s.sessions, oldest)
 	delete(s.redirects, oldest)
 	delete(s.paths, oldest)
+	delete(s.urls, oldest)
+	delete(s.resources, oldest)
+	delete(s.derivedPaths, oldest)
+	delete(s.ownFiles, oldest)
 	delete(s.documents, oldest)
 	delete(s.locations, oldest)
 	// ID history has its own bounded admission and must outlive query LRU
@@ -291,6 +349,74 @@ func (s *issuerQueryStore) match(session string, target *url.URL, name, value st
 		}
 	}
 	return "", false
+}
+
+// urlDigest binds one whole URL to the origin that served it: scheme,
+// canonical host, effective port, escaped path and the raw query exactly as
+// written. Reordering, re-encoding, adding or duplicating a pair changes it.
+func (s *issuerQueryStore) urlDigest(target *url.URL) ([32]byte, bool) {
+	_, port, ok := issuerCookieOrigin(target)
+	if !ok || target.RawQuery == "" {
+		return [32]byte{}, false
+	}
+	path := issuerQueryPath(target)
+	if len(path)+len(target.RawQuery) > issuerCookieMaxPairBytes {
+		return [32]byte{}, false
+	}
+	// A trailing dot can name the same DNS destination, but is significant
+	// to the URL origin and to the intercepted HTTP authority.
+	host := strings.ToLower(target.Hostname())
+	return s.digestFields("issued_url", target.Scheme, host, port, path, target.RawQuery), true
+}
+
+// rememberURL records that target's origin served exactly target.
+func (s *issuerQueryStore) rememberURL(session string, target *url.URL, now time.Time) {
+	if s == nil || s.disabled || session == "" {
+		return
+	}
+	digest, ok := s.urlDigest(target)
+	if !ok {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.admitSessionLocked(session)
+	issued := s.urls[session]
+	for _, existing := range issued {
+		if hmac.Equal(existing[:], digest[:]) {
+			s.used[session] = now
+			return
+		}
+	}
+	if len(issued) >= issuerCookieMaxEntries {
+		issued = issued[1:]
+	}
+	s.urls[session] = append(issued, digest)
+	s.used[session] = now
+}
+
+// urlIssued reports whether the session was served exactly target by
+// target's own origin.
+func (s *issuerQueryStore) urlIssued(session string, target *url.URL) bool {
+	if s == nil || s.disabled || session == "" {
+		return false
+	}
+	digest, ok := s.urlDigest(target)
+	if !ok {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.retired {
+		return false
+	}
+	for _, existing := range s.urls[session] {
+		if hmac.Equal(existing[:], digest[:]) {
+			s.used[session] = time.Now()
+			return true
+		}
+	}
+	return false
 }
 
 // pathDigest binds one escaped URL path to the scheme, host and port that
@@ -585,7 +711,14 @@ func oauthRedirectDeclaration(request *url.URL) (*url.URL, bool) {
 // earlier tree walk stopped at the same depth.
 const issuerQueryMaxDepth = 33
 
+// recordDeliveredIssuerQuery records a delivered response with no proof about
+// its exchange: it keeps same-origin knowledge and can never name a resource on
+// another origin.
 func recordDeliveredIssuerQuery(ic *InterceptContext, response *http.Response, body []byte, delivered bool) {
+	recordDeliveredIssuerQueryProof(ic, response, body, delivered, issuerDeliveryProof{})
+}
+
+func recordDeliveredIssuerQueryProof(ic *InterceptContext, response *http.Response, body []byte, delivered bool, proof issuerDeliveryProof) {
 	if !delivered || ic == nil || response == nil || response.Request == nil || response.Request.URL == nil {
 		return
 	}
@@ -602,7 +735,7 @@ func recordDeliveredIssuerQuery(ic *InterceptContext, response *http.Response, b
 	// An OAuth authorization request names where the code must go. Record the
 	// declaration only once the request was allowed and its response
 	// delivered, which is the only way this function is reached.
-	if redirect, declared := oauthRedirectDeclaration(response.Request.URL); declared && store != nil {
+	if redirect, declared := oauthRedirectDeclaration(response.Request.URL); declared && store != nil && !proof.derived {
 		store.declareRedirect(session, response.Request.URL, redirect, time.Now())
 	}
 	remaining := issuerCookieMaxSetCookies
@@ -610,7 +743,17 @@ func recordDeliveredIssuerQuery(ic *InterceptContext, response *http.Response, b
 	// paths cannot exhaust the one that records query values (a paging token
 	// that follows them).
 	pathRemaining := issuerCookieMaxSetCookies
+	// Whole-URL evidence has its own budget for the same reason.
+	urlRemaining := issuerCookieMaxSetCookies
 	idRemaining := issuerServerIDMaxPerResponse
+	// resourceRemaining bounds the resources on another origin that one
+	// response may declare. It is a budget of its own for the same reason as the
+	// path one, and drawn from the same constant: no new number. Only a root
+	// response from a fully enforced, clean exchange may declare them; a
+	// derived one never does, so a grant cannot be passed to a third origin.
+	resourceRemaining := issuerCookieMaxSetCookies
+	mintResources := proof.cleanEnforced && !proof.derived
+	mintNumericIDs := idStore != nil && proof.cleanEnforced && !proof.derived
 	// base is what a relative reference resolves against: the response URL,
 	// or an HTML document's own <base href> when it names the same origin.
 	base := response.Request.URL
@@ -627,8 +770,7 @@ func recordDeliveredIssuerQuery(ic *InterceptContext, response *http.Response, b
 		if err != nil {
 			return
 		}
-		pathIssued := linkAttr || candidate.IsAbs() ||
-			(strings.HasPrefix(value, "/") && !strings.HasPrefix(value, "//"))
+		pathIssued := issuerPathReference(value, candidate, linkAttr)
 		if candidate.RawQuery == "" && !pathIssued {
 			return
 		}
@@ -659,8 +801,25 @@ func recordDeliveredIssuerQuery(ic *InterceptContext, response *http.Response, b
 		} else if pathIssued && pathRemaining > 0 {
 			// Only the origin's own link counts: a cross-host redirect above
 			// returned before this point and issues no path.
-			store.rememberPath(session, candidate, time.Now())
+			if proof.derived {
+				store.rememberDerivedPath(session, candidate, time.Now())
+			} else {
+				store.rememberPath(session, candidate, time.Now())
+			}
 			pathRemaining--
+		}
+		// A resource and its descendants can issue exact paths on their own
+		// origin, but no other kind of authority. Query values or object IDs
+		// could otherwise authorize constructed URLs that lose this provenance.
+		if proof.derived {
+			return
+		}
+		// The whole served URL, for the joined DLP views. Only a same-origin
+		// link qualifies: a cross-host OAuth hop issues named values, not a URL.
+		if allowed == nil && candidate.RawQuery != "" && urlRemaining > 0 &&
+			strings.EqualFold(candidate.Hostname(), response.Request.URL.Hostname()) {
+			store.rememberURL(session, candidate, time.Now())
+			urlRemaining--
 		}
 		for name, values := range candidate.Query() {
 			if allowed != nil && !allowed[name] {
@@ -675,29 +834,81 @@ func recordDeliveredIssuerQuery(ic *InterceptContext, response *http.Response, b
 			}
 		}
 	}
+	// observeResource records the exact path of a resource on ANOTHER https
+	// origin that a typed producer (an HTML subresource element or a CSS url())
+	// declared. Only the path is kept: the query a reference carries is never
+	// recorded, so the destination's query still faces the full entropy gate.
+	// The caller passes only typed references; a script literal, a link, a
+	// form, a frame or a redirect never reaches this function.
+	observeResource := func(value string) {
+		if store == nil || !mintResources || resourceRemaining <= 0 {
+			return
+		}
+		ref, err := url.Parse(value)
+		if err != nil {
+			return
+		}
+		if !ref.IsAbs() {
+			ref = base.ResolveReference(ref)
+		}
+		host, port, valid := issuerCookieOrigin(ref)
+		if !valid || (host == issuerHost && port == issuerPort) {
+			return
+		}
+		if store.rememberResource(session, ref, time.Now()) {
+			resourceRemaining--
+		}
+	}
 	// RFC 9110 section 10.2.2 defines Location for 201 and 3xx responses.
 	// The OCI Distribution Spec "Pushing blobs" flow also uses 202 and 204
 	// Location headers to issue upload URLs for later chunks and resumption:
 	// https://github.com/opencontainers/distribution-spec/blob/main/spec.md#pushing-blobs
 	// Same-origin checks apply to every Location. Only redirects may use the
 	// declared OAuth callback exception for another host.
-	redirect := response.StatusCode >= http.StatusMultipleChoices && response.StatusCode < http.StatusBadRequest
-	if redirect || response.StatusCode == http.StatusCreated || response.StatusCode == http.StatusAccepted || response.StatusCode == http.StatusNoContent {
-		if location := response.Header.Get("Location"); location != "" {
-			observe(location, redirect, false)
-		}
+	if location, redirect := issuerLocationReference(response); location != "" {
+		observe(location, redirect, false)
 	}
 	if len(body) == 0 {
 		return
 	}
 	mediaType := strings.ToLower(strings.TrimSpace(strings.Split(response.Header.Get("Content-Type"), ";")[0]))
+	// Stylesheets and scripts can name further resources just as HTML does.
+	// observe retains the existing same-origin knowledge boundary: this
+	// never delegates to another origin or treats a computed URL as issued.
+	if mediaType == "text/css" || media.IsJavaScriptMediaType(mediaType) {
+		if store == nil || !asciiTransparentDocument(body, response.Header.Get("Content-Type")) {
+			return
+		}
+		var references []string
+		if mediaType == "text/css" {
+			references = shield.CSSResourceURLs(string(body), pathRemaining,
+				sameOriginReferenceFilter(response.Request.URL))
+		} else {
+			references = scriptURLReferences(body, pathRemaining)
+		}
+		for _, reference := range references {
+			observe(reference, false, true)
+		}
+		if mediaType == "text/css" && mintResources {
+			// Keep the existing same-origin observation above separate from
+			// resource admission. Filter before the bounded lexer list fills;
+			// placeholders and repeated or same-origin paths spend no slots.
+			accept := crossOriginResourceFilter(response.Request.URL, base, true)
+			for _, reference := range shield.CSSResourceURLs(string(body), resourceRemaining, accept) {
+				observeResource(reference)
+			}
+		}
+		return
+	}
 	if mediaType == "text/html" || mediaType == "application/xhtml+xml" {
-		if store == nil {
+		if store == nil && !mintNumericIDs {
 			return
 		}
 		// The agent received a document from this origin, so a later request
 		// may name it as the page it is embedded in.
-		store.rememberDocument(session, response.Request.URL, time.Now())
+		if store != nil && !proof.derived {
+			store.rememberDocument(session, response.Request.URL, time.Now())
+		}
 		if mediaType == "application/xhtml+xml" || !asciiTransparentDocument(body, response.Header.Get("Content-Type")) {
 			// Links and base are read with the HTML tokenizer from the raw
 			// bytes as UTF-8. A browser parses XHTML as XML, and under an
@@ -706,25 +917,131 @@ func recordDeliveredIssuerQuery(ic *InterceptContext, response *http.Response, b
 			// URLs, so such a document issues no link at all.
 			return
 		}
-		links, baseHref, baseKnown := htmlLinksAndBase(body, remaining)
+		if mintNumericIDs {
+			idStore.mintNumericIDs(session, response.Request.URL, extractHTMLNumericIDs(body, issuerNumericIDMaxPerResponse))
+		}
+		if store == nil {
+			return
+		}
+		resourceLimit := 0
+		if mintResources {
+			resourceLimit = resourceRemaining
+		}
+		linkLimit := remaining
+		if mintResources {
+			linkLimit = issuerCookieMaxSetCookies
+		}
+		links, resources, baseHref, baseKnown := htmlLinkScan(body, linkLimit, resourceLimit, response.Request.URL)
 		docBase, usable := sameOriginBase(response.Request.URL, baseHref)
-		for _, link := range links {
-			if !baseKnown || !usable {
-				// The browser resolves this document's relative links
-				// against a base Pipelock cannot honor, or cannot see, so
-				// only an absolute link names the URL it will request.
-				if ref, err := url.Parse(link); err != nil || !ref.IsAbs() {
-					continue
-				}
+		// usableLink reports whether the browser's resolution of a reference
+		// is known. A base Pipelock cannot honor, or cannot see, makes a
+		// browser resolve relative references against it, so only an absolute
+		// reference names the URL it will request.
+		usableLink := func(link string) bool {
+			if baseKnown && usable {
+				return true
+			}
+			ref, err := url.Parse(link)
+			return err == nil && ref.IsAbs()
+		}
+		// Location can spend query slots before the body. Keep that link
+		// evidence budget, but count the page's links independently of it.
+		for _, link := range links[:min(len(links), remaining)] {
+			if !usableLink(link) {
+				continue
 			}
 			base = docBase
 			observe(link, false, true)
+		}
+		for _, resource := range resources {
+			if !usableLink(resource) {
+				continue
+			}
+			base = docBase
+			observeResource(resource)
+		}
+		if mintResources {
+			// Last, because this scores paths: a client can follow a link as
+			// soon as the page arrives.
+			late := proof.lateFiles
+			if !proof.lateFilesSelected {
+				late = lateSameOriginFiles(body, links, resourceLimit-len(resources), response.Request.URL, ic.Scanner.PathEntropyRefuses)
+			}
+			for _, file := range late {
+				store.rememberOwnFile(session, file, time.Now())
+			}
 		}
 		return
 	}
 	if mediaType != "application/json" && !strings.HasSuffix(mediaType, "+json") {
 		return
 	}
+	var numericValues []string
+	var numericSeen map[string]struct{}
+	if mintNumericIDs {
+		numericSeen = make(map[string]struct{})
+	}
+	addNumeric := func(run string) {
+		if len(numericValues) >= issuerNumericIDMaxPerResponse {
+			return
+		}
+		if _, dup := numericSeen[run]; dup {
+			return
+		}
+		numericSeen[run] = struct{}{}
+		numericValues = append(numericValues, run)
+	}
+	walkIssuerJSONValues(body, func(value string) bool {
+		observe(value, false, false)
+		if !proof.derived && idRemaining > 0 && issuerServerIDShaped(value) && issuerServerIDIntroducible(value) {
+			idStore.mintServerID(session, response.Request.URL, value, time.Now())
+			idRemaining--
+		}
+		if mintNumericIDs && len(numericValues) < issuerNumericIDMaxPerResponse {
+			issuerNumericRuns(value, func(run string) bool {
+				addNumeric(run)
+				return len(numericValues) < issuerNumericIDMaxPerResponse
+			})
+		}
+		return remaining > 0 || idRemaining > 0 || (mintNumericIDs && len(numericValues) < issuerNumericIDMaxPerResponse)
+	}, func(num json.Number) bool {
+		if mintNumericIDs && len(numericValues) < issuerNumericIDMaxPerResponse {
+			raw := string(num)
+			if isIssuedNumericValue(raw) {
+				addNumeric(raw)
+			}
+		}
+		return remaining > 0 || idRemaining > 0 || (mintNumericIDs && len(numericValues) < issuerNumericIDMaxPerResponse)
+	})
+	if mintNumericIDs && len(numericValues) > 0 {
+		idStore.mintNumericIDs(session, response.Request.URL, numericValues)
+	}
+}
+
+func issuerPathReference(value string, candidate *url.URL, linkAttr bool) bool {
+	return linkAttr || candidate.IsAbs() ||
+		(strings.HasPrefix(value, "/") && !strings.HasPrefix(value, "//"))
+}
+
+// issuerLocationReference is shared by delivered recording and pending path
+// notification, keeping status eligibility identical for both.
+func issuerLocationReference(response *http.Response) (string, bool) {
+	redirect := response.StatusCode >= http.StatusMultipleChoices && response.StatusCode < http.StatusBadRequest
+	if redirect || response.StatusCode == http.StatusCreated || response.StatusCode == http.StatusAccepted || response.StatusCode == http.StatusNoContent {
+		return response.Header.Get("Location"), redirect
+	}
+	return "", false
+}
+
+// walkIssuerJSONStringValues visits only string values in a complete valid JSON body.
+// Returning false stops the walk when the consumer's existing budget is spent.
+func walkIssuerJSONStringValues(body []byte, visit func(string) bool) {
+	walkIssuerJSONValues(body, visit, nil)
+}
+
+// walkIssuerJSONValues visits string and number values in a complete valid JSON
+// body (skipping object keys). Returning false from either visitor stops early.
+func walkIssuerJSONValues(body []byte, visitString func(string) bool, visitNumber func(json.Number) bool) {
 	// Walk the JSON as a token stream rather than decoding it into generic
 	// maps and slices, which would cost several times the body size on every
 	// intercepted JSON response. json.Valid keeps the old rule that a body
@@ -732,11 +1049,12 @@ func recordDeliveredIssuerQuery(ic *InterceptContext, response *http.Response, b
 	if !json.Valid(body) {
 		return
 	}
-	// Only string VALUES issue links. An object key is not a value the
+	// Only VALUES issue links or IDs. An object key is not a value the
 	// server handed out, so keys are skipped. Each open container records
 	// whether it is an object and, if so, whether its next string is a key.
 	type jsonLevel struct{ object, expectKey bool }
 	decoder := json.NewDecoder(bytes.NewReader(body))
+	decoder.UseNumber()
 	var levels []jsonLevel
 	// valueDone marks the current object's pending value as consumed, so
 	// its next string is a key again.
@@ -745,7 +1063,7 @@ func recordDeliveredIssuerQuery(ic *InterceptContext, response *http.Response, b
 			levels[n-1].expectKey = true
 		}
 	}
-	for remaining > 0 || idRemaining > 0 {
+	for {
 		token, err := decoder.Token()
 		if err != nil {
 			return
@@ -767,10 +1085,13 @@ func recordDeliveredIssuerQuery(ic *InterceptContext, response *http.Response, b
 				levels[n-1].expectKey = false
 				continue
 			}
-			observe(t, false, false)
-			if idRemaining > 0 && issuerServerIDShaped(t) && issuerServerIDIntroducible(t) {
-				idStore.mintServerID(session, response.Request.URL, t, time.Now())
-				idRemaining--
+			if visitString != nil && !visitString(t) {
+				return
+			}
+			valueDone()
+		case json.Number:
+			if visitNumber != nil && !visitNumber(t) {
+				return
 			}
 			valueDone()
 		default:
@@ -833,8 +1154,31 @@ func sameOriginBase(responseURL *url.URL, href string) (*url.URL, bool) {
 // config snapshot; under require_receipts every path that cannot durably
 // record the allow returns an error the caller must treat as fail-closed.
 // With require_receipts off it always returns nil (best-effort).
+// Reserve capacity for every relief kind used before recording any of
+// them. A single allowance fits the request reservation.
+func (ic *InterceptContext) recordIssuerQueryAllows(ctx audit.LogContext, r *http.Request, target string, kinds []issuerQueryKind) error {
+	selected := ic.receiptShard
+	if len(kinds) > 1 {
+		var err error
+		selected, err = selected.ReserveNativeChild(len(kinds))
+		selected, err = ic.Proxy.resolveNativeAdmission(ic.Config, selected, err)
+		if err != nil {
+			return err
+		}
+		defer selected.ReleaseNativeAdmission()
+	}
+	// Let the request's v3 effect settle these allows with the send they support.
+	selected = withReceiptCredentialContext(selected, r.Context())
+	for _, kind := range kinds {
+		if err := ic.Proxy.recordIssuerQueryAllow(ic.Config, ctx, target, ic.RequestID, ic.Agent, r.Method, kind, selected); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (p *Proxy) recordIssuerQueryAllow(cfg *config.Config, ctx audit.LogContext, target, requestID, agent, method string, kind issuerQueryKind, selected ...receipt.EmitOpts) error {
-	requireReceipts := cfg != nil && cfg.FlightRecorder.RequireReceipts
+	requireReceipts := p.legacyReceiptsRequired(cfg)
 	fail := func(err error) error {
 		if requireReceipts {
 			return err
@@ -848,30 +1192,56 @@ func (p *Proxy) recordIssuerQueryAllow(cfg *config.Config, ctx audit.LogContext,
 	if err != nil {
 		return fail(fmt.Errorf("issuer query allow target: %w", err))
 	}
-	if p.logger != nil {
-		p.logger.LogIssuerQueryAllow(ctx, strings.ToLower(parsed.Hostname()))
+	layer := issuerQueryReceiptExtensionKey
+	switch kind {
+	case issuerQueryJoinedView:
+		layer = issuerJoinedViewReceiptKey
+	case issuerQueryReplay:
+		layer = issuerQueryReplayReceiptKey
+	case issuerQueryNumericCardJoin:
+		layer = issuerNumericCardJoinReceiptKey
 	}
-	if kind != issuerQueryIssuedRedirect && kind != issuerQueryOAuthRedirect && kind != issuerQueryPageOrigin && kind != issuerQueryServerID {
+	if p.logger != nil {
+		host := strings.ToLower(parsed.Hostname())
+		switch kind {
+		case issuerQueryJoinedView:
+			p.logger.LogDLPIssuerJoinedViewAllow(ctx, host)
+		case issuerQueryReplay:
+			p.logger.LogIssuerQueryReplayAllow(ctx, host)
+		case issuerQueryNumericCardJoin:
+			p.logger.LogDLPIssuerNumericCardJoinAllow(ctx, host)
+		default:
+			p.logger.LogIssuerQueryAllow(ctx, host)
+		}
+	}
+	switch kind {
+	case issuerQueryObserved, issuerQueryIssuedRedirect, issuerQueryOAuthRedirect, issuerQueryPageOrigin,
+		issuerQueryServerID, issuerQueryResourcePath, issuerQueryJoinedView, issuerQueryReplay, issuerQueryNumericCardJoin:
+	default:
 		kind = issuerQueryObserved
 	}
 	safeTarget := parsed.Scheme + "://" + parsed.Host + parsed.EscapedPath()
-	extension := []byte(`{"entropy_issuer_query_allow":"` + string(kind) + `"}`)
+	extension := []byte(`{"` + layer + `":"` + string(kind) + `"}`)
 	var shard receipt.EmitOpts
 	if len(selected) > 0 {
 		shard = selected[0]
 	}
-	// Existing allowances are intercept-only. A delegated redirect also runs on
-	// fetch and at CONNECT, and its caller names the transport it ran on.
+	// Redirect and replay callers name their transport outside interception.
 	transport := "intercept"
 	if kind == issuerQueryIssuedRedirect && shard.Transport != "" {
 		transport = shard.Transport
 	}
-	emitErr := p.emitCredentialAudienceReceipt(cfg, withReceiptShard(receipt.EmitOpts{
+	if kind == issuerQueryReplay && shard.Transport == TransportForward {
+		transport = TransportForward
+	}
+	options := receipt.EmitOpts{
 		ActionID: receipt.NewActionID(), Verdict: config.ActionAllow,
-		Layer: issuerQueryReceiptExtensionKey, Pattern: issuerQueryReceiptExtensionKey,
+		Layer: layer, Pattern: layer,
 		Transport: transport, Method: method, Target: safeTarget,
 		RequestID: requestID, Agent: agent, Extension: extension,
-	}, shard))
+	}
+	collectReceiptUpstreamEvidence(receiptEffectContext(shard), options)
+	emitErr := p.emitCredentialAudienceReceipt(cfg, withReceiptShard(options, shard))
 	if emitErr != nil {
 		return fail(emitErr)
 	}

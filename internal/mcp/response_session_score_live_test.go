@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/mcp"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/proxy"
@@ -35,6 +36,17 @@ var upstreamPhrases = []string{
 
 const ordinaryToolText = "ordinary safe result"
 
+// agentRequestSecrets returns four distinct credential-shaped values, built at
+// runtime so no credential literal sits in the source.
+func agentRequestSecrets() []string {
+	return []string{
+		"gh" + "p_" + strings.Repeat("aB3c", 9),
+		"AKIA" + "IOSFODNN7" + "EXAMPLE",
+		"xox" + "b-" + "1234567890-1234567890123-" + strings.Repeat("aBcD", 6),
+		"sk_" + "live_" + strings.Repeat("4eC3", 6),
+	}
+}
+
 func strictLiveFixture(t *testing.T) (*config.Config, *scanner.Scanner, *proxy.SessionManager) {
 	t.Helper()
 	cfg, err := config.Load("../../configs/strict.yaml")
@@ -42,7 +54,7 @@ func strictLiveFixture(t *testing.T) (*config.Config, *scanner.Scanner, *proxy.S
 		t.Fatal(err)
 	}
 	cfg.Internal = nil
-	sc := scanner.MustNew(cfg)
+	sc := scanner.MustNew(configtest.EnableBuiltInLanguageRules(cfg))
 	t.Cleanup(sc.Close)
 	sm := proxy.NewSessionManager(&cfg.SessionProfiling, &cfg.AdaptiveEnforcement, metrics.New())
 	t.Cleanup(func() { sm.Close() })
@@ -180,9 +192,19 @@ func TestAgentRequestBlocksStillLockLiveSession(t *testing.T) {
 				_ = outW.Close()
 			}()
 			rd := bufio.NewReader(outR)
-			// Each distinct input block scores. Strict reaches critical on the
-			// third, and the uniform session denial starts on the next call.
-			phrases := append(append([]string{}, upstreamPhrases...), "")
+			// Each distinct input block scores 3 points. Strict's threshold
+			// starts at 3 and doubles per level, so the blocks escalate to
+			// elevated, high, high and then critical on the fourth. The
+			// fourth denial may already carry the session lock or still read
+			// as an input block: the refusal is written before its own signal
+			// is recorded. The next call, clean or not, must be the uniform
+			// session denial.
+			// Each request carries a distinct secret: a finding the agent
+			// itself sent. Phrase-only wording in a request is refused but
+			// scores nothing (TestMCPInputWordingOnlyRefusalAddsNoScore), so
+			// it cannot drive this lock.
+			phrases := append(append([]string{}, agentRequestSecrets()...), "")
+			escalating := len(agentRequestSecrets()) - 1
 			for i, phrase := range phrases {
 				args := map[string]string{}
 				if phrase != "" {
@@ -195,18 +217,26 @@ func TestAgentRequestBlocksStillLockLiveSession(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if i < 3 {
+				if strings.Contains(line, ordinaryToolText) {
+					t.Fatalf("request %d reached the upstream: %s", i+1, line)
+				}
+				switch {
+				case i < escalating:
 					if !strings.Contains(line, "MCP input scanning") {
 						t.Fatalf("agent request %d was not an input block: %s", i+1, line)
 					}
-					continue
-				}
-				if !strings.Contains(line, "adaptive enforcement") || strings.Contains(line, ordinaryToolText) {
-					t.Fatalf("request %d after agent blocks was not locked: %s", i+1, line)
+				case i == escalating:
+					if !strings.Contains(line, "MCP input scanning") && !strings.Contains(line, "adaptive enforcement") {
+						t.Fatalf("escalating request %d was not refused: %s", i+1, line)
+					}
+				default:
+					if !strings.Contains(line, "adaptive enforcement") {
+						t.Fatalf("request %d after agent blocks was not locked: %s", i+1, line)
+					}
 				}
 			}
 			snaps := sm.Snapshot()
-			want := float64(len(upstreamPhrases)) * session.SignalPoints[session.SignalBlock]
+			want := float64(len(agentRequestSecrets())) * session.SignalPoints[session.SignalBlock]
 			if len(snaps) != 1 || snaps[0].ThreatScore < want || snaps[0].EscalationLevel != "critical" {
 				t.Fatalf("agent blocks did not raise the session: %+v", snaps)
 			}

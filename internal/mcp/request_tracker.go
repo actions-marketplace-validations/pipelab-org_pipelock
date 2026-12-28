@@ -6,6 +6,7 @@ package mcp
 import (
 	"encoding/json"
 	"sync"
+	"sync/atomic"
 
 	"github.com/luckyPipewrench/pipelock/internal/mcp/jsonrpc"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
@@ -36,18 +37,39 @@ type RequestTracker struct {
 	// by HTTP response channels with an exact request set (including an empty
 	// set), while ordinary stdio/WS trackers retain JSON-RPC parse-error parity.
 	strict bool
+	// A late response to one of these IDs could belong to a different
+	// admitted call. Keep method correlation, but decline receipt attribution.
+	ambiguousIDs          map[string]struct{}
+	ambiguityLimitReached bool
 }
 
 // TrackedRequestOutcome carries the receipt metadata needed to emit a
 // post-response outcome for a previously admitted MCP request.
 type TrackedRequestOutcome struct {
 	Receipt receipt.EmitOpts
+	handle  *mcpOutcomeHandle
 	// Method is the JSON-RPC method of the matching request, used by
 	// response-side A2A routing (Agent Card vs field-aware body scan).
-	Method string
+	Method            string
+	firstToolListPage bool
+	ownsNativeLease   bool
+	warnedOnAck       bool // HTTP 202 already prompted a destination check
+	// pinned marks a v3 registration that must stay owned until its response
+	// correlates: capacity eviction refuses a newcomer instead of evicting it.
+	pinned           bool
+	readyToCorrelate *atomic.Bool // set at the commit boundary for held v3 sends
 }
 
+func (o TrackedRequestOutcome) releaseNativeLease() {
+	if o.ownsNativeLease {
+		o.Receipt.NativeLease.Release()
+	}
+}
+
+type requestRegistration struct{ _ byte }
+
 type trackedRequest struct {
+	registration            *requestRegistration
 	outcome                 TrackedRequestOutcome
 	rejectionOutcomeClaimed bool
 }
@@ -108,31 +130,99 @@ func (t *RequestTracker) TrackRequest(id json.RawMessage, method string) {
 // responses). If the pending set exceeds maxTrackedRequests, the oldest entry
 // is evicted.
 func (t *RequestTracker) TrackOutcome(id json.RawMessage, outcome TrackedRequestOutcome) {
+	t.trackOutcome(id, outcome)
+}
+
+func (t *RequestTracker) trackOutcome(id json.RawMessage, outcome TrackedRequestOutcome) *requestRegistration {
+	registration, _, _ := t.registerOutcome(id, outcome)
+	return registration
+}
+
+type unattributedOutcome struct {
+	outcome TrackedRequestOutcome
+	reason  string
+}
+
+func (t *RequestTracker) registerOutcome(id json.RawMessage, outcome TrackedRequestOutcome) (*requestRegistration, []unattributedOutcome, string) {
 	if t == nil {
-		return
+		return nil, nil, ""
 	}
 	key := canonicalID(id)
 	if key == "" {
-		return
+		return nil, nil, ""
 	}
 
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	if _, exists := t.pending[key]; exists {
-		return // already tracked
+	var unowned []unattributedOutcome
+	retire := func(o TrackedRequestOutcome, reason string) {
+		if o.handle != nil {
+			unowned = append(unowned, unattributedOutcome{outcome: o, reason: reason})
+		}
+	}
+	if prior, exists := t.pending[key]; exists {
+		if prior.outcome.ownsNativeLease || outcome.ownsNativeLease {
+			return nil, nil, ""
+		}
+		// A response to a duplicate outstanding ID has no unique owner.
+		if prior.outcome.handle != nil || outcome.handle != nil {
+			t.markAmbiguous(key)
+			retire(prior.outcome, "ambiguous_request_id")
+			retire(outcome, "ambiguous_request_id")
+			prior.outcome.Receipt = receipt.EmitOpts{}
+			prior.outcome.handle = nil
+			t.pending[key] = prior
+		}
+		return nil, unowned, ""
+	}
+
+	_, ambiguous := t.ambiguousIDs[key]
+	if outcome.ownsNativeLease && (ambiguous || t.ambiguityLimitReached) {
+		return nil, nil, ""
 	}
 
 	// Evict oldest if at capacity.
+	var evictedKey string
 	if len(t.pending) >= maxTrackedRequests {
 		oldest := t.order[0]
+		evicted := t.pending[oldest].outcome
+		_, remembered := t.ambiguousIDs[oldest]
+		if evicted.ownsNativeLease || evicted.pinned || (outcome.ownsNativeLease && !remembered && len(t.ambiguousIDs) >= maxTrackedRequests) {
+			return nil, nil, ""
+		}
+		t.markAmbiguous(oldest)
+		retire(evicted, "request_tracker_capacity")
 		delete(t.pending, oldest)
+		evictedKey = oldest
 		t.order = t.order[1:]
 	}
 
-	t.pending[key] = trackedRequest{outcome: outcome}
+	if _, ambiguous := t.ambiguousIDs[key]; ambiguous || t.ambiguityLimitReached {
+		retire(outcome, "ambiguous_request_id")
+		outcome.Receipt = receipt.EmitOpts{}
+		outcome.handle = nil
+	}
+	registration := new(requestRegistration)
+	t.pending[key] = trackedRequest{registration: registration, outcome: outcome}
 	t.order = append(t.order, key)
 	t.seeded = true
+	return registration, unowned, evictedKey
+}
+
+// markAmbiguous requires t.mu and bounds the ambiguity history.
+func (t *RequestTracker) markAmbiguous(key string) {
+	if _, known := t.ambiguousIDs[key]; known {
+		return
+	}
+	if len(t.ambiguousIDs) == maxTrackedRequests {
+		t.ambiguityLimitReached = true
+		return
+	}
+	if t.ambiguousIDs == nil {
+		t.ambiguousIDs = make(map[string]struct{})
+	}
+	t.ambiguousIDs[key] = struct{}{}
 }
 
 // Validate checks whether id was previously tracked, consuming it on
@@ -143,10 +233,24 @@ func (t *RequestTracker) Validate(id json.RawMessage) bool {
 	return ok
 }
 
-// claimRejectedOutcome reserves at most one rejection receipt per pending
-// request without consuming its correlation or changing trusted metadata.
-// The reservation is retained even if receipt emission fails.
-func (t *RequestTracker) claimRejectedOutcome(id json.RawMessage) (TrackedRequestOutcome, bool) {
+// tracksToolList recognizes an attributable malformed inventory reply without
+// consuming the request or assigning its receipt to an ambiguous response.
+func (t *RequestTracker) tracksToolList(id json.RawMessage, expected *requestRegistration) bool {
+	if t == nil || canonicalID(id) == "" {
+		return false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	r, ok := t.pending[canonicalID(id)]
+	return ok && r.outcome.Method == methodToolsList &&
+		(expected == nil || r.registration == expected) &&
+		(r.outcome.readyToCorrelate == nil || r.outcome.readyToCorrelate.Load())
+}
+
+// claimRejectedOutcome consumes a paired request when its attributable
+// response was denied. A legacy diagnostic retains the pending correlation
+// and can be written at most once.
+func (t *RequestTracker) claimRejectedOutcome(id json.RawMessage, expected *requestRegistration) (TrackedRequestOutcome, bool) {
 	if t == nil {
 		return TrackedRequestOutcome{}, false
 	}
@@ -157,12 +261,94 @@ func (t *RequestTracker) claimRejectedOutcome(id json.RawMessage) (TrackedReques
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	request, ok := t.pending[key]
-	if !ok || request.rejectionOutcomeClaimed || request.outcome.Receipt.ActionID == "" {
+	if !ok || request.outcome.readyToCorrelate != nil && !request.outcome.readyToCorrelate.Load() ||
+		expected != nil && request.registration != expected || request.rejectionOutcomeClaimed || request.outcome.Receipt.ActionID == "" {
 		return TrackedRequestOutcome{}, false
+	}
+	if request.outcome.handle != nil {
+		t.remove(key)
+		return request.outcome, true
 	}
 	request.rejectionOutcomeClaimed = true
 	t.pending[key] = request
+	// A legacy diagnostic borrows the receipt metadata. The pending request
+	// still owns the response reservation until its correlation is consumed.
+	request.outcome.ownsNativeLease = false
 	return request.outcome, true
+}
+
+// hasPendingID is for diagnostics only. A matching ID doesn't prove ownership.
+func (t *RequestTracker) hasPendingID(id json.RawMessage) bool {
+	if t == nil {
+		return false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	_, ok := t.pending[canonicalID(id)]
+	return ok
+}
+
+// hasPendingRegistration reports whether this send still owns its reply.
+func (t *RequestTracker) hasPendingRegistration(id json.RawMessage, registration *requestRegistration) bool {
+	if t == nil || registration == nil {
+		return false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	req, ok := t.pending[canonicalID(id)]
+	return ok && req.registration == registration &&
+		(req.outcome.readyToCorrelate == nil || req.outcome.readyToCorrelate.Load())
+}
+
+// markToolAcknowledged leaves a non-v3 request pending for normal correlation
+// and receipt settlement. Only its own shutdown warning is now redundant.
+func (t *RequestTracker) markToolAcknowledged(id json.RawMessage, registration *requestRegistration) bool {
+	if t == nil || registration == nil {
+		return false
+	}
+	key := canonicalID(id)
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	req, ok := t.pending[key]
+	if !ok || req.registration != registration || req.outcome.Method != methodToolsCall || req.outcome.warnedOnAck {
+		return false
+	}
+	req.outcome.warnedOnAck = true
+	t.pending[key] = req
+	return true
+}
+
+// takeOwnedOutcome transfers only the registration created for this intent.
+func (t *RequestTracker) takeOwnedOutcome(id json.RawMessage, registration *requestRegistration) (TrackedRequestOutcome, bool) {
+	if t == nil || registration == nil {
+		return TrackedRequestOutcome{}, false
+	}
+	key := canonicalID(id)
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	req, ok := t.pending[key]
+	if !ok || req.registration != registration {
+		return TrackedRequestOutcome{}, false
+	}
+	t.remove(key)
+	return req.outcome, true
+}
+
+// removeOwnedOutcome discards a registration before an upstream send.
+func (t *RequestTracker) removeOwnedOutcome(id json.RawMessage, registration *requestRegistration) {
+	if outcome, ok := t.takeOwnedOutcome(id, registration); ok {
+		outcome.releaseNativeLease()
+	}
+}
+
+// nativeAdmission finds the held response lease without consuming the request.
+func (t *RequestTracker) nativeAdmission(id json.RawMessage) receipt.EmitOpts {
+	if t == nil {
+		return receipt.EmitOpts{}
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.pending[canonicalID(id)].outcome.Receipt
 }
 
 // Consume checks whether id was previously tracked and returns the associated
@@ -181,19 +367,22 @@ func (t *RequestTracker) Consume(id json.RawMessage) (TrackedRequestOutcome, boo
 	defer t.mu.Unlock()
 
 	request, ok := t.pending[key]
-	if !ok {
+	if !ok || request.outcome.readyToCorrelate != nil && !request.outcome.readyToCorrelate.Load() {
 		return TrackedRequestOutcome{}, false
 	}
+	t.remove(key)
+	return request.outcome, true
+}
+
+// remove requires the tracker's lock.
+func (t *RequestTracker) remove(key string) {
 	delete(t.pending, key)
-	// Remove from order slice. Linear scan is acceptable because n
-	// is bounded by maxTrackedRequests (10,000) and MCP message rates are low.
 	for i, k := range t.order {
 		if k == key {
 			t.order = append(t.order[:i], t.order[i+1:]...)
 			break
 		}
 	}
-	return request.outcome, true
 }
 
 // Seeded reports whether at least one request ID has been tracked.

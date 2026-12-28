@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -25,6 +26,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
 	"github.com/luckyPipewrench/pipelock/internal/session"
+	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
 
 // capacityEvidence is the client response and refusal evidence for one
@@ -268,7 +270,7 @@ type capacitySink struct {
 func attachCapacityEvidence(t *testing.T, proxy *Proxy) capacitySink {
 	t.Helper()
 	logs := &bytes.Buffer{}
-	logger, err := audit.NewWithStream("json", "stdout", "", true, true, logs)
+	logger, err := audit.NewWithStream("json", "both", filepath.Join(t.TempDir(), "audit.jsonl"), true, true, logs)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -468,6 +470,8 @@ func driveConnectInterceptCapacity(t *testing.T) capacityEvidence {
 	cache, _, _, _, _, _ := testInterceptSetup(t)
 	proxy.certCachePtr.Store(cache)
 	sink := attachCapacityEvidence(t, proxy)
+	var activity ListenerActivity
+	activity.Start()
 	done := make(chan struct{})
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		defer close(done)
@@ -476,7 +480,7 @@ func driveConnectInterceptCapacity(t *testing.T) capacityEvidence {
 			full := NewSessionManager(&cfg.SessionProfiling, &cfg.AdaptiveEnforcement, proxy.metrics)
 			pinCapacitySession(t, full)
 			proxy.sessionMgrPtr.Store(full)
-		}}, r)
+		}}, r.WithContext(activity.WithContext(r.Context())))
 	}))
 	t.Cleanup(server.Close)
 	conn, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", strings.TrimPrefix(server.URL, "http://"))
@@ -503,8 +507,11 @@ func driveConnectInterceptCapacity(t *testing.T) capacityEvidence {
 	_ = conn.Close()
 	select {
 	case <-done:
-	case <-time.After(5 * time.Second):
+	case <-time.After(testwait.Deadline(5 * time.Second)):
 		t.Fatal("CONNECT handler did not finish")
+	}
+	if got := activity.Snapshot(); got.Tunnels != (DecisionCounts{Blocked: 1}) || got.LastDecision == nil || got.LastDecision.Verdict != config.ActionBlock {
+		t.Fatalf("post-handshake refusal: %+v last=%+v", got.Tunnels, got.LastDecision)
 	}
 	return sink.evidence(t, proxy, resp.StatusCode, resp.Header, string(body), calls.Load())
 }

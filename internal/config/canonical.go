@@ -5,6 +5,7 @@ package config
 
 import (
 	"encoding/json"
+	"slices"
 	"sort"
 	"strings"
 	"sync/atomic"
@@ -138,15 +139,19 @@ func (c *Config) policySemanticView() canonicalPolicyView {
 			p.KeywordWindow = &w
 		}
 	}
-	switch c.PromptInjectionMode() {
-	case ActionAllow:
-		enabled := false
-		view.PromptInjectionDetection = &PromptInjectionDetection{Enabled: &enabled}
-	case ActionWarn:
-		view.PromptInjectionDetection = &PromptInjectionDetection{Action: ActionWarn}
-	default:
-		view.PromptInjectionDetection = nil
-	}
+	// Whether the built-in rules run is part of the policy, and before they
+	// became optional an omitted section meant that they did. Spell out both
+	// values so neither one hashes like the old omitted section.
+	builtIn := c.BuiltInLanguageRulesRequested()
+	view.PromptInjectionDetection = &PromptInjectionDetection{Enabled: &builtIn, Action: c.OperatorLanguageMode()}
+	// Image admission, metadata removal and SVG defaults changed together.
+	// Hash their effective values so omission cannot retain the earlier policy's
+	// identity, and spelling out today's defaults produces the same hash.
+	stripImageMetadata := c.MediaPolicy.ShouldStripImageMetadata()
+	view.MediaPolicy.StripImageMetadata = &stripImageMetadata
+	deliverCheckedSVG := c.MediaPolicy.ShouldDeliverCheckedSVG()
+	view.MediaPolicy.DeliverCheckedSVG = &deliverCheckedSVG
+	view.MediaPolicy.AllowedImageTypes = sortedCopy(c.MediaPolicy.EffectiveAllowedImageTypes())
 
 	// Transport structs (FetchProxy, ForwardProxy, WebSocketProxy,
 	// ReverseProxy) stay in the canonical view because they carry
@@ -164,6 +169,14 @@ func (c *Config) policySemanticView() canonicalPolicyView {
 	// changes where bytes go, not what gets enforced. Zero them
 	// surgically below - keeping the surrounding enforcement fields
 	// (Monitoring, SNIVerification, timeouts, etc.) intact.
+	// connect_ports is a set: absent, empty and reordered lists are the
+	// same policy, so hash one canonical form.
+	view.ForwardProxy.ConnectPorts = nil
+	if len(c.ForwardProxy.ConnectPorts) > 0 {
+		view.ForwardProxy.ConnectPorts = slices.Clone(c.ForwardProxy.ConnectPorts)
+		slices.Sort(view.ForwardProxy.ConnectPorts)
+		view.ForwardProxy.ConnectPorts = slices.Compact(view.ForwardProxy.ConnectPorts)
+	}
 	view.MetricsListen = ""
 	view.FetchProxy.Listen = ""
 	view.ReverseProxy.Listen = ""
@@ -305,7 +318,11 @@ func (c *Config) policySemanticView() canonicalPolicyView {
 	// never change which destination receives a credential.
 	view.DLP.GitHubEnterpriseHosts = canonicalHostSet(view.DLP.GitHubEnterpriseHosts)
 	view.DLP.GitLabHosts = canonicalHostSet(view.DLP.GitLabHosts)
+	view.Taint.ExternalMCPServers = sortedCopy(view.Taint.ExternalMCPServers)
 	view.Taint.TrustedMCPServers = sortedCopy(view.Taint.TrustedMCPServers)
+	view.Taint.MCPHTTPEndpoints = canonicalMCPHTTPEndpointSet(view.Taint.MCPHTTPEndpoints)
+	view.Taint.MCPToolClasses = canonicalTaintMCPToolClasses(view.Taint.MCPToolClasses)
+	view.Taint.TrustOverrides = canonicalTaintTrustOverrides(view.Taint.TrustOverrides)
 	view.A2AScanning.TrustedAgentCardKeys = canonicalA2ATrustedCardKeys(view.A2AScanning.TrustedAgentCardKeys)
 	view.ResponseScanning.ExemptDomains = canonicalHostSet(view.ResponseScanning.ExemptDomains)
 	view.ResponseScanning.SizeExemptDomains = canonicalHostSet(view.ResponseScanning.SizeExemptDomains)
@@ -317,7 +334,9 @@ func (c *Config) policySemanticView() canonicalPolicyView {
 	view.FetchProxy.Monitoring.QueryEntropyParamExclusions = canonicalQueryEntropyParamExclusions(view.FetchProxy.Monitoring.QueryEntropyParamExclusions)
 	view.FetchProxy.Monitoring.OAuthAuthorizationEndpoints = canonicalOAuthAuthorizationEndpoints(view.FetchProxy.Monitoring.OAuthAuthorizationEndpoints)
 	view.FetchProxy.Monitoring.IssuedRedirectDelegations = canonicalIssuedRedirectDelegations(view.FetchProxy.Monitoring.IssuedRedirectDelegations)
-	view.FetchProxy.Monitoring.PathEntropyExclusions = canonicalPathEntropyExclusions(view.FetchProxy.Monitoring.PathEntropyExclusions)
+	view.FetchProxy.Monitoring.PathEntropyExclusions = slices.Compact(canonicalPathEntropyExclusions(
+		EffectivePathEntropyExclusions(view.FetchProxy.Monitoring.PathEntropyExclusions),
+	))
 	view.FetchProxy.Monitoring.Blocklist = canonicalHostSet(view.FetchProxy.Monitoring.Blocklist)
 	view.FetchProxy.Monitoring.SubdomainEntropyExclusions = canonicalHostSet(view.FetchProxy.Monitoring.SubdomainEntropyExclusions)
 	view.FetchProxy.Monitoring.QueryEntropyExclusions = canonicalHostSet(view.FetchProxy.Monitoring.QueryEntropyExclusions)
@@ -506,6 +525,10 @@ func canonicalMCPResponseServers(entries []MCPResponseServerTrust) []MCPResponse
 		return nil
 	}
 	out := append([]MCPResponseServerTrust(nil), entries...)
+	for i := range out {
+		// Retired no-op: accepted for older configs, has no effect on enforcement.
+		out[i].PartialNetworkResults = false
+	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].Server == out[j].Server {
 			return out[i].Trust < out[j].Trust
@@ -516,8 +539,8 @@ func canonicalMCPResponseServers(entries []MCPResponseServerTrust) []MCPResponse
 }
 
 // canonicalPathEntropyExclusions keeps only the fields that change DETECTION
-// and drops the governance metadata. Scheme, host and path prefix decide
-// whether the path gate runs, so they belong in the policy hash a receipt
+// and drops the governance metadata. Scheme, host, path prefix and slot scope
+// decide what the path gate scores, so they belong in the policy hash a receipt
 // carries. Expiry ends enforcement and belongs in identity. Reason and owner are
 // governance metadata and do not change the effective policy.
 func canonicalPathEntropyExclusions(entries []PathEntropyExclusion) []PathEntropyExclusion {
@@ -531,10 +554,13 @@ func canonicalPathEntropyExclusions(entries []PathEntropyExclusion) []PathEntrop
 			scheme = QueryEntropyParamDefaultScheme
 		}
 		out[i] = PathEntropyExclusion{
-			Scheme:     strings.ToLower(scheme),
-			Host:       strings.TrimSuffix(strings.ToLower(entry.Host), "."),
-			PathPrefix: entry.PathPrefix,
-			Expires:    entry.Expires,
+			Scheme:         strings.ToLower(scheme),
+			Host:           strings.TrimSuffix(strings.ToLower(entry.Host), "."),
+			PathPrefix:     entry.PathPrefix,
+			GoogleEditorID: entry.GoogleEditorID,
+			GraphDriveID:   entry.GraphDriveID,
+			GraphItemID:    entry.GraphItemID,
+			Expires:        entry.Expires,
 		}
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -547,6 +573,15 @@ func canonicalPathEntropyExclusions(entries []PathEntropyExclusion) []PathEntrop
 		}
 		if a.PathPrefix != b.PathPrefix {
 			return a.PathPrefix < b.PathPrefix
+		}
+		if a.GoogleEditorID != b.GoogleEditorID {
+			return !a.GoogleEditorID
+		}
+		if a.GraphDriveID != b.GraphDriveID {
+			return !a.GraphDriveID
+		}
+		if a.GraphItemID != b.GraphItemID {
+			return !a.GraphItemID
 		}
 		return a.Expires < b.Expires
 	})
@@ -623,6 +658,33 @@ func canonicalRedactionProviders(enabled bool, providers map[string]redact.Provi
 		out[name] = cpy
 	}
 	return out
+}
+
+// canonicalTaintTrustOverrides sorts form values on a private copy because
+// their order has no effect on matching. JSON marshaling orders the map keys.
+func canonicalTaintMCPToolClasses(classes map[string]string) map[string]string {
+	if len(classes) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(classes))
+	for tool, class := range classes {
+		out[tool] = strings.ToLower(strings.TrimSpace(class))
+	}
+	return out
+}
+
+func canonicalTaintTrustOverrides(overrides []TaintTrustOverride) []TaintTrustOverride {
+	if !slices.ContainsFunc(overrides, func(o TaintTrustOverride) bool { return len(o.FormFields) > 0 }) {
+		return overrides
+	}
+	canonical := slices.Clone(overrides)
+	for i, override := range overrides {
+		canonical[i].FormFields = cloneTaintOverrideFields(override.FormFields)
+		for _, values := range canonical[i].FormFields {
+			slices.Sort(values)
+		}
+	}
+	return canonical
 }
 
 // sortedCopy returns a sorted copy of s. Nil in, nil out so that an

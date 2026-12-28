@@ -5,12 +5,17 @@ package config
 
 import (
 	"fmt"
+	"maps"
 	"net"
 	"reflect"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
+
+	"github.com/luckyPipewrench/pipelock/internal/mcp/actionclass"
+	"github.com/luckyPipewrench/pipelock/internal/normalize"
 )
 
 // ReloadWarning describes a potential security downgrade from a config reload.
@@ -47,12 +52,28 @@ func defaultMCPResponseTrust(trust string, existed bool) string {
 	return trust
 }
 
+// languageModeWeakened reports a move from block to warn or off, or from warn
+// to off.
+func languageModeWeakened(old, updated string) bool {
+	return old == ActionBlock && updated != ActionBlock || old == ActionWarn && updated == ActionAllow
+}
+
 // ValidateReload compares old and new configs and returns warnings for
 // potential security downgrades. Warnings don't block the reload.
 func ValidateReload(old, updated *Config) []ReloadWarning {
 	var warnings []ReloadWarning
-	if (old.PromptInjectionMode() == ActionBlock && updated.PromptInjectionMode() != ActionBlock) || (old.PromptInjectionMode() == ActionWarn && updated.PromptInjectionMode() == ActionAllow) {
-		warnings = append(warnings, ReloadWarning{Field: "prompt_injection_detection", Message: updated.PromptInjectionNotice()})
+	if old.EgressProxy != updated.EgressProxy {
+		warnings = append(warnings, advisoryReloadWarning("egress_proxy", "egress_proxy changes require restart"))
+	}
+	if old.DLP.CardBareAction != ActionWarn && updated.DLP.CardBareAction == ActionWarn {
+		warnings = append(warnings, ReloadWarning{Field: "dlp.card_bare_action", Message: "possible card numbers (uncorroborated bare digit runs that pass the card checksum) in non-URL text changed from block to warn"})
+	}
+	if languageModeWeakened(old.BuiltInLanguageMode(), updated.BuiltInLanguageMode()) || languageModeWeakened(old.OperatorLanguageMode(), updated.OperatorLanguageMode()) {
+		message := updated.PromptInjectionNotice()
+		if !updated.BuiltInLanguageRulesRequested() && updated.OperatorLanguageMode() != ActionAllow {
+			message = "this config turns the built-in prompt-injection wording rules off"
+		}
+		warnings = append(warnings, ReloadWarning{Field: "prompt_injection_detection", Message: message})
 	}
 
 	// Mode downgrade: strict → balanced → audit
@@ -89,10 +110,19 @@ func ValidateReload(old, updated *Config) []ReloadWarning {
 	if removed := removedOrWeakenedDLPPatterns(old.DLP.Patterns, updated.DLP.Patterns); len(removed) > 0 {
 		warnings = append(warnings, ReloadWarning{
 			Field:   "dlp.patterns",
-			Message: "DLP patterns removed or regex/validator changed on reload: " + strings.Join(removed, ", "),
+			Message: "DLP patterns removed or coverage reduced on reload: " + strings.Join(removed, ", "),
+		})
+	}
+	// Domain exemptions are operator policy. Keep them separate from the
+	// pattern inventory warning, which can be waived during bundle loss.
+	if expanded := expandedDLPExemptions(old.DLP, updated.DLP); len(expanded) > 0 {
+		warnings = append(warnings, ReloadWarning{
+			Field:   "dlp.patterns.exempt_domains",
+			Message: "DLP exemptions expanded on reload: " + strings.Join(expanded, ", "),
 		})
 	}
 	warnings = append(warnings, agentDLPReloadWarnings(old, updated)...)
+	warnings = append(warnings, rateLimitReloadWarnings(old, updated)...)
 	if removed := removedOrWeakenedResponsePatterns(old.ResponseScanning.Patterns, updated.ResponseScanning.Patterns); len(removed) > 0 {
 		warnings = append(warnings, ReloadWarning{
 			Field:   "response_scanning.patterns",
@@ -136,12 +166,13 @@ func ValidateReload(old, updated *Config) []ReloadWarning {
 			Message: "response scanning disabled",
 		})
 	}
-	oldMCPTrust := make(map[string]string, len(old.ResponseScanning.MCPServers))
+	oldMCPTrust := make(map[string]MCPResponseServerTrust, len(old.ResponseScanning.MCPServers))
 	for _, entry := range old.ResponseScanning.MCPServers {
-		oldMCPTrust[entry.Server] = entry.Trust
+		oldMCPTrust[entry.Server] = entry
 	}
 	for _, entry := range updated.ResponseScanning.MCPServers {
-		oldTrust, existed := oldMCPTrust[entry.Server]
+		prior, existed := oldMCPTrust[entry.Server]
+		oldTrust := prior.Trust
 		if entry.Trust == ResponseTrustReasoning && (!existed || oldTrust != ResponseTrustReasoning) {
 			warnings = append(warnings, ReloadWarning{
 				Field:   "response_scanning.mcp_servers",
@@ -304,6 +335,12 @@ func ValidateReload(old, updated *Config) []ReloadWarning {
 			Message: fmt.Sprintf("taint policy downgraded from %s to %s", old.Taint.Policy, updated.Taint.Policy),
 		})
 	}
+	if added := countAddedMCPHTTPEndpoints(old.Taint.MCPHTTPEndpoints, updated.Taint.MCPHTTPEndpoints); added > 0 {
+		warnings = append(warnings, ReloadWarning{
+			Field:   "taint.mcp_http_endpoints",
+			Message: fmt.Sprintf("added %d taint MCP HTTP endpoint(s). When taint is enabled, POST JSON-RPC requests to them use MCP method and tool taint classification", added),
+		})
+	}
 	if old.Taint.Enabled && updated.Taint.Enabled {
 		if added := passthroughDomainsAdded(old.Taint.AllowlistedDomains, updated.Taint.AllowlistedDomains); len(added) > 0 {
 			warnings = append(warnings, ReloadWarning{
@@ -316,6 +353,9 @@ func ValidateReload(old, updated *Config) []ReloadWarning {
 				Field:   "taint.trusted_mcp_servers",
 				Message: fmt.Sprintf("taint-trusted MCP servers added: %s — clean responses from these servers no longer contaminate the session", strings.Join(added, ", ")),
 			})
+		}
+		if removed := exactStringsAdded(updated.Taint.ExternalMCPServers, old.Taint.ExternalMCPServers); len(removed) > 0 {
+			warnings = append(warnings, ReloadWarning{Field: "taint.external_mcp_servers", Message: fmt.Sprintf("external MCP servers removed: %s — responses from these servers no longer count as external content", strings.Join(removed, ", "))})
 		}
 		if removed := removedPatterns(old.Taint.ProtectedPaths, updated.Taint.ProtectedPaths); len(removed) > 0 {
 			warnings = append(warnings, ReloadWarning{
@@ -334,6 +374,19 @@ func ValidateReload(old, updated *Config) []ReloadWarning {
 				Field:   "taint.trust_overrides",
 				Message: fmt.Sprintf("taint trust overrides added: %s", strings.Join(added, ", ")),
 			})
+		}
+		downgraded, advisory := taintMCPToolClassesReloadChanges(old.Taint.MCPToolClasses, updated.Taint.MCPToolClasses)
+		if len(downgraded) > 0 {
+			warnings = append(warnings, ReloadWarning{
+				Field:   "taint.mcp_tool_classes",
+				Message: fmt.Sprintf("taint MCP tool classes weakened or removed: %s", strings.Join(downgraded, ", ")),
+			})
+		}
+		if len(advisory) > 0 {
+			warnings = append(warnings, advisoryReloadWarning(
+				"taint.mcp_tool_classes",
+				fmt.Sprintf("taint MCP tool classes write pin changed: %s", strings.Join(advisory, ", ")),
+			))
 		}
 	}
 
@@ -370,6 +423,11 @@ func ValidateReload(old, updated *Config) []ReloadWarning {
 			Field:   "a2a_scanning.detect_card_drift",
 			Message: "A2A Agent Card drift detection disabled",
 		})
+	}
+	// Only compare explicit selections here. The runtime resolves an omitted
+	// flight_recorder.receipt_format against the live evidence directory.
+	if prior, next := old.FlightRecorder.ReceiptFormat, updated.FlightRecorder.ReceiptFormat; prior != "" && next != "" && prior != next {
+		warnings = append(warnings, advisoryReloadWarning("flight_recorder.receipt_format", "Changing receipt format requires a restart"))
 	}
 	// Turning off fail-closed receipt enforcement is a security downgrade and
 	// belongs with the other "required" contracts. reloadDowngradeRejectReason
@@ -432,6 +490,16 @@ func ValidateReload(old, updated *Config) []ReloadWarning {
 				Message: fmt.Sprintf("passthrough domains added: %s — these CONNECT tunnels now bypass body scanning", strings.Join(added, ", ")),
 			})
 		}
+	}
+
+	// CONNECT port allowlist widened: a port added, or the list cleared so
+	// every port is admitted. Set semantics, so reordering is silent and a
+	// mixed add-and-remove still warns for the port it adds.
+	if widened := connectPortsWidened(old.ForwardProxy.ConnectPorts, updated.ForwardProxy.ConnectPorts); widened != "" {
+		warnings = append(warnings, ReloadWarning{
+			Field:   "forward_proxy.connect_ports",
+			Message: widened,
+		})
 	}
 
 	// Blocklist entries removed. The exclusion lists below reduce coverage by
@@ -752,7 +820,7 @@ func ValidateReload(old, updated *Config) []ReloadWarning {
 		} else if old.DLP.SecretsFile != "" {
 			warnings = append(warnings, ReloadWarning{
 				Field: "dlp.secrets_file",
-				Message: fmt.Sprintf("secrets_file changed from %q to %q — secrets will be reloaded",
+				Message: fmt.Sprintf("secrets_file changed from %q to %q — request scanner reloads secrets",
 					old.DLP.SecretsFile, updated.DLP.SecretsFile),
 			})
 		}
@@ -842,6 +910,12 @@ func ValidateReload(old, updated *Config) []ReloadWarning {
 			Message: "media_policy.strip_image_metadata disabled — image metadata no longer removed",
 		})
 	}
+	if !old.MediaPolicy.ShouldDeliverCheckedSVG() && updated.MediaPolicy.ShouldDeliverCheckedSVG() {
+		warnings = append(warnings, ReloadWarning{
+			Field:   "media_policy.deliver_checked_svg",
+			Message: "media_policy.deliver_checked_svg enabled — SVG images that pass the SVG check are now delivered without Browser Shield",
+		})
+	}
 	if old.MediaPolicy.ShouldLogExposure() && !updated.MediaPolicy.ShouldLogExposure() {
 		warnings = append(warnings, ReloadWarning{
 			Field:   "media_policy.log_media_exposure",
@@ -859,7 +933,7 @@ func ValidateReload(old, updated *Config) []ReloadWarning {
 	// Allowed image types widened: warn when any effective entry is newly
 	// admitted. Compare on the EFFECTIVE list so reloading from an
 	// explicit narrow list like ["image/png"] back to "" (which falls
-	// through to DefaultAllowedImageTypes, i.e., {png, jpeg}) still
+	// through to DefaultAllowedImageTypes, a wider list) still
 	// counts as a widening. The previous guard was a raw-list length
 	// check that missed the "clear to defaults" transition.
 	oldEffective := old.MediaPolicy.EffectiveAllowedImageTypes()
@@ -991,11 +1065,7 @@ func contentEntropyReloadConsumed(c *Config) bool {
 // reason on reload does not read as a policy downgrade, which matches how the
 // canonical policy hash treats the same fields.
 func pathEntropyExclusionTuple(entry PathEntropyExclusion) string {
-	return pathEntropyExclusionIdentity(entry) + scannerExceptionExpiryIdentity(entry.Expires)
-}
-
-func pathEntropyExclusionIdentity(entry PathEntropyExclusion) string {
-	return entry.Scheme + "://" + entry.Host + entry.PathPrefix
+	return entry.RouteScope() + scannerExceptionExpiryIdentity(entry.Expires)
 }
 
 func scannerExceptionExpiryWidened(previous, updated string) bool {
@@ -1005,12 +1075,17 @@ func scannerExceptionExpiryWidened(previous, updated string) bool {
 func pathEntropyExclusionsAdded(old, updated []PathEntropyExclusion) []string {
 	oldSet := make(map[string]string, len(old))
 	for _, entry := range canonicalPathEntropyExclusions(old) {
-		oldSet[pathEntropyExclusionIdentity(entry)] = entry.Expires
+		oldSet[entry.RouteScope()] = entry.Expires
 	}
 	var added []string
 	for _, entry := range canonicalPathEntropyExclusions(updated) {
+		// A nonempty list already includes the shipped ID slots. Declaring
+		// one explicitly cannot add or extend that exclusion.
+		if (entry.GoogleEditorID || entry.GraphDriveID || entry.GraphItemID) && len(old) > 0 {
+			continue
+		}
 		tuple := pathEntropyExclusionTuple(entry)
-		if previous, ok := oldSet[pathEntropyExclusionIdentity(entry)]; !ok || scannerExceptionExpiryWidened(previous, entry.Expires) {
+		if previous, ok := oldSet[entry.RouteScope()]; !ok || scannerExceptionExpiryWidened(previous, entry.Expires) {
 			added = append(added, tuple)
 		}
 	}
@@ -1021,12 +1096,15 @@ func pathEntropyExclusionsAdded(old, updated []PathEntropyExclusion) []string {
 func pathEntropyExclusionsRemoved(old, updated []PathEntropyExclusion) []string {
 	newSet := make(map[string]struct{}, len(updated))
 	for _, entry := range canonicalPathEntropyExclusions(updated) {
-		newSet[pathEntropyExclusionIdentity(entry)] = struct{}{}
+		newSet[entry.RouteScope()] = struct{}{}
 	}
 	var removed []string
 	for _, entry := range canonicalPathEntropyExclusions(old) {
+		if (entry.GoogleEditorID || entry.GraphDriveID || entry.GraphItemID) && len(updated) > 0 {
+			continue
+		}
 		tuple := pathEntropyExclusionTuple(entry)
-		if _, ok := newSet[pathEntropyExclusionIdentity(entry)]; !ok {
+		if _, ok := newSet[entry.RouteScope()]; !ok {
 			removed = append(removed, tuple)
 		}
 	}
@@ -1085,7 +1163,7 @@ func appendActionDowngradeWarnings(warnings *[]ReloadWarning, old, updated *Conf
 	appendActionDowngradeWarning(warnings, "request_policy.on_opaque_operation", old.RequestPolicy.OnOpaqueOperation, updated.RequestPolicy.OnOpaqueOperation)
 	appendActionDowngradeWarning(warnings, "request_policy.on_undecodable_encoding", old.RequestPolicy.OnUndecodableEncoding, updated.RequestPolicy.OnUndecodableEncoding)
 	if old.ResponseScanning.Enabled && updated.ResponseScanning.Enabled {
-		appendActionDowngradeWarning(warnings, "response_scanning.action", old.ResponseScanning.Action, updated.ResponseScanning.Action)
+		appendLegacyAskNormalizedActionDowngradeWarning(warnings, "response_scanning.action", old.ResponseScanning.Action, updated.ResponseScanning.Action)
 	}
 	if old.ResponseScanning.SSEStreaming.Enabled && updated.ResponseScanning.SSEStreaming.Enabled {
 		appendActionDowngradeWarning(warnings, "response_scanning.sse_streaming.action", old.ResponseScanning.SSEStreaming.Action, updated.ResponseScanning.SSEStreaming.Action)
@@ -1226,6 +1304,26 @@ func appendActionDowngradeWarning(warnings *[]ReloadWarning, field, oldAction, n
 	})
 }
 
+// NormalizeLegacyAskAction maps retired traffic "ask" to its effective
+// deterministic runtime action ("block") for reload-downgrade comparisons on
+// response_scanning.action and behavioral_baseline.deviation_action.
+func NormalizeLegacyAskAction(action string) string {
+	if strings.TrimSpace(action) == ActionAsk {
+		return ActionBlock
+	}
+	return action
+}
+
+func appendLegacyAskNormalizedActionDowngradeWarning(warnings *[]ReloadWarning, field, oldAction, newAction string) {
+	if !actionDowngraded(NormalizeLegacyAskAction(oldAction), NormalizeLegacyAskAction(newAction)) {
+		return
+	}
+	*warnings = append(*warnings, ReloadWarning{
+		Field:   field,
+		Message: fmt.Sprintf("action downgraded from %s to %s", oldAction, newAction),
+	})
+}
+
 func appendToolPolicyRuleActionDowngrades(warnings *[]ReloadWarning, oldPolicy, updatedPolicy MCPToolPolicy) {
 	oldByName := make(map[string]ToolPolicyRule, len(oldPolicy.Rules))
 	for _, rule := range oldPolicy.Rules {
@@ -1302,8 +1400,8 @@ func ActionDowngraded(oldAction, newAction string) bool {
 
 // reloadActionStrength ranks terminal enforcement outcomes for reload-downgrade
 // detection. Block is strongest because it denies the risky operation outright.
-// Defer and ask both stop automatic forwarding, but defer is stronger because it
-// requires a resolver policy path while ask is direct HITL. Redirect contains the
+// Defer and legacy ask both stop automatic forwarding; defer uses an explicit
+// resolver policy path while legacy ask fails closed deterministically. Redirect contains the
 // action by replacing the destination/tool, strip mutates and forwards sanitized
 // content, warn observes only, and allow/forward are weakest because they proceed.
 func reloadActionStrength(action string) (int, bool) {
@@ -1528,6 +1626,105 @@ func boolPtrEqual(a, b *bool) bool {
 	return *a == *b
 }
 
+// DetectorInputChanges lists the reloadable fields that a scanner built at
+// startup keeps until restart. Callers report them as restart notices, not as
+// reload warnings, so strict mode does not refuse an otherwise valid reload.
+// The comparison follows the text detector: destination exemptions are
+// ignored, canary env bindings and disabled token lists are ignored, and
+// canary values are compared after the same normalization the matcher uses.
+func DetectorInputChanges(old, updated *Config) []string {
+	if old == nil || updated == nil {
+		return nil
+	}
+	var fields []string
+	if !reflect.DeepEqual(detectorPatterns(old.DLP.Patterns), detectorPatterns(updated.DLP.Patterns)) {
+		fields = append(fields, "dlp.patterns")
+	}
+	if old.DLP.ScanEnv != updated.DLP.ScanEnv {
+		fields = append(fields, "dlp.scan_env")
+	}
+	if old.DLP.SecretsFile != updated.DLP.SecretsFile {
+		fields = append(fields, "dlp.secrets_file")
+	}
+	if knownSecretsLoaded(old) || knownSecretsLoaded(updated) {
+		if effectiveMinSecretLength(old.DLP.MinEnvSecretLength) != effectiveMinSecretLength(updated.DLP.MinEnvSecretLength) {
+			fields = append(fields, "dlp.min_env_secret_length")
+		}
+	}
+	if !slices.Equal(canaryDetectorView(old.CanaryTokens), canaryDetectorView(updated.CanaryTokens)) {
+		fields = append(fields, "canary_tokens")
+	}
+	if !seedDetectorEqual(old.SeedPhraseDetection, updated.SeedPhraseDetection) {
+		fields = append(fields, "seed_phrase_detection")
+	}
+	return fields
+}
+
+// canaryDetectorView is the ordered name and normalized value list the text
+// detector compiles. Disabled canaries and values that normalize away compile
+// to nothing. Env bindings are not match input.
+func canaryDetectorView(cfg CanaryTokens) []string {
+	if !cfg.Enabled {
+		return nil
+	}
+	var out []string
+	for _, token := range cfg.Tokens {
+		value := strings.ToLower(normalize.ForDLP(token.Value))
+		if value == "" {
+			continue
+		}
+		out = append(out, token.Name+"\x00"+value)
+	}
+	return out
+}
+
+// seedDetectorEqual matches scanner seed setup: a nil flag is enabled, and
+// min-words and checksum settings do not change a disabled detector.
+func seedDetectorEqual(a, b SeedPhraseDetection) bool {
+	if seedDetectorOn(a.Enabled) != seedDetectorOn(b.Enabled) {
+		return false
+	}
+	if !seedDetectorOn(a.Enabled) {
+		return true
+	}
+	return seedDetectorOn(a.VerifyChecksum) == seedDetectorOn(b.VerifyChecksum) &&
+		seedDetectorMinWords(a.MinWords) == seedDetectorMinWords(b.MinWords)
+}
+
+// knownSecretsLoaded reports whether the scanner builds env or file secret
+// sets, the only inputs the minimum secret length filters.
+func knownSecretsLoaded(c *Config) bool {
+	return c.DLP.ScanEnv || c.DLP.SecretsFile != ""
+}
+
+// effectiveMinSecretLength matches the scanner: zero or negative means 16.
+func effectiveMinSecretLength(n int) int {
+	if n <= 0 {
+		return 16
+	}
+	return n
+}
+
+func seedDetectorOn(v *bool) bool { return v == nil || *v }
+
+func seedDetectorMinWords(n int) int {
+	if n == 0 {
+		return 12
+	}
+	return n
+}
+
+// detectorPatterns drops exempt_domains, which only apply to requests with a
+// destination host and so never change what a text-only detector matches.
+func detectorPatterns(patterns []DLPPattern) []DLPPattern {
+	out := make([]DLPPattern, len(patterns))
+	for i, p := range patterns {
+		p.ExemptDomains = nil
+		out[i] = p
+	}
+	return out
+}
+
 // dlpPatternsChanged returns true if the DLP pattern set differs in ways that
 // affect the Sentry scrubber (count, name, or regex content). exempt_domains
 // changes are intentionally excluded - the scrubber compiles regexes only and
@@ -1672,26 +1869,177 @@ func exactStringsAdded(old, updated []string) []string {
 	return added
 }
 
-func taintOverridesAdded(old, updated []TaintTrustOverride) []string {
-	oldExpiry := make(map[string]time.Time, len(old))
-	for _, override := range old {
-		key := taintOverrideReloadKey(override)
-		if expiry, exists := oldExpiry[key]; !exists || override.ExpiresAt.After(expiry) {
-			oldExpiry[key] = override.ExpiresAt
+func taintMCPToolClassesReloadChanges(old, updated map[string]string) (downgraded, advisory []string) {
+	rank := map[string]int{
+		"read":    1,
+		"write":   2,
+		"publish": 3,
+		"exec":    4,
+		"persist": 4,
+	}
+	for tool, oldRaw := range old {
+		oldClass := strings.ToLower(strings.TrimSpace(oldRaw))
+		newRaw, exists := updated[tool]
+		if !exists {
+			if rank[oldClass] >= rank["publish"] {
+				downgraded = append(downgraded, fmt.Sprintf("%s (removed %s)", tool, oldClass))
+			} else if oldClass == "write" {
+				// Removing a write pin is advisory only when the effective
+				// fallback is established to remain at least write. Check any
+				// remaining operation declaration first because runtime lookup
+				// honors it before built-in name classification.
+				var fallbackAtLeastWrite bool
+				if operation, ok := normalize.MCPToolNameAlias(tool); ok && operation != tool {
+					if newOpRaw, hasOp := updated[operation]; hasOp {
+						newOpClass := strings.ToLower(strings.TrimSpace(newOpRaw))
+						fallbackAtLeastWrite = rank[newOpClass] >= rank["write"]
+					} else {
+						fallbackAtLeastWrite = actionclass.FallbackAtLeastWrite(tool)
+					}
+				} else {
+					fallbackAtLeastWrite = actionclass.FallbackAtLeastWrite(tool)
+				}
+				if fallbackAtLeastWrite {
+					advisory = append(advisory, fmt.Sprintf("%s (removed write)", tool))
+				} else {
+					downgraded = append(downgraded, fmt.Sprintf("%s (removed write)", tool))
+				}
+			}
+			continue
+		}
+		newClass := strings.ToLower(strings.TrimSpace(newRaw))
+		if rank[newClass] < rank[oldClass] {
+			downgraded = append(downgraded, fmt.Sprintf("%s (%s->%s)", tool, oldClass, newClass))
 		}
 	}
+	for tool, newRaw := range updated {
+		if _, existed := old[tool]; existed {
+			continue
+		}
+		newClass := strings.ToLower(strings.TrimSpace(newRaw))
+		// A new exact declaration takes precedence over the prior operation pin.
+		if operation, ok := normalize.MCPToolNameAlias(tool); ok && operation != tool {
+			if oldOpRaw, hadOp := old[operation]; hadOp {
+				oldClass := strings.ToLower(strings.TrimSpace(oldOpRaw))
+				if rank[newClass] < rank[oldClass] {
+					downgraded = append(downgraded, fmt.Sprintf("%s (%s->%s)", tool, oldClass, newClass))
+				}
+				continue
+			}
+		}
+		switch newClass {
+		case "read":
+			downgraded = append(downgraded, fmt.Sprintf("%s (added read)", tool))
+		case "write":
+			// Adding a write pin weakens any tool whose built-in name
+			// classification can reach publish (e.g. add_comment or
+			// pull_request_review_write on local stdio). Keep advisory
+			// treatment only when built-in publish evidence is absent.
+			if actionclass.HasPublishNameEvidence(tool) {
+				downgraded = append(downgraded, fmt.Sprintf("%s (added write)", tool))
+			} else {
+				advisory = append(advisory, fmt.Sprintf("%s (added write)", tool))
+			}
+		}
+	}
+	sort.Strings(downgraded)
+	sort.Strings(advisory)
+	return downgraded, advisory
+}
+
+func taintOverridesAdded(old, updated []TaintTrustOverride) []string {
 	var added []string
-	for _, override := range updated {
-		key := taintOverrideReloadKey(override)
-		oldExpiresAt, exists := oldExpiry[key]
-		switch {
-		case !exists:
+	for _, next := range updated {
+		covered := false
+		sameIdentityExtended := false
+		for _, prev := range old {
+			if !taintOverrideScopeAndFiltersCovered(next, prev) {
+				continue
+			}
+			if !taintOverrideBodyConstraintsCovered(next, prev) {
+				continue
+			}
+			if !next.ExpiresAt.After(prev.ExpiresAt) {
+				covered = true
+				break
+			}
+			sameIdentityExtended = true
+		}
+		if covered {
+			continue
+		}
+		key := taintOverrideReloadKey(next)
+		if sameIdentityExtended && !next.ExpiresAt.IsZero() {
+			added = append(added, fmt.Sprintf("%s expires_at=%s", key, next.ExpiresAt.UTC().Format(time.RFC3339)))
+		} else {
 			added = append(added, key)
-		case override.ExpiresAt.After(oldExpiresAt):
-			added = append(added, fmt.Sprintf("%s expires_at=%s", key, override.ExpiresAt.UTC().Format(time.RFC3339)))
 		}
 	}
 	return added
+}
+
+func taintOverrideScopeAndFiltersCovered(next, prev TaintTrustOverride) bool {
+	// Ordinary patterns and hostile literal references use different matching
+	// rules, so neither mode proves coverage for the other on reload.
+	if next.AfterHostile != prev.AfterHostile {
+		return false
+	}
+	if next.Scope != prev.Scope {
+		return false
+	}
+	// The HTTP matcher applies source and action globs with exact casing.
+	switch next.Scope {
+	case "source":
+		return next.SourceMatch == prev.SourceMatch &&
+			(prev.ActionMatch == "" || next.ActionMatch == prev.ActionMatch)
+	case "action":
+		return next.ActionMatch == prev.ActionMatch &&
+			(prev.SourceMatch == "" || next.SourceMatch == prev.SourceMatch)
+	default:
+		return next.SourceMatch == prev.SourceMatch && next.ActionMatch == prev.ActionMatch
+	}
+}
+
+// taintOverrideBodyConstraintsCovered reports whether next's HTTP body
+// constraints are at least as restrictive as prev's. Adding a constraint or
+// shrinking its allowed set is covered (tightening); removing a constraint or
+// admitting any new operation type or field value is not (widening).
+func taintOverrideBodyConstraintsCovered(next, prev TaintTrustOverride) bool {
+	if prev.GraphQL != nil {
+		if next.GraphQL == nil {
+			return false
+		}
+		prevOps := make(map[string]struct{}, len(prev.GraphQL.OperationTypes))
+		for _, op := range prev.GraphQL.OperationTypes {
+			prevOps[strings.ToLower(strings.TrimSpace(op))] = struct{}{}
+		}
+		for _, op := range next.GraphQL.OperationTypes {
+			if _, ok := prevOps[strings.ToLower(strings.TrimSpace(op))]; !ok {
+				return false
+			}
+		}
+	}
+	return taintOverrideFieldsCovered(next.JSONFields, prev.JSONFields) &&
+		taintOverrideFieldsCovered(next.FormFields, prev.FormFields)
+}
+
+func taintOverrideFieldsCovered(next, prev map[string][]string) bool {
+	for field, prevVals := range prev {
+		nextVals, ok := next[field]
+		if !ok {
+			return false
+		}
+		allowed := make(map[string]struct{}, len(prevVals))
+		for _, v := range prevVals {
+			allowed[v] = struct{}{}
+		}
+		for _, v := range nextVals {
+			if _, ok := allowed[v]; !ok {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func removedPatterns(old, updated []string) []string {
@@ -1709,18 +2057,44 @@ func removedPatterns(old, updated []string) []string {
 }
 
 func taintOverrideReloadKey(override TaintTrustOverride) string {
-	scope := strings.ToLower(strings.TrimSpace(override.Scope))
-	source := strings.ToLower(strings.TrimSpace(override.SourceMatch))
-	action := strings.ToLower(strings.TrimSpace(override.ActionMatch))
+	if override.AfterHostile {
+		// Exact matches distinguish case and whitespace in the action ref.
+		return fmt.Sprintf("scope=action action=%s after_hostile=true", override.ActionMatch)
+	}
+	scope := override.Scope
+	source := override.SourceMatch
+	action := override.ActionMatch
 
+	var base string
 	switch scope {
 	case "source":
-		return fmt.Sprintf("scope=%s source=%s", scope, source)
+		base = fmt.Sprintf("scope=%s source=%s", scope, source)
+		if action != "" {
+			base += " action=" + action
+		}
 	case "action":
-		return fmt.Sprintf("scope=%s action=%s", scope, action)
+		base = fmt.Sprintf("scope=%s action=%s", scope, action)
+		if source != "" {
+			base += " source=" + source
+		}
 	default:
-		return fmt.Sprintf("scope=%s source=%s action=%s", scope, source, action)
+		base = fmt.Sprintf("scope=%s source=%s action=%s", scope, source, action)
 	}
+	if override.GraphQL != nil {
+		ops := make([]string, 0, len(override.GraphQL.OperationTypes))
+		for _, op := range override.GraphQL.OperationTypes {
+			ops = append(ops, strings.ToLower(strings.TrimSpace(op)))
+		}
+		sort.Strings(ops)
+		base += " graphql=" + strings.Join(ops, "|")
+	}
+	if len(override.JSONFields) > 0 {
+		base += " json_fields=" + strings.Join(slices.Sorted(maps.Keys(override.JSONFields)), ",")
+	}
+	if len(override.FormFields) > 0 {
+		base += " form_fields=" + strings.Join(slices.Sorted(maps.Keys(override.FormFields)), ",")
+	}
+	return base
 }
 
 // ssrfIPAllowlistExpanded returns CIDR strings from updated that expand coverage
@@ -1832,27 +2206,82 @@ func removedOrWeakenedPatterns[T any](old, updated []T, nameOf, regexOf func(T) 
 }
 
 func removedOrWeakenedDLPPatterns(old, updated []DLPPattern) []string {
-	changed := removedOrWeakenedPatterns(old, updated,
-		func(p DLPPattern) string { return p.Name },
-		func(p DLPPattern) string { return p.Regex })
 	updatedByName := make(map[string]DLPPattern, len(updated))
 	for _, p := range updated {
 		updatedByName[p.Name] = p
 	}
+	var changed []string
 	for _, p := range old {
 		next, ok := updatedByName[p.Name]
-		if ok && next.Regex == p.Regex && KeywordCoverageReduced(p, next) {
+		if !ok {
+			changed = append(changed, p.Name)
+			continue
+		}
+		if next.Regex != p.Regex && !sameBuiltInCardPattern(p, next) {
+			changed = append(changed, p.Name+" (regex changed)")
+			continue
+		}
+		if KeywordCoverageReduced(p, next) {
 			changed = append(changed, p.Name+" (keywords narrowed)")
 		}
 		// Adding or swapping a validator can filter previously detected
 		// candidates without changing the regex. Removing one restores
 		// shape-only detection, so it cannot reduce that pattern's coverage.
-		// Regex changes already have a warning from the shared diff above.
-		if ok && next.Regex == p.Regex && next.Validator != "" && next.Validator != p.Validator {
+		// Regex changes already have a warning from the check above.
+		if next.Validator != "" && next.Validator != p.Validator {
 			changed = append(changed, p.Name+" (validator changed)")
+		}
+		if p.Action != ActionWarn && next.Action == ActionWarn {
+			changed = append(changed, p.Name+" (action changed to warn)")
 		}
 	}
 	return changed
+}
+
+func expandedDLPExemptions(old, updated DLP) []string {
+	oldByName := make(map[string]DLPPattern, len(old.Patterns))
+	for _, p := range old.Patterns {
+		oldByName[p.Name] = p
+	}
+	var expanded []string
+	for _, next := range updated.Patterns {
+		if previous, ok := oldByName[next.Name]; ok && urlDLPExemptionsExpanded(previous, next, old, updated) {
+			expanded = append(expanded, next.Name)
+		}
+	}
+	return expanded
+}
+
+// urlDLPExemptionsExpanded compares the scopes the matcher actually skips:
+// each exemption set minus that policy's effective credential audience.
+func urlDLPExemptionsExpanded(old, next DLPPattern, oldPolicy, newPolicy DLP) bool {
+	if len(next.ExemptDomains) == 0 || IsCoreDLPPatternName(next.Name) {
+		return false
+	}
+	before := AppendDeclaredCredentialAudienceHosts(old.Name, old.CredentialAudienceHosts, oldPolicy.GitHubEnterpriseHosts, oldPolicy.GitLabHosts)
+	after := AppendDeclaredCredentialAudienceHosts(next.Name, next.CredentialAudienceHosts, newPolicy.GitHubEnterpriseHosts, newPolicy.GitLabHosts)
+	// A new exemption outside both the old exempt list and the new
+	// audience expands the skipped scope.
+	if !credentialAudienceDomainSubset(next.ExemptDomains, slices.Concat(old.ExemptDomains, after)) {
+		return true
+	}
+	// A shrinking audience can activate part of a previously inert
+	// exemption, even when its configuration entry did not change.
+	for _, previousAudience := range before {
+		for _, exemption := range next.ExemptDomains {
+			var overlap string
+			switch {
+			case credentialAudienceDomainContains(previousAudience, exemption):
+				overlap = exemption
+			case credentialAudienceDomainContains(exemption, previousAudience):
+				overlap = previousAudience
+			}
+			if overlap != "" && !credentialAudienceDomainSubset([]string{overlap}, after) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func removedOrWeakenedResponsePatterns(old, updated []ResponseScanPattern) []string {
@@ -1981,12 +2410,8 @@ func scannerExceptionExpiryIdentity(expires string) string {
 	return " expires=" + expires
 }
 
-// agentDLPReloadWarnings compares the same resolved policies that the agent
-// registry installs. Removed profiles resolve through the configured fallback.
-func agentDLPReloadWarnings(old, updated *Config) []ReloadWarning {
-	if MergeAgentProfileFunc == nil {
-		return nil
-	}
+// agentNames lists every profile named in either config, in a stable order.
+func agentNames(old, updated *Config) []string {
 	names := make(map[string]bool, len(old.Agents)+len(updated.Agents))
 	for name := range old.Agents {
 		names[name] = true
@@ -1999,6 +2424,16 @@ func agentDLPReloadWarnings(old, updated *Config) []ReloadWarning {
 		ordered = append(ordered, name)
 	}
 	sort.Strings(ordered)
+	return ordered
+}
+
+// agentDLPReloadWarnings compares the same resolved policies that the agent
+// registry installs. Removed profiles resolve through the configured fallback.
+func agentDLPReloadWarnings(old, updated *Config) []ReloadWarning {
+	if MergeAgentProfileFunc == nil {
+		return nil
+	}
+	ordered := agentNames(old, updated)
 	resolve := func(cfg *Config, name string) (*Config, error) {
 		profile, ok := cfg.Agents[name]
 		if !ok {
@@ -2021,6 +2456,35 @@ func agentDLPReloadWarnings(old, updated *Config) []ReloadWarning {
 		if changed := removedOrWeakenedDLPPatterns(before.DLP.Patterns, after.DLP.Patterns); len(changed) > 0 {
 			warnings = append(warnings, ReloadWarning{Field: field, Message: fmt.Sprintf("agent %q DLP patterns removed or coverage reduced on reload: %s", name, strings.Join(changed, ", "))})
 		}
+		if expanded := expandedDLPExemptions(before.DLP, after.DLP); len(expanded) > 0 {
+			warnings = append(warnings, ReloadWarning{Field: field + ".exempt_domains", Message: fmt.Sprintf("agent %q DLP exemptions expanded on reload: %s", name, strings.Join(expanded, ", "))})
+		}
 	}
 	return warnings
+}
+
+// connectPortsWidened describes how a connect_ports reload admits more
+// tunnels than before, or returns "" when it admits none that it refused.
+// An empty list admits every port.
+func connectPortsWidened(old, updated []int) string {
+	if len(old) == 0 {
+		return ""
+	}
+	if len(updated) == 0 {
+		return "connect_ports cleared: CONNECT tunnels to any port are now admitted"
+	}
+	before := make(map[int]struct{}, len(old))
+	for _, port := range old {
+		before[port] = struct{}{}
+	}
+	var added []string
+	for _, port := range updated {
+		if _, ok := before[port]; !ok {
+			added = append(added, strconv.Itoa(port))
+		}
+	}
+	if len(added) == 0 {
+		return ""
+	}
+	return "connect_ports added: " + strings.Join(added, ", ") + "; CONNECT tunnels to these ports are now admitted"
 }

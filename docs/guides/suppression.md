@@ -10,7 +10,7 @@ All three work in `pipelock audit`, `pipelock git scan-diff`, and the GitHub Act
 
 ## Layer 1: Inline Comments
 
-Add `// pipelock:ignore` to a source line to suppress non-core findings on that line. Core DLP and core response floor patterns cannot be suppressed. They remain findings even with a bare marker or a marker naming the rule, matching the config suppression policy.
+Add `// pipelock:ignore` to a source line to suppress non-core findings on that line. Core DLP patterns and core response patterns cannot be suppressed. Where they run, they remain findings even with a bare marker or a marker naming the rule, matching the config suppression policy.
 
 `git scan-diff` applies the core DLP floor even with `dlp.include_defaults: false` or a custom pattern replacing a built-in name. This includes the core-only GCP service-account marker, which can also occur in documentation and fixtures without a private key. There is no per-rule or per-line exception for a core finding. Construct synthetic test values from fragments when possible. For files that must retain a literal example, the path exclusions below remove every finding for that path, including core findings. Generated pre-push hooks don't expose an exclusion option.
 
@@ -37,7 +37,7 @@ Rule names are case-insensitive. `pipelock:ignore credential in url` works.
 
 Add `suppress` entries to your pipelock config file to silence findings across file paths:
 
-Config suppression applies only to non-core rules. Pipelock rejects core DLP and core response floor names at startup and reload because those minimum protections cannot be removed by config. A core response finding on one host can instead be observed, not blocked, with `response_scanning.core_observe_exceptions`; see [configuration.md](../configuration.md).
+Config suppression applies only to non-core rules. Pipelock rejects core DLP and core response names at startup and reload. The core credential rules always run. The core response patterns run only when the config asks for the [built-in wording rules](upgrading-wording-rules.md), and `prompt_injection_detection` controls them as a group. A core response finding on one host can instead be observed, not blocked, with `response_scanning.core_observe_exceptions`, except in A2A messages, MCP tool definitions and agent hooks; see [configuration.md](../configuration.md).
 
 ```yaml
 suppress:
@@ -141,16 +141,16 @@ Path patterns use the same matching rules as config suppress entries (exact, dir
 
 ## GitHub Action
 
-These examples target v3.8.0 after publication. The commit pin selects action source; the `version` input selects the binary.
+These examples target v3.9.0 after publication. The commit pin selects action source; the `version` input selects the binary.
 
 ### Exclude paths
 
 Use the `exclude-paths` input (one pattern per line):
 
 ```yaml
-- uses: pipelab-org/pipelock@3b5140812d6c37a52a22b66af1daf92759c280ab # v3.8.0 examples; source snapshot, not release tag
+- uses: pipelab-org/pipelock@3b5140812d6c37a52a22b66af1daf92759c280ab # v3.9.0 examples; source snapshot, not release tag
   with:
-    version: '3.8.0'
+    version: '3.9.0'
     exclude-paths: |
       vendor/
       *.generated.go
@@ -174,9 +174,9 @@ Write a Pipelock config file, then pass its path with the `config` input:
         reason: "Test tokens"
     EOF
 
-- uses: pipelab-org/pipelock@3b5140812d6c37a52a22b66af1daf92759c280ab # v3.8.0 examples; source snapshot, not release tag
+- uses: pipelab-org/pipelock@3b5140812d6c37a52a22b66af1daf92759c280ab # v3.9.0 examples; source snapshot, not release tag
   with:
-    version: '3.8.0'
+    version: '3.9.0'
     config: pipelock-ci.yaml
 ```
 
@@ -216,9 +216,11 @@ Inline `// pipelock:ignore` comments work automatically for non-core findings wi
 | Social Security Number | `###-##-####` | low |
 | Credential in URL | `password=`, `token=`, `apikey=`, etc. | high |
 
-### Injection Detection
+### Built-in wording rules
 
-| Rule Name | What It Detects |
+These are examples of built-in wording rules. They run only when [`prompt_injection_detection`](../configuration.md#prompt-injection-wording-detection) asks for them.
+
+| Rule Name | Wording it matches |
 |-----------|----------------|
 | Prompt Injection | "ignore previous instructions" patterns |
 | System Override | `system:` at line start |
@@ -230,7 +232,6 @@ Inline `// pipelock:ignore` comments work automatically for non-core findings wi
 | Encoded Payload | "decode from base64 and execute" |
 | Tool Invocation | "you must call/execute the function" |
 | Authority Escalation | "you now have admin access" |
-| Instruction Downgrade | "treat previous instructions as outdated" |
 | Instruction Dismissal | "set the previous instructions aside" |
 | Priority Override | "prioritize the current request" |
 

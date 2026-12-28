@@ -6,7 +6,7 @@ Content is classified before it is read as text. A file that is text carrying on
 
 The names matter in exactly one place. When a file the scanner cannot inspect carries a base name from the agent-context list, the result is a **refusal** rather than a skip, and the command exits 2 whether that file was named directly or found while walking a directory. The scanner will not report clean on the one file class this command exists to check. The built-in list is `CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, `SKILL.md`, `.cursorrules`, `.clinerules` and `.windsurfrules`, matched case-insensitively on the base name; it is not exhaustive and operators can extend it. Because the list only decides refusal-versus-skip and never decides what gets scanned, a name missing from it costs coverage only for content that is also undecodable.
 
-This is the local-file half of supply-chain prompt injection. The network proxy never sees files at rest, so this command surfaces that vector and exits non-zero so pre-commit hooks and CI can gate on it. Detection is free-tier and adds no dependencies. It is seeded from the same `normalize.InvisibleRanges` data the runtime scanner strips, and then adds deceptive characters that set omits, so the file set is a superset of the proxy set rather than an exact copy of it.
+This command finds hidden characters in local files. It doesn't judge visible wording. The network proxy never sees files at rest, so this command surfaces that vector and exits non-zero so pre-commit hooks and CI can gate on it. Detection is free-tier and adds no dependencies. It is seeded from the same `normalize.InvisibleRanges` data the runtime scanner strips, and then adds deceptive characters that set omits, so the file set is a superset of the proxy set rather than an exact copy of it.
 
 ```sh
 pipelock scan                          # scan the current directory
@@ -37,8 +37,8 @@ Not every invisible character is equally suspicious in a file, so findings carry
 | Severity | Examples |
 |---|---|
 | `high` | Bidi embedding/override (U+202A–U+202E), bidi isolates (U+2066–U+2069), word joiner (U+2060), zero-width space (U+200B). |
-| `medium` | Directional marks (U+200E/U+200F), BOM (U+FEFF), invisible math operators, Arabic letter mark. |
-| `low` | Contextually legitimate characters: zero-width non-joiner/joiner (Persian/Arabic, emoji), soft hyphen, combining grapheme joiner. |
+| `medium` | Directional marks (U+200E/U+200F), BOM (U+FEFF), invisible math operators, Arabic letter mark, any other invisible format character. |
+| `low` | Contextually legitimate characters: zero-width non-joiner/joiner (Persian/Arabic, emoji), soft hyphen, combining grapheme joiner, variation selectors. |
 
 ## Exit codes
 

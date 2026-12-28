@@ -14,12 +14,12 @@ import (
 	"io"
 	"net/http"
 	"reflect"
+	"runtime"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 
-	"github.com/luckyPipewrench/pipelock/internal/checker"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
@@ -34,7 +34,6 @@ var (
 	structuredStringHeaderBytes = int64(reflect.TypeFor[string]().Size())
 	structuredIndexBytes        = int64(reflect.TypeFor[int]().Size())
 	structuredFlagBytes         = int64(reflect.TypeFor[bool]().Size())
-	structuredPartBytes         = int64(reflect.TypeFor[checker.Part]().Size())
 )
 
 var (
@@ -42,17 +41,11 @@ var (
 	errStructuredDepth      = errors.New("structured response exceeds maximum inspectable JSON depth")
 )
 
-// structuredResponseInspection retains the V3 representations in checker part
-// order. Completeness describes semantic coverage, not successful JSON parsing.
-// No checker is called. OriginalBytes counts source bytes; SubmittedBytes counts
-// every part, including overlapping synthetic views.
+// structuredResponseInspection retains the decoded and synthetic wording views.
 type structuredResponseInspection struct {
-	Parts          []checker.Part
-	OriginalBytes  int64
-	SubmittedBytes int64
-	Completeness   checker.Completeness
-	sourceHash     [sha256.Size]byte
-	account        *structuredResponseAccount
+	views      []string
+	sourceHash [sha256.Size]byte
+	account    *structuredResponseAccount
 	// ordinaryCap is the transport's ordinary scan cap. A body that fits it
 	// once insignificant JSON whitespace is removed also gets the raw
 	// whole-document scan, so whitespace padding alone can't select partial
@@ -71,6 +64,14 @@ type structuredResponseAccount struct {
 	limit    int64
 	reserved int64
 	release  func()
+	text     func(int64) error // structuredAdmission.text, only while reading
+}
+
+// structuredAdmission also charges a response to the memory shared by every
+// response. Either hook may be nil.
+type structuredAdmission struct {
+	text  func(size int64) error // each decoded string, while the body arrives
+	views func(size int64) error // the whole body, before its views are built
 }
 
 func (a *structuredResponseAccount) charge(n int64) error {
@@ -134,38 +135,21 @@ func buildStructuredResponse(body []byte, texts []string, account *structuredRes
 		}
 	}
 
-	partCount := uniqueCount + 1 + pairCount
-	if err := account.charge(int64(partCount) * structuredPartBytes); err != nil {
+	viewCount := uniqueCount + 1 + pairCount
+	if err := account.charge(int64(viewCount) * structuredStringHeaderBytes); err != nil {
 		return nil, err
 	}
 	inspection := &structuredResponseInspection{
-		Parts:         make([]checker.Part, 0, partCount),
-		OriginalBytes: int64(len(body)),
-		Completeness:  checker.Completeness{Status: checker.Partial, Reason: checker.ReasonUnsupported},
-		sourceHash:    sha256.Sum256(body),
-		account:       account,
-	}
-	appendPart := func(role, representation, text string, allocated bool) error {
-		id := "part-" + strconv.Itoa(len(inspection.Parts))
-		size := int64(len(id))
-		if allocated {
-			size += int64(len(text))
-		}
-		if err := account.charge(size); err != nil {
-			return err
-		}
-		inspection.Parts = append(inspection.Parts, checker.Part{ID: id, Role: role, Representation: representation, Text: text})
-		inspection.SubmittedBytes += int64(len(text))
-		return nil
+		views:      make([]string, 0, viewCount),
+		sourceHash: sha256.Sum256(body),
+		account:    account,
 	}
 	joinBytes := int64(0)
 	for i, text := range texts {
 		if firstText[i] {
 			joinBytes += int64(len(text)) + 1
-			// Decoded strings were charged when extracted; this part shares them.
-			if err := appendPart("decoded_string", "json-string/v1", text, false); err != nil {
-				return nil, err
-			}
+			// Decoded strings were charged during extraction.
+			inspection.views = append(inspection.views, text)
 		}
 	}
 	if joinBytes > 0 {
@@ -184,14 +168,13 @@ func buildStructuredResponse(body []byte, texts []string, account *structuredRes
 			join.WriteString(text)
 		}
 	}
-	if err := appendPart("first_occurrence_join", "json-v3-newline/v1", join.String(), false); err != nil {
-		return nil, err
-	}
+	inspection.views = append(inspection.views, join.String())
 	for i := 1; i < n; i++ {
 		if firstPair[i] {
-			if err := appendPart("adjacent_pair", "json-v3-newline/v1", texts[i-1]+"\n"+texts[i], true); err != nil {
+			if err := account.charge(int64(len(texts[i-1]) + 1 + len(texts[i]))); err != nil {
 				return nil, err
 			}
+			inspection.views = append(inspection.views, texts[i-1]+"\n"+texts[i])
 		}
 	}
 	return inspection, nil
@@ -244,8 +227,14 @@ func readStructuredJSONStrings(body io.Reader, account *structuredResponseAccoun
 		case string:
 			before := cap(texts)
 			texts = append(texts, v)
-			if err := account.charge(int64(len(v)) + int64(cap(texts)-before)*structuredStringHeaderBytes); err != nil {
+			size := int64(len(v)) + int64(cap(texts)-before)*structuredStringHeaderBytes
+			if err := account.charge(size); err != nil {
 				return nil, err
+			}
+			if account != nil && account.text != nil {
+				if err := account.text(size); err != nil {
+					return nil, err
+				}
 			}
 		}
 		if depth == 0 {
@@ -303,18 +292,23 @@ func (r *structuredResponseReader) Read(p []byte) (int, error) {
 
 // readStructuredResponse validates JSON while buffering it. Invalid syntax,
 // failed reads and failed body/view charges discard every retained byte and
-// view, release the shared budget, and retain the ordinary refusal.
-func (b *sizeExemptScanBudget) readStructuredResponse(ctx context.Context, prefix []byte, body io.Reader, cfg *config.Config, ordinaryCap int64) ([]byte, *structuredResponseInspection, sizeExemptScanRelease) {
+// view, release the shared budget, and retain the ordinary refusal. The zero
+// admission adds no response-memory charges.
+func (b *sizeExemptScanBudget) readStructuredResponse(ctx context.Context, prefix []byte, body io.Reader, cfg *config.Config, ordinaryCap int64, admission structuredAdmission) ([]byte, *structuredResponseInspection, sizeExemptScanRelease) {
 	if ctx.Err() != nil || !structuredJSONStartPossible(prefix) {
 		return nil, nil, noopSizeExemptScanRelease
 	}
-	account := &structuredResponseAccount{budget: b, limit: sizeExemptScanInflightLimit(cfg.ResponseScanning.SizeExemptScanMaxInflightBytes)}
+	account := &structuredResponseAccount{budget: b, limit: sizeExemptScanInflightLimit(cfg.ResponseScanning.SizeExemptScanMaxInflightBytes), text: admission.text}
 	account.release = sync.OnceFunc(func() { b.releaseSizeExemptScanBytes(account.reserved) })
 	ceiling := sizeExemptScanCeiling(cfg.ResponseScanning.SizeExemptScanMaxBytes)
 	reader := &structuredResponseReader{ctx: ctx, reader: io.MultiReader(bytes.NewReader(prefix), body), ceiling: ceiling, account: account}
 	// Limit each decoder read to the remaining ceiling plus a refusal probe.
 	// This preserves the bounded size-exempt reader's existing ceiling rule.
 	texts, err := readStructuredJSONStrings(io.LimitReader(reader, ceiling+1), account)
+	account.text = nil // a rescan must not wait for read memory
+	if err == nil && admission.views != nil {
+		err = admission.views(int64(len(reader.body)))
+	}
 	var inspection *structuredResponseInspection
 	if err == nil {
 		inspection, err = buildStructuredResponse(reader.body, texts, account)
@@ -353,12 +347,15 @@ func scanStructuredResponse(ctx context.Context, sc *scanner.Scanner, cfg *confi
 			return result
 		}
 	}
-	for _, part := range inspection.Parts {
+	for views := range slices.Chunk(inspection.views, structuredScanBatch) {
 		if err := ctx.Err(); err != nil {
 			return scanner.ResponseScanResult{ScanError: err.Error()}
 		}
-		if mergeStructuredScan(&result, sc.ScanResponseWithSuppress(ctx, part.Text, target, cfg.Suppress)) {
-			return result
+		for _, scan := range scanStructuredViews(ctx, sc, cfg, views, target) {
+			scan.replayWarnings()
+			if mergeStructuredScan(&result, scan.result) {
+				return result
+			}
 		}
 	}
 	if err := ctx.Err(); err != nil {
@@ -367,9 +364,50 @@ func scanStructuredResponse(ctx context.Context, sc *scanner.Scanner, cfg *confi
 	}
 	// Synthetic coordinates never authorize rewriting the original JSON. An
 	// empty transformation uses each transport's existing strip-to-block guard.
-	// No benign assessment is granted; the signed diagnostic names the partial
-	// representation contract, independently of this delivery result.
 	return result
+}
+
+// A large document has tens of thousands of short views. Each batch is merged
+// before the next starts, which bounds the results held and the scans run past
+// a failure.
+const (
+	structuredScanBatch   = 256
+	structuredScanWorkers = 4
+)
+
+type structuredViewScan struct {
+	result         scanner.ResponseScanResult
+	replayWarnings func()
+}
+
+// scanStructuredViews scans independent views on a few workers and returns the
+// scans in view order. Warnings are buffered so the caller replays them in that
+// order too. A worker panic is raised on the caller, which owns recovery.
+func scanStructuredViews(ctx context.Context, sc *scanner.Scanner, cfg *config.Config, views []string, target string) []structuredViewScan {
+	scans := make([]structuredViewScan, len(views))
+	var next atomic.Int64
+	work := func() {
+		for i := int(next.Add(1)) - 1; i < len(views); i = int(next.Add(1)) - 1 {
+			viewCtx, replay := scanner.BufferScanWarnings(ctx)
+			scans[i] = structuredViewScan{result: sc.ScanResponseWithSuppress(viewCtx, views[i], target, cfg.Suppress), replayWarnings: replay}
+		}
+	}
+	workers := min(structuredScanWorkers, runtime.GOMAXPROCS(0), len(views))
+	panics := make([]any, workers)
+	var wg sync.WaitGroup
+	for id := range workers {
+		wg.Go(func() {
+			defer func() { panics[id] = recover() }()
+			work()
+		})
+	}
+	wg.Wait()
+	for _, p := range panics {
+		if p != nil {
+			panic(p)
+		}
+	}
+	return scans
 }
 
 // mergeStructuredScan folds one scan into result and reports whether the scan

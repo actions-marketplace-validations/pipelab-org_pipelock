@@ -347,30 +347,28 @@ type linkRequest struct {
 	onRecovery func(*RecoverySeal)
 }
 
-// publishPredecessorLink finds the most recent chain of base whose writer is
-// gone and that has no link file yet, signs a link to its exact tail, and
-// publishes it as that predecessor's link file. It never blocks and visits
-// each candidate at most once. (nil, nil) means start unlinked, which is
-// correct when nothing is claimable. A lost publish race (EEXIST) moves on to
-// the next candidate; any other publish failure stops and is returned, so the
-// caller starts unlinked and says why. notice receives one line per candidate
-// skipped for a reason an operator should see (a corrupt tail).
-//
-// The link file IS the claim: there is no separate marker, and the file that
-// wins the name is the signed statement verification reads.
-func publishPredecessorLink(req linkRequest, report ...func(error)) (*ChainLink, error) {
-	dir, base, self := req.dir, req.base, req.self
-	ix, err := indexRecorderFiles(dir)
+type predecessorCandidate struct {
+	session string
+	files   []string
+	latest  string
+	modTime time.Time
+}
+
+func priorChainCandidates(dir, base, self string) ([]predecessorCandidate, error) {
+	dirEntries, err := os.ReadDir(filepath.Clean(dir))
 	if err != nil {
-		return nil, fmt.Errorf("listing prior chains: %w", err)
+		return nil, fmt.Errorf("listing prior chains: reading evidence directory: %w", err)
 	}
-	type candidate struct {
-		session string
-		files   []string
-		latest  string
-		modTime time.Time
+	// A run whose link file is already here is claimed for good, so it is left
+	// out before any per-file work. available still decides for the rest.
+	linked := make(map[string]bool)
+	for _, entry := range dirEntries {
+		if session, ok := chainLinkFilePredecessor(entry.Name()); ok {
+			linked[session] = true
+		}
 	}
-	candidates := make([]candidate, 0, len(ix))
+	ix := indexRecorderEntries(dir, dirEntries, func(_, session string) bool { return linked[session] })
+	candidates := make([]predecessorCandidate, 0, len(ix))
 	for _, s := range ix.sessions() {
 		if s == self || !isBaseChain(s, base) {
 			continue
@@ -384,7 +382,7 @@ func publishPredecessorLink(req linkRequest, report ...func(error)) (*ChainLink,
 		if statErr != nil {
 			continue
 		}
-		candidates = append(candidates, candidate{session: s, files: files, latest: latest, modTime: info.ModTime()})
+		candidates = append(candidates, predecessorCandidate{session: s, files: files, latest: latest, modTime: info.ModTime()})
 	}
 	// Prefer the most recent chain: it is the one a restart most plausibly
 	// continues. Break ties on the session name for a total order.
@@ -395,32 +393,72 @@ func publishPredecessorLink(req linkRequest, report ...func(error)) (*ChainLink,
 		return candidates[i].session > candidates[j].session
 	})
 
+	return candidates, nil
+}
+
+func (c predecessorCandidate) available(dir string) bool {
+	if _, err := os.Lstat(filepath.Join(dir, ChainLinkFileName(c.session))); err == nil {
+		return false
+	}
+	if strings.Contains(c.session, ".run.") {
+		gone, err := recorder.EvidenceRunWriterGone(dir, c.session)
+		return err == nil && gone
+	}
+	gone, err := recorder.EvidenceWriterGone(c.latest)
+	return err == nil && gone
+}
+
+// publishPredecessorLink finds the most recent chain of base whose writer is
+// gone and that has no link file yet, signs a link to its exact tail, and
+// publishes it as that predecessor's link file. It never blocks and visits
+// each candidate at most once. (nil, nil) means start unlinked, which is
+// correct when nothing is claimable. A lost publish race (EEXIST) moves on to
+// the next candidate; any other publish failure stops and is returned, so the
+// caller starts unlinked and says why. notice receives one line per candidate
+// skipped for a reason an operator should see (a corrupt tail).
+//
+// The link file IS the claim: there is no separate marker, and the file that
+// wins the name is the signed statement verification reads.
+func publishPredecessorLink(req linkRequest, report ...func(error)) (*ChainLink, error) {
+	link, linked, err := publishPredecessorLinkInDir(req, req.dir, true, report...)
+	if linked || err != nil {
+		return link, err
+	}
+	if prevDir, ok := recorder.PreviousEpochDir(req.dir); ok {
+		link, _, err = publishPredecessorLinkInDir(req, prevDir, false, report...)
+		return link, err
+	}
+	return nil, nil
+}
+
+func publishPredecessorLinkInDir(req linkRequest, dir string, allowRecoverySeal bool, report ...func(error)) (*ChainLink, bool, error) {
+	self := req.self
+	candidates, err := priorChainCandidates(dir, req.base, req.self)
+	if err != nil {
+		return nil, false, err
+	}
+
 	for _, c := range candidates {
 		name := ChainLinkFileName(c.session)
-		if _, statErr := os.Lstat(filepath.Join(dir, name)); statErr == nil {
-			continue // already continued by another run
-		}
-		gone, probeErr := recorder.EvidenceRunWriterGone(dir, c.session)
-		if !strings.Contains(c.session, ".run.") {
-			gone, probeErr = recorder.EvidenceWriterGone(c.latest)
-		}
-		if probeErr != nil || !gone {
-			continue // a live writer, or its absence cannot be proven
+		if !c.available(dir) {
+			continue
 		}
 		pred, ok := claimableTail(c.files, c.session, req.notice, report...)
 		if !ok {
 			// Only structural torn tails qualify. The seal path independently
 			// verifies every readable signature and both prefix chains.
-			if _, tailErr := sessionReceiptTail(c.files); errors.Is(tailErr, recorder.ErrTornTail) {
-				seal, sealErr := publishRecoverySeal(req, c.session)
-				if sealErr == nil {
-					if req.onRecovery != nil {
-						req.onRecovery(seal)
+			if allowRecoverySeal {
+				if _, tailErr := sessionReceiptTail(c.files); errors.Is(tailErr, recorder.ErrTornTail) {
+					seal, sealErr := publishRecoverySeal(req, c.session)
+					if sealErr == nil {
+						if req.onRecovery != nil {
+							req.onRecovery(seal)
+						}
+						_, _ = fmt.Fprintf(req.notice, "pipelock: receipt chain %s linked across attested discontinuity from %s\n", self, c.session)
+						return nil, true, nil
 					}
-					_, _ = fmt.Fprintf(req.notice, "pipelock: receipt chain %s linked across attested discontinuity from %s\n", self, c.session)
-					return nil, nil
+					_, _ = fmt.Fprintf(req.notice, "pipelock: recovery seal unavailable for %s: %v\n", c.session, sealErr)
 				}
-				_, _ = fmt.Fprintf(req.notice, "pipelock: recovery seal unavailable for %s: %v\n", c.session, sealErr)
 			}
 			continue
 		}
@@ -433,22 +471,22 @@ func publishPredecessorLink(req linkRequest, report ...func(error)) (*ChainLink,
 			LinkedAt:             req.now.UTC().Format(time.RFC3339Nano),
 		}, req.privKey)
 		if signErr != nil {
-			return nil, fmt.Errorf("signing chain link: %w", signErr)
+			return nil, false, fmt.Errorf("signing chain link: %w", signErr)
 		}
 		body, marshalErr := json.Marshal(link)
 		if marshalErr != nil {
-			return nil, fmt.Errorf("encoding chain link: %w", marshalErr)
+			return nil, false, fmt.Errorf("encoding chain link: %w", marshalErr)
 		}
 		pubErr := publishChainLinkFile(dir, name, append(body, '\n'))
 		if errors.Is(pubErr, errLinkNameTaken) {
 			continue // another process continued this chain first
 		}
 		if pubErr != nil {
-			return nil, pubErr
+			return nil, false, pubErr
 		}
-		return &link, nil
+		return &link, true, nil
 	}
-	return nil, nil
+	return nil, false, nil
 }
 
 // claimableTail reads session's tail and reports whether it can be linked.

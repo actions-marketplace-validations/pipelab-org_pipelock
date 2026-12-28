@@ -223,6 +223,7 @@ func TestDLPKeywordsDocsAndPresets(t *testing.T) {
 }
 
 func TestDLPKeywordsLegacyPolicyHashGolden(t *testing.T) {
+	// Rebaselined for effective image admission and metadata removal defaults.
 	// Legacy values were captured from the pre-keyword policy at
 	// 06907c6982b07f25905d4d40782cb9d76badd6cb. The balanced default-corpus
 	// case was rebaselined for the Anthropic credential audience change and
@@ -232,12 +233,20 @@ func TestDLPKeywordsLegacyPolicyHashGolden(t *testing.T) {
 	// Slack refresh and workflow, and Vault recovery patterns, then when
 	// the Vault service body became base64url. Rebaselined for the default
 	// request-policy undecodable-encoding action in the canonical config.
-	// Balanced mode without default patterns remains independent of changes
-	// to the built-in corpus.
+	// Bumped for the Google editor ID-only path-entropy scope.
+	// Rebaselined for card_bare_action in the effective DLP policy.
+	// Rebaselined for the Google OAuth coding-client audience hosts.
+	// Rebaselined when the memory-persistence response patterns left the
+	// default corpus. Balanced mode without default DLP patterns still
+	// inherits the default response corpus, so that case moves too.
+	// Rebaselined when Instruction Downgrade left the default response patterns.
+	// All three cases inherit the Microsoft Graph drive ID slots and
+	// forwarded-header ignore defaults.
+	// Balanced mode with default DLP patterns rebaselined for Extended Private Key validator: xprv.
 	for _, tc := range []struct{ body, want string }{
-		{keywordConfigYAML(""), "882fc3ea1fa59aa15d2ecf7c801383ae365b2f0047165e2ea2675322cb54d6ca"},
-		{"mode: balanced\n", "5e866dd425c2dadc51723d6bff9bf759ce2b6e5eeea82bae039761fb6398457e"},
-		{"mode: balanced\ndlp:\n  include_defaults: false\n", "7c959a3133c38f84225d738e1c293918fafcf1ae1d4efc9ee31798a830f06911"},
+		{keywordConfigYAML(""), "af29fbf0ee708799d7a79ab5907c83f58893ff8ebc7521bef5475763ba33af78"},
+		{"mode: balanced\n", "be799c5568018afedf39d2ad4e7baa788b985e139e8b22b6c8bd534fca55f668"},
+		{"mode: balanced\ndlp:\n  include_defaults: false\n", "8563fb7e87a7112bab1e869d932ace1f96ffb4a4484e762644fa992cceda6744"},
 	} {
 		cfg, err := LoadBytes([]byte(tc.body))
 		if err != nil {

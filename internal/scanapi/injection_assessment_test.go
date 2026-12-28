@@ -53,6 +53,13 @@ func TestInjectionAssessmentAPI(t *testing.T) {
 				req.Header.Set("Authorization", "Bearer "+testToken)
 				w := httptest.NewRecorder()
 				h.ServeHTTP(w, req)
+				// With no wording rule on, a wording-only request is refused.
+				if tt.mode == config.ActionAllow && kind == KindPromptInjection {
+					if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), `"code":"kind_disabled"`) {
+						t.Fatalf("HTTP %d: %s", w.Code, w.Body.String())
+					}
+					return
+				}
 				if !strings.Contains(w.Body.String(), `"assessment":`) {
 					t.Fatalf("response omitted the assessment key: %s", w.Body.String())
 				}
@@ -72,7 +79,7 @@ func TestInjectionAssessmentAPIIncomplete(t *testing.T) {
 	for _, kind := range []string{KindPromptInjection, KindToolCall} {
 		for _, deadline := range []bool{false, true} {
 			t.Run(kind+"/"+map[bool]string{false: "cancel", true: "deadline"}[deadline], func(t *testing.T) {
-				h := newTestHandler(t)
+				h := newWordingTestHandler(t)
 				ctx, cancel := context.WithCancel(t.Context())
 				cancel()
 				scanCtx := ctx
@@ -91,7 +98,7 @@ func TestInjectionAssessmentAPIIncomplete(t *testing.T) {
 }
 
 func TestInjectionAssessmentAPIEmptyToolArguments(t *testing.T) {
-	h := newTestHandler(t)
+	h := newWordingTestHandler(t)
 	result, status := h.executeScan(t.Context(), &Request{Kind: KindToolCall, Input: Input{ToolName: "notes"}})
 	if status != http.StatusOK || result.Decision != DecisionAllow || result.Assessment == nil || result.Assessment.Status != scanner.AssessmentNotAssessed {
 		t.Fatalf("empty arguments claimed wording assessment: HTTP %d %+v", status, result)

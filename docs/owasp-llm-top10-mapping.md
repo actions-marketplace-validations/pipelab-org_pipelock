@@ -4,7 +4,7 @@ How Pipelock addresses the [OWASP Top 10 for Large Language Model Applications (
 
 | Threat | Coverage | Status |
 |--------|----------|--------|
-| LLM01 Prompt Injection | Partial | Shipped |
+| LLM01 Prompt Injection | Limited | Shipped |
 | LLM02 Sensitive Information Disclosure | Strong | Shipped |
 | LLM03 Supply Chain Vulnerabilities | Partial | Shipped |
 | LLM04 Data and Model Poisoning | N/A | Out of scope |
@@ -23,14 +23,14 @@ How Pipelock addresses the [OWASP Top 10 for Large Language Model Applications (
 
 **Pipelock coverage:**
 
-- **Response scanning:** fetched web content is scanned for prompt injection patterns before reaching the agent. Detects "ignore previous instructions," system/role overrides, jailbreak templates (DAN, developer mode), and multi-language variants. Actions: `block`, `strip`, `warn`, or `ask` (human approval).
-- **MCP response scanning:** `pipelock mcp proxy` wraps MCP servers and scans JSON-RPC tool results through the same injection detector. Text is concatenated across content blocks, catching injection split across multiple responses.
-- **MCP input scanning:** client requests are scanned for injection patterns in tool arguments before reaching the MCP server. Catches injection payloads being sent *to* tools, not just returned *from* them.
-- **Content extraction:** HTML is converted to clean text via go-readability, removing scripts, styles, and hidden elements that could carry injection payloads.
+- **Response scanning:** fetched web content is checked against any phrase rules that are on. It isn't checked for secrets. The phrase rules are optional. Actions for a rule that is on are `block`, `strip`, or `warn`. The deprecated `ask` action maps to `block`. Setting `prompt_injection_detection.action: warn` caps wording matches at warnings.
+- **MCP response scanning:** `pipelock mcp proxy` wraps MCP servers and checks JSON-RPC tool results for secrets and for wording rules that are on. Text is concatenated across content blocks.
+- **MCP input scanning:** client requests are scanned for secrets in tool arguments, and for wording rules that are on, before they reach the MCP server.
+- **Content extraction:** HTML is converted to clean text via go-readability, removing scripts and styles before the text is checked. That doesn't detect an instruction written in the visible text.
 
-**Coverage: Partial.** Pipelock detects injection patterns only in mediated traffic on supported fetch, forward proxy, reverse proxy, WebSocket and MCP paths; pattern matching can miss novel or rephrased instructions.
+**Coverage: Limited.** Pipelock doesn't detect prompt injection in general. On mediated fetch, forward proxy, reverse proxy, WebSocket and MCP paths it still checks what the agent sends for secrets and blocked destinations, and it can match phrase rules that are on. A reworded attack can get past them. The phrase rules are optional.
 
-**Gap:** Regex-based detection can miss novel injection patterns. Future: classifier-based detection (see roadmap).
+**Gap:** There is no general injection detector. What remains is the limit on what a tricked agent can leak or reach.
 
 ---
 
@@ -57,11 +57,11 @@ How Pipelock addresses the [OWASP Top 10 for Large Language Model Applications (
 
 **Pipelock coverage:**
 
-- **MCP tool scanning:** `tools/list` responses are scanned for poisoned tool descriptions containing hidden instructions, file exfiltration directives, or cross-tool manipulation. SHA256 baseline per session detects rug-pull changes to tool definitions mid-session.
+- **MCP tool scanning:** `tools/list` responses are checked for lookalike tool names and by any wording rules that are on. SHA256 baseline per session detects rug-pull changes to tool definitions mid-session.
 - **Workspace integrity monitoring:** SHA256 manifests detect any file modification, addition, or removal in the workspace. A compromised plugin that modifies config files is detected.
 - **Ed25519 signing:** files and manifests can be signed for tamper-evident verification.
 
-**Coverage: Partial.** Detects poisoned MCP tool descriptions and workspace file tampering. Does not scan software dependencies or verify model provenance. For dependency scanning, see [Trivy](https://github.com/aquasecurity/trivy) or [Renovate](https://github.com/renovatebot/renovate).
+**Coverage: Partial.** Detects changed MCP tool definitions and workspace file tampering, not poisoned descriptions in general. Does not scan software dependencies or verify model provenance. For dependency scanning, see [Trivy](https://github.com/aquasecurity/trivy) or [Renovate](https://github.com/renovatebot/renovate).
 
 ---
 
@@ -79,7 +79,7 @@ How Pipelock addresses the [OWASP Top 10 for Large Language Model Applications (
 
 **Pipelock coverage:**
 
-- **MCP response scanning:** tool results are scanned for injection payloads before the agent processes them. Catches cases where a tool returns content that would trick the agent into executing dangerous downstream actions.
+- **MCP response scanning:** tool results are checked for secrets, and by wording rules that are on, before the agent processes them. That doesn't detect injected instructions in general.
 - **Content extraction:** HTML is converted to clean text via go-readability, stripping scripts, iframes, and other executable content from fetched pages before the agent sees them.
 - **SSRF protection:** if an agent tries to use LLM-generated URLs to access internal services, the SSRF scanner blocks requests to private IP ranges, link-local addresses, and cloud metadata endpoints. DNS rebinding prevention validates resolved IPs.
 
@@ -95,12 +95,12 @@ How Pipelock addresses the [OWASP Top 10 for Large Language Model Applications (
 
 - **Capability separation:** restrict the agent to mediated network access and give the proxy only the environment and file access its configured functions need. Leak detection can retain selected environment and configured secret-file values in proxy memory.
 - **Domain allowlisting (strict mode):** in strict mode, the agent can only reach explicitly allowed API endpoints. Everything else is blocked. In balanced/audit modes, the allowlist is configured but enforcement depends on the scanner pipeline rather than a hard gate.
-- **MCP tool policy:** pre-execution allow/deny rules with regex argument matching. Shell obfuscation detection catches base64/hex-encoded commands; values that only exist at run time aren't resolved ([limits](bypass-resistance.md#architectural-limits)). Actions: `block` or `ask` (human approval).
+- **MCP tool policy:** pre-execution allow/deny rules with regex argument matching. Shell obfuscation detection catches base64/hex-encoded commands; values that only exist at run time aren't resolved ([limits](bypass-resistance.md#architectural-limits)). Actions: `block`, `warn`, `redirect`, or opt-in `defer`.
 - **Tool chain detection:** subsequence matching on tool call sequences detects multi-step attack patterns (e.g., list files then read then exfiltrate).
-- **HITL terminal approval:** `action: ask` prompts the human operator with a y/N/s dialog when suspicious activity is detected.
+- **Operator override controls:** kill switch, hot-reload, authenticated session task grants, and opt-in deferred MCP policy provide operator intervention points without interactive traffic prompts (legacy `action: ask` fails closed as `block`).
 - **Per-agent profiles (license-gated):** each agent gets independent mode, allowlist, DLP rules, rate limits, and data budget. Multi-agent profiles require a signed license token.
 
-**Coverage: Strong.** Enforces least privilege at the network layer, controls tool execution policy, and supports human-in-the-loop approval.
+**Coverage: Strong.** Enforces least privilege at the network layer, controls tool execution policy, and supports deterministic fail-closed enforcement with operator override APIs.
 
 ---
 
@@ -130,7 +130,7 @@ How Pipelock addresses the [OWASP Top 10 for Large Language Model Applications (
 
 **Threat:** The model generates false, misleading, or fabricated information that appears authoritative.
 
-**Why out of scope:** Pipelock scans network traffic for security threats (injection, exfiltration, SSRF). Evaluating the truthfulness of model output requires semantic analysis at the application layer, not the network layer.
+**Why out of scope:** Pipelock scans network traffic for security threats (exfiltration, SSRF, and known phrases). Evaluating the truthfulness of model output requires semantic analysis at the application layer, not the network layer.
 
 ---
 
@@ -140,7 +140,7 @@ How Pipelock addresses the [OWASP Top 10 for Large Language Model Applications (
 
 **Pipelock coverage:**
 
-- **Per-domain rate limiting:** sliding window rate limiter prevents bulk requests from one agent overwhelming external services.
+- **Per-domain rate limiting:** a sliding window limits how many requests a minute reach one site. Uninspected HTTPS counts once per connection.
 - **Response size limits:** `max_response_mb` caps the size of fetched content.
 - **Request timeouts:** configurable per-request timeout prevents hanging connections.
 - **Data budget:** per-domain and global byte budgets limit total data transfer.
@@ -156,7 +156,8 @@ Pipelock provides coverage for **7 of 10** threats in the OWASP Top 10 for LLM A
 
 - **Strong (2):** LLM02 (Sensitive Information Disclosure), LLM06 (Excessive Agency)
 - **Moderate (2):** LLM05 (Improper Output Handling), LLM07 (System Prompt Leakage)
-- **Partial (3):** LLM01 (Prompt Injection), LLM03 (Supply Chain), LLM10 (Unbounded Consumption)
+- **Limited (1):** LLM01 (Prompt Injection)
+- **Partial (2):** LLM03 (Supply Chain), LLM10 (Unbounded Consumption)
 - **Out of scope (3):** LLM04 (Data/Model Poisoning), LLM08 (Vector/Embedding), LLM09 (Misinformation)
 
 The 2 strong areas cover DLP/exfiltration prevention and least-privilege enforcement. The 3 out-of-scope threats are about model internals and output truthfulness, which sit at a different layer than network-level security.

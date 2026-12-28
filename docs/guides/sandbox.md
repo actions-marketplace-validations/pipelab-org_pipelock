@@ -1,5 +1,7 @@
 # Sandbox launch posture
 
+For flags and examples, see the [`pipelock sandbox` CLI reference](../cli/sandbox.md).
+
 `pipelock sandbox` applies three independent Linux containment layers at launch: a network namespace, Landlock filesystem rules, and a seccomp filter on `linux/amd64`. The launch status is evidence from the child after it applies those layers; a preflight result is only a capability probe.
 
 ## Child environment restrictions
@@ -17,6 +19,14 @@ A startup error naming a blocked variable means the requested child environment 
 For a [verified local MCP service](../configuration.md#registered-local-mcp-services-mcp_identities), `control_environment` pins code-loading values for the service's identity checks. Those pins don't exempt the MCP CLI's child-environment restrictions. That identity check also covers controls outside the shared code-loading list.
 
 These are MCP and sandbox launch checks. `pipelock exec` steers cooperative clients through proxy environment settings, and `pipelock contain` uses a separate host containment boundary; neither command inherits this child-environment contract. The checks don't establish complete runtime or direct-egress coverage.
+
+## Cooperative MCP child proxy
+
+On Windows, macOS, or Linux, `pipelock mcp proxy --child-proxy -- <command>` starts an authenticated loopback HTTP proxy for a local unsandboxed MCP server. Pipelock supplies `HTTP_PROXY` and `HTTPS_PROXY` in both cases, clears `NO_PROXY`, enables Node's environment proxy support, and supplies a CA bundle when TLS interception is enabled. User-provided proxy overrides through `--env` or environment carriers are still refused.
+
+The helper handles CONNECT and absolute-URI HTTP requests. It shares the MCP invocation's taint state, receipts, audit log, and kill switch. [`egress_proxy`](../configuration.md#egress-proxy) can route the helper's outbound traffic through an HTTP parent.
+
+This is cooperative routing. A child can ignore the environment or use its own proxy settings, including WinINET or WPAD on Windows. Use the Linux sandbox bridge if you need network enforcement. `--child-proxy` and sandbox options are mutually exclusive.
 
 ## Outcomes
 
@@ -38,6 +48,16 @@ Landlock is mandatory for the normal Linux sandbox. A host that cannot apply it 
 On `linux/arm64` below Landlock ABI 9, a strict launch reports the missing Unix socket isolation requirement. ABI 9 does not remove the separate strict-mode seccomp requirement.
 
 `--strict` requires seccomp and descendant cleanup (the Linux child subreaper) as well as the network namespace; it refuses to start without either. A non-strict launch prints one startup warning when descendant cleanup is degraded: a detached descendant can then outlive the session and hold proxy shutdown open. On `linux/arm64`, the normal non-strict launch can be `partial` because the seccomp filter is not built for that architecture. Do not describe that launch as fully contained.
+
+## Refusals and audit lookup
+
+A refusal of a mediated HTTP request can carry `X-Pipelock-Request-ID` and a block reason. When `logging.output` is `file` or `both`, `logging.file` names a valid audit file, and `logging.include_blocked` is enabled, the refusal also carries `X-Pipelock-Operator` with the event lookup command. Run it with the sandbox config:
+
+```bash
+pipelock explain event <request-id> --config pipelock.yaml
+```
+
+Use a private regular file outside the workspace and other filesystem grants. The path must be canonical, with no symbolic links in the path or hard links to the file. The child checks that path again after it adds its private temp directory and the bridge socket directory, and refuses to start if either grant reaches the file. Move a config-relative audit file out of a granted directory by setting an absolute `logging.file` path. The sandbox writes audit records only to the file, even when `logging.output` is `both`. If there is no file sink or blocked-event logging is disabled, the startup message explains why refusal responses omit `X-Pipelock-Operator`.
 
 ## Workspace renames and hard links
 

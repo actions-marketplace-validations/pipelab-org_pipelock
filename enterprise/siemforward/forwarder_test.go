@@ -16,6 +16,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -325,6 +326,29 @@ func TestAssertResolvedIPsSafeDeniesImmutableRangesWithPrivateAllowed(t *testing
 	}
 }
 
+func TestSafeDialContextRefusesMetadataNameWithoutLookup(t *testing.T) {
+	t.Parallel()
+	target, err := url.Parse("https://metadata.google.internal/events")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := &Forwarder{
+		target: target,
+		resolver: resolverFunc(func(context.Context, string) ([]string, error) {
+			t.Fatal("metadata name was resolved")
+			return nil, nil
+		}),
+		dial: func(context.Context, string, string) (net.Conn, error) {
+			t.Fatal("metadata name was dialed")
+			return nil, nil
+		},
+	}
+	_, err = f.safeDialContext(t.Context(), "tcp", "metadata.google.internal:443")
+	if err == nil || !strings.Contains(err.Error(), "cloud metadata endpoint") {
+		t.Fatalf("safeDialContext = %v, want a metadata-name refusal", err)
+	}
+}
+
 func TestSafeDialContextDeniesImmutableLiteralWithPrivateAllowed(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
@@ -392,7 +416,7 @@ func TestForwarderIPLiteralCannotBeRetargetedByResolver(t *testing.T) {
 		if addr != net.JoinHostPort(testPublicIP, "80") {
 			t.Fatalf("dial address = %q, want pinned literal", addr)
 		}
-	case <-time.After(time.Second):
+	case <-time.After(testwait.Deadline(3 * time.Second)):
 		t.Fatal("dial was not attempted")
 	}
 }
@@ -511,7 +535,7 @@ func TestForwarderPlaintextLocalhostServesLoopback(t *testing.T) {
 	}
 	select {
 	case <-received:
-	case <-time.After(time.Second):
+	case <-time.After(testwait.Deadline(3 * time.Second)):
 		t.Fatal("loopback localhost delivery was not served")
 	}
 }
@@ -599,7 +623,7 @@ func TestForwarderRefusesRedirectWithoutForwardingAuthorization(t *testing.T) {
 		if auth != "Bearer "+token {
 			t.Fatalf("origin Authorization = %q", auth)
 		}
-	case <-time.After(time.Second):
+	case <-time.After(testwait.Deadline(3 * time.Second)):
 		t.Fatal("origin did not receive delivery")
 	}
 	waitFor(t, func() bool { return f.Health().Failed > 0 })
@@ -822,7 +846,7 @@ func TestForwarderQueueFullDropsWithoutBlocking(t *testing.T) {
 	}
 	select {
 	case <-dialStarted:
-	case <-time.After(time.Second):
+	case <-time.After(testwait.Deadline(3 * time.Second)):
 		t.Fatal("worker did not start delivery")
 	}
 
@@ -1029,7 +1053,7 @@ func TestForwarderRetriesPendingWithoutNewEvent(t *testing.T) {
 	}
 	select {
 	case <-received:
-	case <-time.After(2 * time.Second):
+	case <-time.After(testwait.Deadline(2 * time.Second)):
 		t.Fatal("pending event was not retried")
 	}
 	waitFor(t, func() bool { return f.Health().Delivered == 1 })
@@ -1071,7 +1095,7 @@ func TestForwarderRetriesSpoolAppendWithoutDroppingAcceptedEvent(t *testing.T) {
 	}
 	select {
 	case <-received:
-	case <-time.After(2 * time.Second):
+	case <-time.After(testwait.Deadline(2 * time.Second)):
 		t.Fatal("accepted event was not delivered after spool recovery")
 	}
 	waitFor(t, func() bool { return f.Health().Delivered == 1 })
@@ -1245,7 +1269,7 @@ func TestForwarderDropsUnencodableEventWithoutBlocking(t *testing.T) {
 		if seq != 2 {
 			t.Fatalf("delivered sequence %d, want the good event (2)", seq)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(testwait.Deadline(2 * time.Second)):
 		t.Fatal("good event was blocked behind the unencodable one")
 	}
 	waitFor(t, func() bool { return f.Health().Dropped == 1 })
@@ -1346,7 +1370,7 @@ func TestCloseAbortsInFlightDeliveryPromptly(t *testing.T) {
 	}
 	select {
 	case <-entered:
-	case <-time.After(3 * time.Second):
+	case <-time.After(testwait.Deadline(3 * time.Second)):
 		t.Fatal("delivery did not reach the endpoint")
 	}
 	done := make(chan struct{})
@@ -1356,7 +1380,7 @@ func TestCloseAbortsInFlightDeliveryPromptly(t *testing.T) {
 	}()
 	select {
 	case <-done:
-	case <-time.After(5 * time.Second):
+	case <-time.After(testwait.Deadline(5 * time.Second)):
 		t.Fatal("Close blocked on in-flight delivery instead of cancelling it")
 	}
 }

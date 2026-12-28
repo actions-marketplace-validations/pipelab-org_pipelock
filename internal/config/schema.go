@@ -97,6 +97,7 @@ const (
 	ValidatorMod97 = "mod97"
 	ValidatorABA   = "aba"
 	ValidatorWIF   = "wif"
+	ValidatorXprv  = "xprv"
 	ValidatorDEA   = "dea"
 	ValidatorNPI   = "npi"
 )
@@ -124,8 +125,8 @@ const (
 
 // Header mode constants for request body scanning.
 const (
-	HeaderModeSensitive = "sensitive" // scan only explicitly listed headers
-	HeaderModeAll       = "all"       // scan all headers except ignore list
+	HeaderModeSensitive = "sensitive" // full DLP on listed headers; core DLP on other forwarded values
+	HeaderModeAll       = "all"       // full DLP except ignore list; core DLP on every forwarded value
 )
 
 // MCP tool provenance verification mode constants.
@@ -448,12 +449,14 @@ type Config struct {
 	Suppress                 []SuppressEntry         `yaml:"suppress"`
 	FetchProxy               FetchProxy              `yaml:"fetch_proxy"`
 	ForwardProxy             ForwardProxy            `yaml:"forward_proxy"`
+	EgressProxy              EgressProxy             `yaml:"egress_proxy,omitempty" json:"EgressProxy,omitzero"`
 	WebSocketProxy           WebSocketProxy          `yaml:"websocket_proxy"`
 	DLP                      DLP                     `yaml:"dlp"`
 	CanaryTokens             CanaryTokens            `yaml:"canary_tokens"`
 	ResponseScanning         ResponseScanning        `yaml:"response_scanning"`
 	MCPInputScanning         MCPInputScanning        `yaml:"mcp_input_scanning"`
 	MCPToolScanning          MCPToolScanning         `yaml:"mcp_tool_scanning"`
+	MCPDoor                  MCPDoor                 `yaml:"mcp_door" json:"MCPDoor,omitzero"`
 	MCPIdentities            []MCPIdentity           `yaml:"mcp_identities" json:"MCPIdentities,omitempty"`
 	MCPDataClassLabels       MCPDataClassLabels      `yaml:"mcp_data_class_labels" json:"-"`
 	MCPToolPolicy            MCPToolPolicy           `yaml:"mcp_tool_policy"`
@@ -483,8 +486,8 @@ type Config struct {
 	FileSentry               FileSentry              `yaml:"file_sentry"`
 	Sandbox                  Sandbox                 `yaml:"sandbox"`
 	FlightRecorder           FlightRecorder          `yaml:"flight_recorder"`
-	EvidenceProvenance       EvidenceProvenance      `yaml:"evidence_provenance" json:"-"` // startup-only private commitment keyring; no producer consumes it yet
-	DashboardSnapshot        DashboardSnapshot       `yaml:"dashboard_snapshot" json:"-"`  // operational dashboard read-model snapshot, excluded from canonical policy hash
+	EvidenceProvenance       EvidenceProvenance      `yaml:"evidence_provenance" json:"-"`          // startup-only private commitment keyring; no producer consumes it yet
+	DashboardSnapshot        DashboardSnapshot       `yaml:"dashboard_snapshot,omitempty" json:"-"` // operational dashboard read-model snapshot, excluded from canonical policy hash
 	MCPBinaryIntegrity       MCPBinaryIntegrity      `yaml:"mcp_binary_integrity"`
 	MCPToolProvenance        MCPToolProvenance       `yaml:"mcp_tool_provenance"`
 	BehavioralBaseline       BehavioralBaseline      `yaml:"behavioral_baseline"`
@@ -554,9 +557,13 @@ type Config struct {
 	// Validation consults them solely to name the real cause when another
 	// setting refers to a profile that was disabled; they never make a
 	// disabled profile count as declared.
-	LicenseDisabledAgents   map[string][]string `yaml:"-" json:"-"`
-	LicenseDisabledReason   string              `yaml:"-" json:"-"`
-	LicenseIntermediateCert []byte              `yaml:"-" json:"-"`
+	LicenseDisabledAgents map[string][]string `yaml:"-" json:"-"`
+	LicenseDisabledReason string              `yaml:"-" json:"-"`
+	// hasStrictAgentInheritingRequestLimit remembers whether the loaded YAML
+	// declared any strict agent profile without its own rate_limit block before
+	// EnforceLicenseGate could strip unlicensed named profiles.
+	hasStrictAgentInheritingRequestLimit bool
+	LicenseIntermediateCert              []byte `yaml:"-" json:"-"`
 	// LicenseIntermediateLoadError records a configured cert file that could
 	// not be loaded. LicenseIntermediateCert stays non-empty in that state so
 	// verification fails closed instead of silently downgrading to root-only.
@@ -600,6 +607,10 @@ type Config struct {
 
 	// Load-time advisories only; never participate in effective policy identity.
 	mcpCompatibilityWarnings []Warning
+
+	// inactiveLanguageRules holds shipped wording rules found in this config
+	// that don't run because the config doesn't ask for the built-in rules.
+	inactiveLanguageRules []ResponseScanPattern
 
 	// Expired scanner declarations retained only for lifecycle diagnostics.
 	lapsedScannerExceptions []Warning
@@ -720,9 +731,11 @@ type MCPInputScanning struct {
 	ResponseTimeoutSeconds int `yaml:"response_timeout_seconds"`
 }
 
-// MCPToolScanning configures scanning of MCP tool descriptions for poisoning
-// and drift detection. Scans tools/list responses for hidden instructions
-// in tool definitions and tracks description hashes to detect rug pulls.
+// MCPToolScanning configures scanning of tools/list responses. It tracks
+// definition hashes to detect rug pulls and checks tool names for lookalikes.
+// The built-in phrase rules for descriptions and parameter names run only when
+// prompt_injection_detection asks for them. An operator's response rules and
+// other publishers' tool rules read tool text without that.
 type MCPToolScanning struct {
 	Enabled     bool   `yaml:"enabled"`
 	Action      string `yaml:"action"`       // warn, block
@@ -800,8 +813,11 @@ type MCPDataClassLabels struct {
 // MCPResponseServerTrust assigns a response trust class to one named MCP
 // server. The server name must match the proxy's --server-name value.
 type MCPResponseServerTrust struct {
-	Server string `yaml:"server"`
-	Trust  string `yaml:"trust"` // untrusted, reasoning
+	// PartialNetworkResults has no effect and is accepted for older configs.
+	// Listings it applied to are delivered whole.
+	PartialNetworkResults bool   `yaml:"partial_network_results,omitempty" json:",omitempty"`
+	Server                string `yaml:"server"`
+	Trust                 string `yaml:"trust"` // untrusted, reasoning
 }
 
 // RedirectProfile defines a local executable to invoke when a tool call
@@ -839,6 +855,11 @@ type MCPToolPolicy struct {
 	// warn (default) or block. Either way the verdict names
 	// incomplete_pair_check.
 	OnIncompleteCheck string `yaml:"on_incomplete_check,omitempty" json:"on_incomplete_check,omitempty"`
+	// BuiltInRules is set at load when the section names an action but neither
+	// `enabled` nor rules. The MCP modes then supply the built-in rules under
+	// that action. It is JSON-visible so the policy hash tells this apart from
+	// an explicit `enabled: false` with the same action.
+	BuiltInRules bool `yaml:"-" json:"built_in_rules,omitempty"`
 }
 
 // DeferConfig configures per-action held authorization for supported MCP
@@ -886,6 +907,8 @@ func (p *DeferResolutionPolicy) HasAffirmativeSignal() bool {
 // ArgKey optionally scopes ArgPattern to values under matching top-level argument
 // keys only. Without ArgKey, ArgPattern matches against ALL argument values.
 type ToolPolicyRule struct {
+	Callers          []MCPDoorEnrollment    `yaml:"callers,omitempty" json:"callers,omitempty"`
+	ExceptCallers    []MCPDoorEnrollment    `yaml:"except_callers,omitempty" json:"except_callers,omitempty"`
 	Name             string                 `yaml:"name"`
 	ToolPattern      string                 `yaml:"tool_pattern"`                 // regex matching tool name
 	ArgPattern       string                 `yaml:"arg_pattern"`                  // regex matching argument values (optional)
@@ -904,14 +927,14 @@ type ToolPolicyRule struct {
 
 const ToolPolicyArgSourcePatchTargets = "patch_targets"
 
-// ResponseScanning configures scanning of fetched page content for prompt injection.
+// ResponseScanning configures inspection of responses, and the wording rules run on them.
 type ResponseScanning struct {
 	Enabled                        bool                          `yaml:"enabled"`
-	Action                         string                        `yaml:"action"`              // strip, warn, block, ask
-	AskTimeoutSeconds              int                           `yaml:"ask_timeout_seconds"` // timeout for HITL prompt (default 30)
-	IncludeDefaults                *bool                         `yaml:"include_defaults"`    // nil/true: merge user patterns with defaults; false: user patterns only
+	Action                         string                        `yaml:"action"`              // strip, warn, block (legacy ask is deprecated and fails closed as block)
+	AskTimeoutSeconds              int                           `yaml:"ask_timeout_seconds"` // deprecated no-op retained for backward-compatible config loading
+	IncludeDefaults                *bool                         `yaml:"include_defaults"`    // with the built-in wording rules on, nil/true adds the standard ones to these patterns and false doesn't
 	Patterns                       []ResponseScanPattern         `yaml:"patterns"`
-	ExemptDomains                  []string                      `yaml:"exempt_domains"`                                      // responses from these hosts skip injection scanning (DLP still applies)
+	ExemptDomains                  []string                      `yaml:"exempt_domains"`                                      // trusted hosts: eligible forward and TLS-intercepted responses stream unscanned; on fetch, reverse and WebSocket, wording matches only warn
 	SizeExemptDomains              []string                      `yaml:"size_exempt_domains"`                                 // trusted hosts whose oversized responses get a larger bounded whole-buffer scan
 	SizeExemptScanMaxBytes         int                           `yaml:"size_exempt_scan_max_bytes"`                          // per-response in-memory ceiling for over-cap size-exempt responses
 	SizeExemptScanLimits           []ResponseSizeScanLimit       `yaml:"size_exempt_scan_limits,omitempty" json:",omitempty"` // expiring exact-host ceilings; all response scans still run
@@ -1058,7 +1081,7 @@ type ResponseScanPattern struct {
 	Regex         string `yaml:"regex"`
 	Bundle        string `yaml:"-"` // set by rules loader, not from YAML
 	BundleVersion string `yaml:"-"` // set by rules loader, not from YAML
-	Compiled      bool   `yaml:"-"` // true for patterns created in Defaults()
+	Compiled      bool   `yaml:"-"` // true for the built-in patterns
 }
 
 // ForwardProxy configures HTTP CONNECT and absolute-URI forward proxy support.
@@ -1071,10 +1094,15 @@ type ForwardProxy struct {
 	SNIVerification        *bool    `yaml:"sni_verification"`
 	SNIRequireTLS          *bool    `yaml:"sni_require_tls"`
 	RedirectWebSocketHosts []string `yaml:"redirect_websocket_hosts"`
+	// ConnectPorts, when non-empty, limits CONNECT tunnels to these TCP
+	// ports. Empty admits any port. It restricts which ports a tunnel may
+	// open; it does not make the tunnel's payload visible.
+	ConnectPorts []int `yaml:"connect_ports" json:"ConnectPorts,omitempty"`
 }
 
 // TLSInterception configures CONNECT tunnel decryption for body/header scanning.
 type TLSInterception struct {
+	CRLURL             string   `yaml:"crl_url" json:"CRLURL,omitempty"`
 	Enabled            bool     `yaml:"enabled"`
 	CACertPath         string   `yaml:"ca_cert"`
 	CAKeyPath          string   `yaml:"ca_key"`
@@ -1214,13 +1242,13 @@ type FetchProxy struct {
 
 // Monitoring configures IPC channel anomaly detection.
 type Monitoring struct {
-	MaxURLLength               int      `yaml:"max_url_length"`
-	EntropyThreshold           float64  `yaml:"entropy_threshold"`
-	SubdomainEntropyThreshold  float64  `yaml:"subdomain_entropy_threshold"` // separate threshold for subdomain labels (default 4.0, lower than query params)
-	MaxReqPerMinute            int      `yaml:"max_requests_per_minute"`
-	MaxDataPerMinute           int      `yaml:"max_data_per_minute"` // bytes per domain per minute (0 = disabled)
-	Blocklist                  []string `yaml:"blocklist"`
-	SubdomainEntropyExclusions []string `yaml:"subdomain_entropy_exclusions"` // domains excluded from subdomain entropy checks (exact or *.example.com wildcard)
+	MaxURLLength               int          `yaml:"max_url_length"`
+	EntropyThreshold           float64      `yaml:"entropy_threshold"`
+	SubdomainEntropyThreshold  float64      `yaml:"subdomain_entropy_threshold"` // separate threshold for subdomain labels (default 4.0, lower than query params)
+	MaxReqPerMinute            RequestLimit `yaml:"max_requests_per_minute"`     // requests per site per minute; `unlimited` turns it off
+	MaxDataPerMinute           int          `yaml:"max_data_per_minute"`         // bytes per domain per minute (0 = disabled)
+	Blocklist                  []string     `yaml:"blocklist"`
+	SubdomainEntropyExclusions []string     `yaml:"subdomain_entropy_exclusions"` // domains excluded from subdomain entropy checks (exact or *.example.com wildcard)
 	// QueryEntropyExclusions lists hosts whose URL query parameter keys and
 	// values should bypass the entropy block, while subdomain and path
 	// entropy gates and DLP body scanning remain enforced. Intended for
@@ -1231,8 +1259,8 @@ type Monitoring struct {
 	// "*.example.com". An empty list (default) preserves the prior
 	// always-on query entropy behavior.
 	QueryEntropyExclusions []string `yaml:"query_entropy_exclusions"`
-	// PathEntropyExclusions scopes a path-entropy exemption to one host plus a
-	// literal path prefix, leaving subdomain entropy, query entropy, DLP and
+	// PathEntropyExclusions scopes a path-entropy exemption to a host and
+	// route, leaving subdomain entropy, query entropy, DLP and
 	// SSRF enforced for the same request. Prefer this over adding a host to
 	// SubdomainEntropyExclusions for a path false positive: that list governs
 	// BOTH the path and subdomain gates, so it gives up a second detection.
@@ -1293,7 +1321,7 @@ type QueryEntropyParamExclusion struct {
 }
 
 // PathEntropyExclusion is a narrow URL-path entropy exemption for one host and
-// one literal path prefix. It affects ONLY the path-entropy gate: subdomain
+// one route. It affects ONLY the path-entropy gate: subdomain
 // entropy, query entropy, DLP and SSRF all still run for the same request.
 //
 // It exists because the path gate had no STANDALONE scoped exemption. Two
@@ -1313,16 +1341,40 @@ type QueryEntropyParamExclusion struct {
 // that value back, can still use it to carry data; verify that is not possible
 // for a route before exempting it.
 type PathEntropyExclusion struct {
-	Scheme     string `yaml:"scheme,omitempty"` // https when unset; http matches cleartext only
-	Host       string `yaml:"host"`             // exact host, or *.example.com
-	PathPrefix string `yaml:"path_prefix"`      // literal prefix of the normalized path, e.g. /document/d/
-	Reason     string `yaml:"reason,omitempty"` // why this route is exempt, for the operator reading it later
-	Owner      string `yaml:"owner,omitempty"`
-	Expires    string `yaml:"expires,omitempty"`
+	Scheme         string `yaml:"scheme,omitempty"`                             // https when unset; http matches cleartext only
+	Host           string `yaml:"host"`                                         // exact host, or *.example.com
+	PathPrefix     string `yaml:"path_prefix"`                                  // literal prefix of the escaped path, e.g. /document/d/
+	GoogleEditorID bool   `yaml:"google_editor_id,omitempty" json:",omitempty"` // skip one ID segment on a shipped Google route
+	GraphItemID    bool   `yaml:"graph_item_id,omitempty" json:",omitempty"`    // skip one validated Graph item ID
+	GraphDriveID   bool   `yaml:"graph_drive_id,omitempty" json:",omitempty"`   // skip one validated Graph drive ID
+	Reason         string `yaml:"reason,omitempty"`                             // why this route is exempt, for the operator reading it later
+	Owner          string `yaml:"owner,omitempty"`
+	Expires        string `yaml:"expires,omitempty"`
+}
+
+// RouteScope describes the exclusion without including a request's identifier.
+func (e PathEntropyExclusion) RouteScope() string {
+	scheme := e.Scheme
+	if scheme == "" {
+		scheme = QueryEntropyParamDefaultScheme
+	}
+	scope := scheme + "://" + e.Host + e.PathPrefix
+	if e.GoogleEditorID {
+		scope += " (Google editor ID segment only)"
+	}
+	if e.GraphDriveID && e.GraphItemID {
+		scope += " (Microsoft Graph drive and item ID segments only)"
+	} else if e.GraphItemID {
+		scope += " (Microsoft Graph item ID segment only)"
+	} else if e.GraphDriveID {
+		scope += " (Microsoft Graph drive ID segment only)"
+	}
+	return scope
 }
 
 // DLP configures data loss prevention scanning.
 type DLP struct {
+	CardBareAction     string       `yaml:"card_bare_action"` // block (default) or warn for possible card numbers: uncorroborated bare digit runs in text
 	ScanEnv            bool         `yaml:"scan_env"`
 	SecretsFile        string       `yaml:"secrets_file"`
 	MinEnvSecretLength int          `yaml:"min_env_secret_length"` // minimum env var length for leak detection (default 16)
@@ -1360,6 +1412,12 @@ type DLPPattern struct {
 	// CredentialURLWhitespaceGrammar is set only by the built-in default
 	// registry. It is runtime provenance, not an operator-facing setting.
 	CredentialURLWhitespaceGrammar bool `yaml:"-"`
+	// BuiltInCreditCard is set only by the built-in default registry and
+	// restored by the loader for exact unmodified copies when defaults are
+	// included (so shipped YAML presets retain it while explicit
+	// include_defaults: false configs and operator-constructed rules do not).
+	// It is runtime provenance, not an operator-facing setting.
+	BuiltInCreditCard bool `yaml:"-" json:"-"`
 }
 
 // AddressProtection configures crypto address poisoning detection.
@@ -1433,6 +1491,12 @@ type LoggingConfig struct {
 	IncludeBlocked bool   `yaml:"include_blocked"`
 	// RedactSecrets is reserved for future use (v0.2.0).
 	// Currently parsed from config but not enforced.
+}
+
+// RecordsBlockedToFile reports whether refusals are appended to a file that
+// `pipelock explain event` can read later.
+func (l LoggingConfig) RecordsBlockedToFile() bool {
+	return l.IncludeBlocked && l.File != "" && (l.Output == OutputFile || l.Output == OutputBoth)
 }
 
 // SessionProfiling configures per-session behavioral analysis.
@@ -1559,9 +1623,9 @@ type RequestBodyScanning struct {
 	MaxBodyBytes              int                               `yaml:"max_body_bytes"`                                                             // fail-closed above this limit
 	ScanHeaders               bool                              `yaml:"scan_headers"`                                                               // scan request headers for DLP
 	IssuerBoundSessionCookies bool                              `yaml:"issuer_bound_session_cookies" json:"issuer_bound_session_cookies,omitempty"` // default true; skip cookie pairs returned to their intercepted HTTPS issuer
-	HeaderMode                string                            `yaml:"header_mode"`                                                                // "sensitive" (listed headers) or "all" (everything except ignore list)
-	SensitiveHeaders          []string                          `yaml:"sensitive_headers"`                                                          // headers to scan in sensitive mode
-	IgnoreHeaders             []string                          `yaml:"ignore_headers"`                                                             // headers to skip in all mode
+	HeaderMode                string                            `yaml:"header_mode"`                                                                // full DLP selection: "sensitive" or "all"; forwarded values retain core DLP
+	SensitiveHeaders          []string                          `yaml:"sensitive_headers"`                                                          // headers receiving full DLP in sensitive mode
+	IgnoreHeaders             []string                          `yaml:"ignore_headers"`                                                             // headers skipping non-core DLP in all mode; forwarded values retain core DLP
 	ContentEntropyEnabled     bool                              `yaml:"content_entropy_enabled"`                                                    // per-message opaque high-entropy body/frame detection
 	ContentEntropyAction      string                            `yaml:"content_entropy_action"`                                                     // warn, block
 	ContentEntropyThreshold   float64                           `yaml:"content_entropy_threshold"`                                                  // Shannon entropy bits per character (0,8]; non-positive fails validation while enabled
@@ -1569,7 +1633,7 @@ type RequestBodyScanning struct {
 	ContentEntropyExclusions  []EntropyHostExclusion            `yaml:"content_entropy_exclusions"`  // host patterns (string, or mapping with expires) exempt from per-message content entropy only
 	ContentEntropyWarnRoutes  []RequestBodyEntropyWarnRoute     `yaml:"content_entropy_warn_routes"` // exact-path or path-prefix HTTPS routes where entropy findings warn; all other scanners remain enforced
 	SigV4CredentialRoutes     []RequestBodySigV4CredentialRoute `yaml:"sigv4_credential_routes"`     // exact HTTPS body routes allowed to carry structurally valid presigned URLs
-	TrustedHosts              []string                          `yaml:"trusted_hosts"`               // destinations where request-body injection findings and fully redacted critical DLP follow the configured action instead of hard blocking; scanning still runs
+	TrustedHosts              []string                          `yaml:"trusted_hosts"`               // destinations where fully redacted critical DLP follows the configured action instead of hard blocking; scanning still runs and wording follows request_body_scanning.action on every destination
 }
 
 // RequestBodyEntropyWarnRoute is a narrow, expiring operator exception for
@@ -1907,6 +1971,11 @@ type AgentSessionProf struct {
 	AnomalyAction string `yaml:"anomaly_action,omitempty"`
 }
 
+const (
+	ReceiptFormatLegacy = "legacy"
+	ReceiptFormatV3     = "v3"
+)
+
 // BudgetConfig defines per-agent request budgets. Zero values mean unlimited.
 type BudgetConfig struct {
 	MaxRequestsPerSession      int                `yaml:"max_requests_per_session,omitempty"`
@@ -1932,6 +2001,7 @@ type BudgetConfig struct {
 
 // FlightRecorder configures the tamper-evident evidence recording system.
 type FlightRecorder struct {
+	ReceiptFormat               string                       `yaml:"receipt_format,omitempty" json:"-"` // restart-only
 	Enabled                     bool                         `yaml:"enabled"`
 	Dir                         string                       `yaml:"dir"`
 	ReceiptChains               int                          `yaml:"receipt_chains" json:"-"`                  // independent signed receipt chains (0=legacy default of 1; restart-only)
@@ -1950,8 +2020,16 @@ type FlightRecorder struct {
 	PostureSignerKey            string                       `yaml:"posture_signer_key" json:"-"`              // pinned Ed25519 public key or public-key file for required containment evidence
 	PostureSignerPublicKey      ed25519.PublicKey            `yaml:"-" json:"-"`                               // parsed at validation; runtime must not reopen PostureSignerKey
 	Completeness                FlightRecorderCompleteness   `yaml:"completeness" json:"-"`                    // restart-only evidence completeness knobs
-	EvidenceHealth              FlightRecorderEvidenceHealth `yaml:"evidence_health" json:"-"`                 // process-local evidence health monitoring
-	Anchor                      FlightRecorderAnchor         `yaml:"anchor" json:"-"`                          // optional runtime receipt-chain anchoring
+	EvidenceHealth              FlightRecorderEvidenceHealth `yaml:"evidence_health,omitempty" json:"-"`       // process-local evidence health monitoring
+	Anchor                      FlightRecorderAnchor         `yaml:"anchor,omitempty" json:"-"`                // optional runtime receipt-chain anchoring
+}
+
+// EffectiveReceiptFormat returns the configured format with the legacy default.
+func (f FlightRecorder) EffectiveReceiptFormat() string {
+	if f.ReceiptFormat == "" {
+		return ReceiptFormatLegacy
+	}
+	return f.ReceiptFormat
 }
 
 // ReceiptChainCount resolves the legacy omitted/zero setting to one chain.
@@ -2237,7 +2315,10 @@ type MediationEnvelopeReplayCache struct {
 type TaintConfig struct {
 	Enabled                bool                 `yaml:"enabled"`
 	AllowlistedDomains     []string             `yaml:"allowlisted_domains"`
+	ExternalMCPServers     []string             `yaml:"external_mcp_servers,omitempty" json:"external_mcp_servers,omitempty"`
 	TrustedMCPServers      []string             `yaml:"trusted_mcp_servers" json:"trusted_mcp_servers,omitempty"`
+	MCPHTTPEndpoints       []string             `yaml:"mcp_http_endpoints,omitempty" json:"mcp_http_endpoints,omitempty"`
+	MCPToolClasses         map[string]string    `yaml:"mcp_tool_classes,omitempty" json:"mcp_tool_classes,omitempty"`
 	ProtectedPaths         []string             `yaml:"protected_paths"`
 	ElevatedPaths          []string             `yaml:"elevated_paths"`
 	TrustOverrides         []TaintTrustOverride `yaml:"trust_overrides"`
@@ -2261,14 +2342,47 @@ func (c *Config) TaintTrustsMCPServer(serverName string) bool {
 	return false
 }
 
+// TaintDeclaresExternalMCPServer reports an operator-declared external source.
+func (c *Config) TaintDeclaresExternalMCPServer(serverName string) bool {
+	serverName = strings.TrimSpace(serverName)
+	if c == nil || serverName == "" {
+		return false
+	}
+	for _, name := range c.Taint.ExternalMCPServers {
+		if strings.TrimSpace(name) == serverName {
+			return true
+		}
+	}
+	return false
+}
+
+// TaintTrustOverrideGraphQL constrains an HTTP taint trust override to
+// GraphQL-over-HTTP JSON bodies whose every extracted operation has one of the
+// allowed OperationTypes (for example, ["query"] for read-only access). Parse
+// errors, opaque operations (such as APQ hashes), empty operation sets, and
+// any disallowed operation in a document or batch fail closed.
+type TaintTrustOverrideGraphQL struct {
+	OperationTypes []string `yaml:"operation_types"`
+}
+
 // TaintTrustOverride grants a narrow, expiring trust exemption.
 type TaintTrustOverride struct {
-	Scope       string    `yaml:"scope"`
-	SourceMatch string    `yaml:"source_match"`
-	ActionMatch string    `yaml:"action_match"`
-	ExpiresAt   time.Time `yaml:"expires_at"`
-	GrantedBy   string    `yaml:"granted_by"`
-	Reason      string    `yaml:"reason"`
+	Scope        string                     `yaml:"scope"`
+	SourceMatch  string                     `yaml:"source_match"`
+	ActionMatch  string                     `yaml:"action_match"`
+	AfterHostile bool                       `yaml:"after_hostile,omitempty" json:"after_hostile,omitempty"`
+	GraphQL      *TaintTrustOverrideGraphQL `yaml:"graphql,omitempty" json:",omitempty"`
+	JSONFields   map[string][]string        `yaml:"json_fields,omitempty" json:",omitempty"`
+	FormFields   map[string][]string        `yaml:"form_fields,omitempty" json:",omitempty"`
+	ExpiresAt    time.Time                  `yaml:"expires_at"`
+	GrantedBy    string                     `yaml:"granted_by"`
+	Reason       string                     `yaml:"reason"`
+}
+
+// HasHTTPBodyConstraints reports whether the override requires inspecting an
+// HTTP request body before it can match.
+func (o TaintTrustOverride) HasHTTPBodyConstraints() bool {
+	return o.GraphQL != nil || o.JSONFields != nil || o.FormFields != nil
 }
 
 // MCPBinaryIntegrity configures pre-spawn hash verification for MCP subprocesses.
@@ -2389,13 +2503,13 @@ const DefaultMaxImageBytes int64 = 5 * 1024 * 1024 // 5 MiB
 // (image/audio/video Content-Type). Pipelock is not a multimodal inspector:
 // it cannot catch instructions embedded in pixels, audio frames, or video.
 // Instead this section reduces exposure by stripping unused media types,
-// enforcing size limits (decompression bomb defense), surgically removing
-// metadata from allowed image types, and emitting exposure events so
+// checking that an image is the format it claims, enforcing size limits, and
+// emitting exposure events so
 // downstream taint / approval systems can react to rich media reaching an
 // agent before a sensitive action.
 //
-// Boolean fields use *bool with nil-means-security-default semantics: omitting
-// a field from YAML must produce the protective default, not the zero value.
+// Boolean fields use *bool so omitting a field from YAML produces the
+// documented default, not the zero value.
 // Validate 6 states per boolean per the hard rule: omitted, YAML null/blank,
 // explicit false, explicit true, reload with change, reload without change.
 type MediaPolicy struct {
@@ -2405,7 +2519,7 @@ type MediaPolicy struct {
 	Enabled *bool `yaml:"enabled,omitempty"`
 
 	// StripImages rejects all image/* Content-Type responses when true.
-	// nil = false (default: allow images, strip metadata). Set true for
+	// nil = false (default: allow images). Set true for
 	// strict-mode agents that should never receive any image content.
 	StripImages *bool `yaml:"strip_images,omitempty"`
 
@@ -2420,16 +2534,25 @@ type MediaPolicy struct {
 	StripVideo *bool `yaml:"strip_video,omitempty"`
 
 	// AllowedImageTypes limits which image media types pass when StripImages
-	// is false. Empty means the default set (PNG, JPEG). SVG is
+	// is false. Empty means DefaultAllowedImageTypes. SVG is
 	// intentionally excluded because SVG is active content handled by the
 	// browser shield pipeline, not a static image.
 	AllowedImageTypes []string `yaml:"allowed_image_types,omitempty"`
 
-	// StripImageMetadata surgically removes EXIF/XMP/IPTC/ICC metadata from
-	// allowed image responses without touching pixel data. nil = true
-	// (default: strip). Uses byte-level marker/chunk parsing, never decode
-	// + re-encode, so the forwarded image is pixel-identical.
+	// StripImageMetadata removes JPEG APP1/APP2/APP13 segments and PNG text/eXIf
+	// chunks. nil = false (default: deliver the image unchanged). It only
+	// touches images the agent receives, so it doesn't stop a secret leaving;
+	// request scanning does. Removing the EXIF orientation tag or color
+	// profile can change how a picture looks.
 	StripImageMetadata *bool `yaml:"strip_image_metadata,omitempty"`
+
+	// DeliverCheckedSVG delivers an SVG response that passes the strict SVG
+	// check when Browser Shield isn't rewriting that host. nil = true. The
+	// check refuses scripts, handlers, outside fetches and anything it can't
+	// parse, and the SVG is delivered byte for byte. Set false to refuse every
+	// SVG that Browser Shield doesn't handle. SVG in an MCP tool result is
+	// refused either way while media policy is on.
+	DeliverCheckedSVG *bool `yaml:"deliver_checked_svg,omitempty"`
 
 	// MaxImageBytes rejects image responses larger than this size in bytes,
 	// measured at ingest before any parsing. Protects against decompression
@@ -2442,19 +2565,20 @@ type MediaPolicy struct {
 	LogMediaExposure *bool `yaml:"log_media_exposure,omitempty"`
 }
 
-// DefaultAllowedImageTypes is the media type whitelist applied when
-// MediaPolicy.AllowedImageTypes is empty. Scoped to the formats the
-// metadata stripper can actually sanitize (JPEG, PNG). GIF and WebP are
-// intentionally excluded by default because internal/media.StripMetadata
-// does not yet parse their chunk formats - admitting them here would
-// pass through any embedded metadata (XMP in WebP, comment blocks in
-// GIF) without stripping. Operators who accept that trade-off can add
-// them explicitly via media_policy.allowed_image_types. SVG is excluded
-// unconditionally: it is active content handled by the browser shield
-// pipeline, not a raster image safe to forward byte-for-byte.
+// DefaultAllowedImageTypes lists the image types delivered when
+// MediaPolicy.AllowedImageTypes is empty: the static formats ordinary web
+// pages use. internal/media checks that a body declared as one of these
+// carries an allowed image format, so the label can't admit other content.
+// SVG is never listed: it is active content, delivered only after the SVG
+// check (DeliverCheckedSVG or Browser Shield).
 var DefaultAllowedImageTypes = []string{
 	"image/png",
 	"image/jpeg",
+	"image/webp",
+	"image/avif",
+	"image/gif",
+	"image/x-icon",
+	"image/vnd.microsoft.icon",
 }
 
 // ScanAPI configures the evaluation-plane HTTP listener.

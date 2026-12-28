@@ -284,6 +284,7 @@ func TestA2AOverflowPassIncompleteCredentialScanBlocks(t *testing.T) {
 	})
 	for live := 0; live <= total; live++ {
 		t.Run(fmt.Sprintf("live=%d", live), func(t *testing.T) {
+			t.Parallel()
 			var result A2AScanResult
 			blocks := a2aOverflowPass(&expiringA2AContext{Context: context.Background(), live: live}, body, sc, &result)
 			if live == total {
@@ -302,8 +303,9 @@ func TestA2AOverflowPassIncompleteCredentialScanBlocks(t *testing.T) {
 func TestA2AOverflowDeadlineDuringScanBlocks(t *testing.T) {
 	sc := testA2AScanner(t)
 	t.Cleanup(sc.Close)
-	for kind, value := range map[string]string{"benign": "hello", "credential": a2aOverflowValues()["credential"]} {
-		body := []byte(a2aWideBody(10500, value))
+	values := map[string]string{"benign": "hello", "credential": a2aOverflowValues()["credential"]}
+	for _, kind := range []string{"benign", "credential"} {
+		body := []byte(a2aWideBody(10500, values[kind]))
 		scan := func(ctx context.Context) A2AScanResult {
 			cfg := enabledA2ACfg()
 			cfg.Action = config.ActionWarn
@@ -312,6 +314,7 @@ func TestA2AOverflowDeadlineDuringScanBlocks(t *testing.T) {
 		total := countA2AContextChecks(func(ctx context.Context) { scan(ctx) })
 		for live := 0; live < total; live++ {
 			t.Run(fmt.Sprintf("%s/live=%d", kind, live), func(t *testing.T) {
+				t.Parallel()
 				got := scan(&expiringA2AContext{Context: context.Background(), live: live})
 				if got.Clean || got.Action != config.ActionBlock || got.ScanError == "" {
 					t.Fatalf("scan whose deadline expired must block under warn: %+v", got)
@@ -319,6 +322,7 @@ func TestA2AOverflowDeadlineDuringScanBlocks(t *testing.T) {
 			})
 		}
 		t.Run(kind+"/complete", func(t *testing.T) {
+			t.Parallel()
 			got := scan(context.Background())
 			want := config.ActionWarn
 			if kind == "credential" {
@@ -589,5 +593,18 @@ func TestA2AOverflowRepeatedKeyBudget(t *testing.T) {
 	}
 	if _, limited := a2aKeyCardMatches(context.Background(), sc, repeats, &limit); limited || limit != 0 {
 		t.Fatalf("repeated copies of one key view must cost one scan: limited=%v limit=%d", limited, limit)
+	}
+}
+
+func TestA2AKeyCardMatchesKeepsWarnings(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Internal = nil
+	cfg.DLP.ScanEnv = false
+	cfg.DLP.Patterns = []config.DLPPattern{{Name: "Custom token", Regex: `TOKEN[0-9]{8}`, Severity: config.SeverityHigh, Action: config.ActionWarn}}
+	sc := scanner.MustNew(cfg)
+	t.Cleanup(sc.Close)
+	matches, limited := a2aKeyCardMatches(t.Context(), sc, []extract.DLPAtom{{Text: "TOKEN12345678", Card: "TOKEN12345678", Key: true}}, nil)
+	if limited || len(matches) != 1 || matches[0].PatternName != "Custom token" || !matches[0].IsInformational() {
+		t.Fatalf("key warning lost: %+v limited=%v", matches, limited)
 	}
 }

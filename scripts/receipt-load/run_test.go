@@ -20,7 +20,7 @@ func smallOptions(t *testing.T, binary string) options {
 	retainOnFailure(t, out)
 	return options{
 		binary: binary, out: out, rules: rulesEmpty, requests: 40, warmup: 10, concurrency: 4,
-		chains: 1, seed: 1, window: 50 * time.Millisecond, readyTimeout: 10 * time.Second, shutdownTimeout: 20 * time.Second,
+		chains: 1, seed: 1, window: 50 * time.Millisecond, readyTimeout: 10 * time.Second, requestTimeout: 30 * time.Second, shutdownTimeout: 20 * time.Second,
 	}
 }
 
@@ -54,6 +54,9 @@ func TestShutdownFailureStillWritesResult(t *testing.T) {
 		t.Fatalf("runMode: %v", err)
 	}
 	got := readResult(t, filepath.Join(opt.out, modeOff))
+	if got.Inputs.RequestTimeoutSeconds != opt.requestTimeout.Seconds() {
+		t.Fatalf("recorded request timeout = %v, want %v", got.Inputs.RequestTimeoutSeconds, opt.requestTimeout.Seconds())
+	}
 	if got.Inputs.ReadyTimeoutSeconds != opt.readyTimeout.Seconds() {
 		t.Fatalf("recorded readiness timeout = %v, want %v", got.Inputs.ReadyTimeoutSeconds, opt.readyTimeout.Seconds())
 	}
@@ -170,6 +173,17 @@ func TestPerformanceFailureHasItsOwnExitCode(t *testing.T) {
 	}
 }
 
+func TestRunNonceIsDigits(t *testing.T) {
+	seen := map[string]bool{}
+	for range 64 {
+		nonce := newRunNonce()
+		if len(nonce) != 39 || strings.Trim(nonce, "0123456789") != "" || seen[nonce] {
+			t.Fatalf("nonce %q is not a fresh 39-digit ID", nonce)
+		}
+		seen[nonce] = true
+	}
+}
+
 func TestInterruptedRunFailsClosed(t *testing.T) {
 	opt := smallOptions(t, newFakePipelock(t, "ok"))
 	ctx, cancel := context.WithCancel(context.Background())
@@ -186,10 +200,13 @@ func TestInterruptedRunFailsClosed(t *testing.T) {
 // real proxy ----------------------------------------------------------------
 
 func TestRealRunHoldsIntegrity(t *testing.T) {
+	t.Parallel()
 	bin := realPipelock(t)
 	for _, chains := range []int{1, 2} {
 		for _, mode := range []string{modeOff, modeBest, modeRequired} {
 			t.Run(mode+"-chains-"+strconv.Itoa(chains), func(t *testing.T) {
+				t.Parallel()
+				limitRealProxy(t)
 				opt := smallOptions(t, bin)
 				opt.requests, opt.warmup, opt.concurrency, opt.chains = 100, 20, 8, chains
 				res, err := runMode(context.Background(), opt, mode)
@@ -253,6 +270,8 @@ func warmupBlocked(r *result) int {
 // The default workload signs only the destination. Request query content,
 // including the workload key and synthetic credential, must not survive.
 func TestDestinationOnlyReceiptsUseAggregateAccounting(t *testing.T) {
+	t.Parallel()
+	limitRealProxy(t)
 	bin := realPipelock(t)
 	opt := smallOptions(t, bin)
 	opt.requests, opt.warmup = 60, 10
@@ -401,6 +420,8 @@ func TestHostileHomeBundlesDoNotLoad(t *testing.T) {
 
 // A --rules directory is loaded, is recorded file by file, and is not touched.
 func TestRulesDirectoryModeRecordsBundleHashes(t *testing.T) {
+	t.Parallel()
+	limitRealProxy(t)
 	bin := realPipelock(t)
 	src := filepath.Join(t.TempDir(), "rules")
 	bundle := filepath.Join(src, "stub-bundle")

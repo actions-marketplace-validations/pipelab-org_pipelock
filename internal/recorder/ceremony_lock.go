@@ -6,9 +6,57 @@ package recorder
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+
+	"github.com/luckyPipewrench/pipelock/internal/evidencename"
 )
+
+// ErrLegacyEvidenceFormat indicates that a legacy evidence path contains
+// evidence claimed by the receipt-profile verifier.
+var ErrLegacyEvidenceFormat = evidencename.ErrReceiptProfile
+
+func legacyEvidenceFormatError(path string) error {
+	return &fs.PathError{Op: "check evidence format", Path: path, Err: evidencename.UnsupportedReceiptProfile(true)}
+}
+
+// checkedEvidenceDirs tracks this process's admitted writer locks by handle
+// and directory identity.
+//
+// A format switch requires the exclusive lock. While a shared lock is held
+// continuously, any shard a cooperating writer adds uses the legacy format.
+// Later admissions check every name and probe non-shard candidates again.
+// Reusing the shard check does not detect out-of-band changes to shard content,
+// including content added under a legacy shard name. Offline verification
+// probes those shards.
+var checkedEvidenceDirs struct {
+	sync.Mutex
+	held map[*os.File]os.FileInfo
+}
+
+// releaseEvidenceWriterLock forgets the check before giving up the lock, so no
+// caller can rely on it after an exclusive holder could have entered.
+func releaseEvidenceWriterLock(lock *os.File) error {
+	checkedEvidenceDirs.Lock()
+	delete(checkedEvidenceDirs.held, lock)
+	checkedEvidenceDirs.Unlock()
+	return errors.Join(unlockEvidenceFile(lock), lock.Close())
+}
+
+func evidenceDirFormatHeld(dir os.FileInfo) bool {
+	checkedEvidenceDirs.Lock()
+	defer checkedEvidenceDirs.Unlock()
+	for _, held := range checkedEvidenceDirs.held {
+		if os.SameFile(held, dir) {
+			return true
+		}
+	}
+	return false
+}
 
 var tryAcquireEvidenceCeremonyLock = tryLockEvidenceFileForExpiry
 
@@ -53,7 +101,7 @@ func (l *EvidenceCeremonyLock) Close() error {
 
 func acquireEvidenceWriterCeremonyLock(dir string) (*os.File, os.FileInfo, error) {
 	if !supportsEvidenceCeremonyLock() {
-		return nil, nil, nil
+		return nil, nil, checkLegacyEvidenceFormat(dir)
 	}
 	file, info, err := openEvidenceCeremonyLock(dir)
 	if err != nil {
@@ -63,7 +111,75 @@ func acquireEvidenceWriterCeremonyLock(dir string) (*os.File, os.FileInfo, error
 		_ = file.Close()
 		return nil, nil, fmt.Errorf("locking recorder against receipt ceremonies: %w", err)
 	}
+	if err := admitLockedEvidenceDir(file, info, dir); err != nil {
+		return nil, nil, errors.Join(err, unlockEvidenceFile(file), file.Close())
+	}
 	return file, info, nil
+}
+
+// admitLockedEvidenceDir checks the format of the directory lock holds and
+// records the check. A check this process already holds settles only the
+// content of the shards; every name and any other candidate is still checked.
+// It reads the locked directory itself. The caller goes on to use path, so path
+// must still name that directory; one swapped in while locking was neither
+// locked nor read.
+func admitLockedEvidenceDir(lock *os.File, info os.FileInfo, path string) error {
+	entries, err := lock.ReadDir(-1)
+	if err != nil {
+		return fmt.Errorf("checking legacy evidence directory format: %w", err)
+	}
+	slices.SortFunc(entries, func(a, b os.DirEntry) int { return strings.Compare(a.Name(), b.Name()) })
+	if err := refuseReceiptDirectoryEntriesOpened(path, entries, EvidenceReadMode{}, heldShardCheck(info), lock); err != nil {
+		return err
+	}
+	current, err := os.Stat(filepath.Clean(path))
+	if err != nil {
+		return fmt.Errorf("evidence directory changed while locking it: %w", err)
+	}
+	if !os.SameFile(current, info) {
+		return fmt.Errorf("evidence directory changed while locking it: %s", path)
+	}
+	checkedEvidenceDirs.Lock()
+	defer checkedEvidenceDirs.Unlock()
+	if checkedEvidenceDirs.held == nil {
+		checkedEvidenceDirs.held = make(map[*os.File]os.FileInfo)
+	}
+	checkedEvidenceDirs.held[lock] = info
+	return nil
+}
+
+// checkLegacyEvidenceFormat refuses a legacy write into a directory that the
+// receipt-profile verifier claims. It applies the claim rule of v3.ClaimsInput,
+// which this package cannot import: any "*.receipt-vN.jsonl" name, and receipt
+// content under a legacy candidate name. The rules live in evidencename so the
+// two cannot drift; a parity test in receiptinput fails if the loops disagree.
+//
+// A directory that does not exist yet holds no v3 files; the caller's own open
+// or create reports whether it can be used. A candidate file that cannot be read
+// leaves the directory unclassified, which refuses the write rather than risk
+// splitting one directory across formats.
+func checkLegacyEvidenceFormat(dir string) error {
+	resolved, err := filepath.EvalSymlinks(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("checking legacy evidence directory format: %w", err)
+	}
+	entries, err := os.ReadDir(resolved)
+	if err != nil {
+		return fmt.Errorf("checking legacy evidence directory format: %w", err)
+	}
+	return refuseReceiptDirectoryEntries(resolved, entries, EvidenceReadMode{})
+}
+
+func fileClaimsReceiptProfile(directory *os.File, name string) (bool, error) {
+	file, _, err := openEvidenceFileIn(directory, name)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = file.Close() }()
+	return evidencename.ProbeReceiptContent(file)
 }
 
 // WithEvidenceWriterCeremonyLock runs one non-recorder evidence write under
@@ -82,7 +198,7 @@ func WithEvidenceWriterCeremonyLock(dir string, fn func() error) (err error) {
 	}
 	defer func() {
 		recovered := recover()
-		err = errors.Join(err, unlockEvidenceFile(file), file.Close())
+		err = errors.Join(err, releaseEvidenceWriterLock(file))
 		if recovered != nil {
 			panic(recovered)
 		}
@@ -114,11 +230,10 @@ func (r *Recorder) releaseEvidenceWriterCeremonyLock() error {
 	if r.ceremonyLock == nil {
 		return nil
 	}
-	unlockErr := unlockEvidenceFile(r.ceremonyLock)
-	closeErr := r.ceremonyLock.Close()
+	err := releaseEvidenceWriterLock(r.ceremonyLock)
 	r.ceremonyLock = nil
 	r.ceremonyDir = nil
-	return errors.Join(unlockErr, closeErr)
+	return err
 }
 
 func openEvidenceCeremonyLock(dir string) (*os.File, os.FileInfo, error) {

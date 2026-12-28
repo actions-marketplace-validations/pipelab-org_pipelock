@@ -18,3 +18,9 @@
 # Windows checkout with core.autocrlf=true (the Git for Windows default) makes
 # `make lint` report every Go file as needing formatting.
 *.go text eol=lf
+
+# Native Windows CI runs this helper under Bash, which needs LF.
+scripts/ci-retry.sh text eol=lf
+
+# Compressed verdict fixtures must retain their original binary bytes.
+internal/proxy/testdata/*.jsonl.gz binary

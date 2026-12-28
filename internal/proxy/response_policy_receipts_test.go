@@ -21,8 +21,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/luckyPipewrench/pipelock/internal/blockreason"
 	"github.com/luckyPipewrench/pipelock/internal/config"
-	"github.com/luckyPipewrench/pipelock/internal/hitl"
 	"github.com/luckyPipewrench/pipelock/internal/mcp"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
@@ -59,14 +59,11 @@ func TestRequiredResponsePolicyReceiptsReverse(t *testing.T) {
 func runRequiredResponsePolicyReceipts(t *testing.T, surface string) {
 	artifactKey := installArtifactOfficialKey(t)
 	{
-		for _, shape := range []string{"media", "media relabel", "shield", "shield head", "shield warn", "a2a", "card first", "card adopt", "card signature", "scan warn", "scan strip", "scan hidden", "sse warn", "approve", "approve strip", "artifact", "passthrough"} {
+		for _, shape := range []string{"media", "media relabel", "shield", "shield head", "shield warn", "a2a", "card first", "card adopt", "card signature", "scan warn", "scan strip", "scan hidden", "sse warn", "artifact", "passthrough"} {
 			if (shape == "artifact" && surface != "forward" && surface != "intercept") || (shape == "passthrough" && surface == "fetch") {
 				continue
 			}
 			if (shape == "a2a" || strings.HasPrefix(shape, "card")) && surface != "forward" && surface != "intercept" {
-				continue
-			}
-			if strings.HasPrefix(shape, "approve") && surface != "fetch" {
 				continue
 			}
 			if shape == "sse warn" && surface == "fetch" {
@@ -83,6 +80,7 @@ func runRequiredResponsePolicyReceipts(t *testing.T, surface string) {
 						t.Run(map[bool]string{false: "single", true: "group"}[grouped]+"/"+failure, func(t *testing.T) {
 							t.Parallel()
 							cfg := config.Defaults()
+							cfg.MediaPolicy.StripImageMetadata = ptrBool(true)
 							cfg.Internal = nil
 							cfg.Taint.Enabled = false
 							if shape == "media relabel" {
@@ -157,14 +155,6 @@ func runRequiredResponsePolicyReceipts(t *testing.T, surface string) {
 							sc := p.scannerPtr.Load()
 							if shape == "passthrough" {
 								p.responseBodyLimit = 128
-							}
-							if strings.HasPrefix(shape, "approve") {
-								answer := "y\n"
-								if shape == "approve strip" {
-									answer = "s\n"
-								}
-								p.approver = hitl.New(5, hitl.WithInput(strings.NewReader(answer)), hitl.WithOutput(&bytes.Buffer{}), hitl.WithTerminal(true))
-								defer p.approver.Close()
 							}
 
 							var syncs atomic.Int32
@@ -276,7 +266,9 @@ func runRequiredResponsePolicyReceipts(t *testing.T, surface string) {
 							if surface == "fetch" {
 								requestURL = "/fetch?url=" + target
 							}
-							req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, requestURL, nil)
+							var activity ListenerActivity
+							activity.Start()
+							req := httptest.NewRequestWithContext(activity.WithContext(t.Context()), http.MethodGet, requestURL, nil)
 							if shape == "a2a" {
 								req.Header.Set("Content-Type", ctype)
 							}
@@ -331,9 +323,24 @@ func runRequiredResponsePolicyReceipts(t *testing.T, surface string) {
 							if delivered != want {
 								t.Fatalf("delivered=%t want=%t status=%d body=%q", delivered, want, w.Code, w.Body.String())
 							}
+							if surface != TransportReverse {
+								counts := DecisionCounts{Allowed: 1}
+								if !want {
+									counts = DecisionCounts{Blocked: 1}
+								}
+								if got := activity.Snapshot().Requests; got != counts {
+									t.Fatalf("listener activity = %+v, want %+v", got, counts)
+								}
+							}
 							if !want {
-								if shape != "sse warn" && (w.Code != http.StatusForbidden || w.Header().Get("X-Pipelock-Block-Reason") != "receipt_emission_failed") {
-									t.Fatalf("untruthful failure: status=%d headers=%v", w.Code, w.Header())
+								resp := w.Result()
+								defer func() { _ = resp.Body.Close() }()
+								if shape != "sse warn" {
+									checkResponseReceiptRefusal(t, resp)
+								} else if surface == TransportForward && (resp.StatusCode != http.StatusOK ||
+									resp.Header.Get(blockreason.HeaderReason) != "" || resp.Header.Get(blockreason.HeaderRetry) != "") {
+									t.Fatalf("started SSE response changed after receipt failure: status=%d reason=%q retry=%q",
+										resp.StatusCode, resp.Header.Get(blockreason.HeaderReason), resp.Header.Get(blockreason.HeaderRetry))
 								}
 								statsRecorder := httptest.NewRecorder()
 								p.metrics.StatsHandler()(statsRecorder, req)
@@ -483,6 +490,7 @@ func TestRequiredMediaRealImage(t *testing.T) {
 		t.Run(map[bool]string{false: "healthy", true: "v2 outage"}[failure], func(t *testing.T) {
 			f := newDualEmitFixture(t, false)
 			cfg := config.Defaults()
+			cfg.MediaPolicy.StripImageMetadata = ptrBool(true)
 			cfg.Internal = nil
 			cfg.FlightRecorder.RequireReceipts = true
 			cfg.ForwardProxy.Enabled = true
@@ -506,9 +514,9 @@ func TestRequiredMediaRealImage(t *testing.T) {
 			w := &receiptDeliveryWriter{ResponseRecorder: httptest.NewRecorder(), syncs: &syncs}
 			p.handleForwardHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "https://api.vendor.example/image", nil))
 			if failure {
-				if w.Code != http.StatusForbidden || w.Header().Get("X-Pipelock-Block-Reason") != "receipt_emission_failed" {
-					t.Fatalf("failure delivered: %d", w.Code)
-				}
+				resp := w.Result()
+				defer func() { _ = resp.Body.Close() }()
+				checkResponseReceiptRefusal(t, resp)
 				return
 			}
 			if w.syncsAtDelivery < 2 || bytes.Contains(w.Body.Bytes(), []byte("metadata-marker")) {

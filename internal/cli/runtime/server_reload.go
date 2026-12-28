@@ -12,10 +12,12 @@ import (
 	"strings"
 	"time"
 
+	"github.com/luckyPipewrench/pipelock/internal/ael"
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/cli/runtimeconfig"
 	"github.com/luckyPipewrench/pipelock/internal/cliutil"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/egressevidence"
 	"github.com/luckyPipewrench/pipelock/internal/emit"
 	"github.com/luckyPipewrench/pipelock/internal/license"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/policy"
@@ -73,6 +75,10 @@ func (s *Server) executeReloadLocked(newCfg *config.Config, restoringPriorPolicy
 		}
 	}()
 
+	if s.shuttingDown.Load() {
+		return errors.New("rejected: server is shutting down")
+	}
+
 	// Reload is also called directly by the Conductor apply boundary and tests,
 	// not only by the file reloader. Reject reserved, unenforced DoW limits before
 	// any restart-only preservation or license teardown can mutate runtime state.
@@ -124,6 +130,12 @@ func (s *Server) executeReloadLocked(newCfg *config.Config, restoringPriorPolicy
 		s.logger.LogError(audit.NewResourceLogContext(configReloadAuditMethod, s.opts.ConfigFile), rejectErr)
 		return rejectErr
 	}
+	// Same boundary: a strict policy without a request limit must be refused
+	// before anything below stops a listener or the Conductor follower.
+	if rejectErr := rejectInvalidRequestLimits(newCfg); rejectErr != nil {
+		s.logger.LogError(audit.NewResourceLogContext(configReloadAuditMethod, s.opts.ConfigFile), rejectErr)
+		return rejectErr
+	}
 	// Startup refuses block on this listener, so a reload that asks for it is
 	// requesting enforcement this runtime cannot provide. Reject the whole
 	// reload atomically and record it through the reload audit path; applying
@@ -142,7 +154,25 @@ func (s *Server) executeReloadLocked(newCfg *config.Config, restoringPriorPolicy
 		}
 	}
 
+	select {
+	case <-s.liveReceiptEmitter().NativeCapacity().Stopped():
+		return ael.ErrCapacity
+	default:
+	}
 	oldCfg := s.proxy.CurrentConfig()
+	if oldCfg != nil {
+		if err := checkReceiptFormatReload(oldCfg.FlightRecorder, newCfg.FlightRecorder, s.receiptWriter != nil); err != nil {
+			return err
+		}
+	}
+	if s.receiptWriter != nil {
+		if err := newCfg.ValidateReceiptV3(); err != nil {
+			return err
+		}
+		if err := checkV3ReloadCoverage(oldCfg, newCfg, s.hasMCPListen, s.opts.ReverseProxy); err != nil {
+			return err
+		}
+	}
 	if s.receiptShardSet != nil && oldCfg != nil && oldCfg.FlightRecorder.SigningKeyPath != "" &&
 		oldCfg.FlightRecorder.SigningKeyPath == newCfg.FlightRecorder.SigningKeyPath {
 		key, keyErr := signing.LoadPrivateKeyFile(oldCfg.FlightRecorder.SigningKeyPath)
@@ -160,6 +190,11 @@ func (s *Server) executeReloadLocked(newCfg *config.Config, restoringPriorPolicy
 	agentEntitlementLost := false
 	flightRecorderAnchorChanged := oldCfg != nil && !reflect.DeepEqual(oldCfg.FlightRecorder.Anchor, newCfg.FlightRecorder.Anchor)
 	if oldCfg != nil {
+		if oldCfg.EgressProxy != newCfg.EgressProxy {
+			_, _ = fmt.Fprintln(s.opts.Stderr, "WARNING: config reload: egress_proxy changed — requires restart, ignoring")
+			attempt.restart = append(attempt.restart, "egress_proxy")
+			newCfg.EgressProxy = oldCfg.EgressProxy
+		}
 		// Block fetch_proxy.listen changes via reload. The listener binds at
 		// startup and cannot rebind at runtime; preserve the live address so the
 		// config object does not drift from the actual socket.
@@ -320,11 +355,15 @@ func (s *Server) executeReloadLocked(newCfg *config.Config, restoringPriorPolicy
 		// requires a signed flight recorder - still validates after the apply.
 		oldFR := oldCfg.FlightRecorder
 		newFR := newCfg.FlightRecorder
+		oldFR.ReceiptFormat = newFR.ReceiptFormat
 		oldFR.RequireReceipts = newFR.RequireReceipts
 		oldFR.EvidenceHealth.SelfAuditInterval = newFR.EvidenceHealth.SelfAuditInterval
 		oldFR.EvidenceHealth.MaxAnchorLag = newFR.EvidenceHealth.MaxAnchorLag
 		oldFR.Anchor = newFR.Anchor
-		if !reflect.DeepEqual(oldFR, newFR) {
+		evidenceHealthChanged := oldFR.EvidenceHealthEnabled() != newFR.EvidenceHealthEnabled()
+		oldFR.EvidenceHealth.Enabled = nil
+		newFR.EvidenceHealth.Enabled = nil
+		if evidenceHealthChanged || !reflect.DeepEqual(oldFR, newFR) {
 			if oldCfg.FlightRecorder.ReceiptChainCount() != newCfg.FlightRecorder.ReceiptChainCount() {
 				liveChains := oldCfg.FlightRecorder.ReceiptChainCount()
 				_, _ = fmt.Fprintf(s.opts.Stderr, "WARNING: config reload: flight_recorder.receipt_chains changed; restart required; continuing with %d\n", liveChains)
@@ -333,7 +372,7 @@ func (s *Server) executeReloadLocked(newCfg *config.Config, restoringPriorPolicy
 			} else if oldCfg.FlightRecorder.SigningKeyPath != newCfg.FlightRecorder.SigningKeyPath {
 				_, _ = fmt.Fprintf(s.opts.Stderr, "WARNING: config reload: flight_recorder.signing_key_path changed from %q to %q — receipt chain cannot rotate at runtime, ignoring (restart required)\n",
 					oldCfg.FlightRecorder.SigningKeyPath, newCfg.FlightRecorder.SigningKeyPath)
-			} else if !boolPtrEqual(oldCfg.FlightRecorder.EvidenceHealth.Enabled, newCfg.FlightRecorder.EvidenceHealth.Enabled) {
+			} else if oldFR.Enabled == newFR.Enabled && evidenceHealthChanged {
 				_, _ = fmt.Fprintf(s.opts.Stderr, "WARNING: config reload: flight_recorder.evidence_health.enabled changed — evidence health loop is built at startup and cannot rebind at runtime, ignoring (restart required)\n")
 			} else {
 				_, _ = fmt.Fprintf(s.opts.Stderr, "WARNING: config reload: flight_recorder settings changed — recorder is built at startup and cannot rebind at runtime, ignoring (restart required)\n")
@@ -369,7 +408,7 @@ func (s *Server) executeReloadLocked(newCfg *config.Config, restoringPriorPolicy
 		// emitter before publishing the config. Let that recovery run: it either
 		// installs a healthy emitter and applies the enable atomically or rejects
 		// the reload while the old posture remains live.
-		if newCfg.FlightRecorder.RequireReceipts && !s.liveReceiptEmitterReady() {
+		if newCfg.FlightRecorder.RequireReceipts && s.receiptWriter == nil && !s.liveReceiptEmitterReady() {
 			if oldCfg.FlightRecorder.RequireReceipts {
 				_, _ = fmt.Fprintf(s.opts.Stderr, "WARNING: config reload: flight_recorder.require_receipts is enabled but the current signed receipt emitter is unhealthy — the reload will attempt to rebuild it and will be rejected if recovery fails; the required posture remains fail-closed.\n")
 			} else if s.recorder == nil || strings.TrimSpace(newCfg.FlightRecorder.SigningKeyPath) == "" {
@@ -507,7 +546,7 @@ func (s *Server) executeReloadLocked(newCfg *config.Config, restoringPriorPolicy
 			// License gate disabled agents on reload and the loss is PROVEN
 			// (revoked / expired / downgraded). Shut down already-bound listener
 			// servers so the agent ports stop accepting traffic.
-			s.shutdownAgentServers()
+			s.shutdownAgentServers("entitlement_lost")
 			_, _ = fmt.Fprintf(s.opts.Stderr, "pipelock: license revoked agents, shutting down agent listeners\n")
 		case agentsRevokedByLicense || licenseInputsChanged:
 			// Either the new license inputs are UNVERIFIABLE (agents were stripped
@@ -530,6 +569,14 @@ func (s *Server) executeReloadLocked(newCfg *config.Config, restoringPriorPolicy
 			_, _ = fmt.Fprintf(s.opts.Stderr, "WARNING: config reload: agents[*].listeners changed — requires restart, ignoring listener changes\n")
 			attempt.restart = append(attempt.restart, "agents.listeners")
 			PreserveAgentListeners(oldCfg, newCfg)
+		}
+
+		// Preserving the old agents can put a strict profile back onto a base
+		// limit that this candidate made unlimited, so check again before the
+		// teardown below.
+		if err := rejectInvalidRequestLimits(newCfg); err != nil {
+			s.logger.LogError(audit.NewResourceLogContext(configReloadAuditMethod, s.opts.ConfigFile), err)
+			return err
 		}
 
 		if conductorFleetLost {
@@ -584,7 +631,6 @@ func (s *Server) executeReloadLocked(newCfg *config.Config, restoringPriorPolicy
 		s.logger.LogError(audit.NewResourceLogContext(configReloadAuditMethod, s.opts.ConfigFile), rejectErr)
 		return rejectErr
 	}
-
 	// Surface advisory warnings on reload the same way NewServer does at
 	// startup. The Reloader discards warnings from Load()'s internal
 	// Validate() call, so re-run the idempotent validator after deduping
@@ -660,6 +706,7 @@ func (s *Server) executeReloadLocked(newCfg *config.Config, restoringPriorPolicy
 		if newCfg.Rules.AllowDegraded && len(cleanDrops) > 0 {
 			warnings = filterAllowedRuleBundleCoverageWarnings(oldCfg, newCfg, warnings)
 		}
+		warnings = filterInertWordingWarning(oldCfg, newCfg, s.runningBundleToolRules(oldCfg), warnings)
 		for _, w := range warnings {
 			_, _ = fmt.Fprintf(s.opts.Stderr, "WARNING: config reload: %s - %s\n", w.Field, w.Message)
 		}
@@ -733,6 +780,98 @@ func (s *Server) executeReloadLocked(newCfg *config.Config, restoringPriorPolicy
 	newSc.SetDLPWarnHook(func(ctx context.Context, patternName, severity string) {
 		emitDLPWarn(s.logger, s.metrics, s.liveReceiptEmitter(), ctx, patternName, severity)
 	})
+	if newCfg.FlightRecorder.RequireReceipts && s.cfg != nil && s.cfg.ReverseProxy.Enabled && s.receiptWriter == nil && s.egressEvidence == nil {
+		newSc.Close()
+		rejectErr := errors.New("rejected: flight_recorder.require_receipts requires an active reverse-proxy egress evidence manager (restart required)")
+		_, _ = fmt.Fprintf(s.opts.Stderr, "WARNING: config reload rejected: %v\n", rejectErr)
+		s.logger.LogError(audit.NewResourceLogContext(configReloadAuditMethod, s.opts.ConfigFile), rejectErr)
+		return rejectErr
+	}
+	if newCfg.FlightRecorder.RequireReceipts && newCfg.WebSocketProxy.Enabled && s.receiptWriter == nil && s.wsEgressEvidence == nil {
+		newSc.Close()
+		rejectErr := errors.New("rejected: flight_recorder.require_receipts requires an active websocket egress evidence manager (restart required)")
+		_, _ = fmt.Fprintf(s.opts.Stderr, "WARNING: config reload rejected: %v\n", rejectErr)
+		s.logger.LogError(audit.NewResourceLogContext(configReloadAuditMethod, s.opts.ConfigFile), rejectErr)
+		return rejectErr
+	}
+	// Fetch is always served, so enabling required receipts without an HTTP
+	// writer would refuse every HTTP request. Reject that enable until a
+	// restart opens the writer. A run that already requires receipts without
+	// one is already fail-closed, so unrelated reloads stay allowed.
+	if newCfg.FlightRecorder.RequireReceipts && (oldCfg == nil || !oldCfg.FlightRecorder.RequireReceipts) && s.receiptWriter == nil && s.httpEgressEvidence == nil {
+		newSc.Close()
+		rejectErr := errors.New("rejected: flight_recorder.require_receipts requires an active http proxy egress evidence manager (restart required)")
+		_, _ = fmt.Fprintf(s.opts.Stderr, "WARNING: config reload rejected: %v\n", rejectErr)
+		s.logger.LogError(audit.NewResourceLogContext(configReloadAuditMethod, s.opts.ConfigFile), rejectErr)
+		return rejectErr
+	}
+	var stagedEgress *stagedEgressGeneration
+	var detachEgress bool
+	if s.egressEvidence != nil {
+		stagedEgress, err = s.egressEvidence.PrepareRotate(newCfg, newSc)
+		if err != nil {
+			if newCfg.FlightRecorder.RequireReceipts || errors.Is(err, errEgressManagerClosed) {
+				newSc.Close()
+				rejectErr := fmt.Errorf("rejected: egress evidence run preparation failed: %w", err)
+				_, _ = fmt.Fprintf(s.opts.Stderr, "WARNING: config reload rejected: %v\n", rejectErr)
+				s.logger.LogError(audit.NewResourceLogContext(configReloadAuditMethod, s.opts.ConfigFile), rejectErr)
+				return rejectErr
+			}
+			// Best-effort deployments must not block security policy reloads
+			// when optional egress evidence cannot open a replacement run.
+			// Detach the prior policy's run atomically at publication and seal
+			// it as interrupted so reports stay unverified.
+			detachEgress = true
+			_, _ = fmt.Fprintf(s.opts.Stderr, "WARNING: reverse-proxy egress evidence unavailable on reload (best-effort): %v\n", err)
+			s.logger.LogError(audit.NewResourceLogContext(configReloadAuditMethod, s.opts.ConfigFile),
+				fmt.Errorf("reverse-proxy egress evidence unavailable on reload (best-effort): %w", err))
+		}
+	}
+	var stagedWSEgress *stagedEgressGeneration
+	var detachWSEgress bool
+	if s.wsEgressEvidence != nil {
+		stagedWSEgress, err = s.wsEgressEvidence.PrepareRotate(newCfg, newSc)
+		if err != nil {
+			if newCfg.FlightRecorder.RequireReceipts || errors.Is(err, errEgressManagerClosed) {
+				if stagedEgress != nil {
+					stagedEgress.Abort()
+				}
+				newSc.Close()
+				rejectErr := fmt.Errorf("rejected: websocket egress evidence run preparation failed: %w", err)
+				_, _ = fmt.Fprintf(s.opts.Stderr, "WARNING: config reload rejected: %v\n", rejectErr)
+				s.logger.LogError(audit.NewResourceLogContext(configReloadAuditMethod, s.opts.ConfigFile), rejectErr)
+				return rejectErr
+			}
+			detachWSEgress = true
+			_, _ = fmt.Fprintf(s.opts.Stderr, "WARNING: websocket egress evidence unavailable on reload (best-effort): %v\n", err)
+			s.logger.LogError(audit.NewResourceLogContext(configReloadAuditMethod, s.opts.ConfigFile),
+				fmt.Errorf("websocket egress evidence unavailable on reload (best-effort): %w", err))
+		}
+	}
+	var stagedHTTPEgress *stagedEgressGeneration
+	var detachHTTPEgress bool
+	if s.httpEgressEvidence != nil {
+		stagedHTTPEgress, err = s.httpEgressEvidence.PrepareRotate(newCfg, newSc)
+		if err != nil {
+			if newCfg.FlightRecorder.RequireReceipts || errors.Is(err, errEgressManagerClosed) {
+				if stagedEgress != nil {
+					stagedEgress.Abort()
+				}
+				if stagedWSEgress != nil {
+					stagedWSEgress.Abort()
+				}
+				newSc.Close()
+				rejectErr := fmt.Errorf("rejected: http proxy egress evidence run preparation failed: %w", err)
+				_, _ = fmt.Fprintf(s.opts.Stderr, "WARNING: config reload rejected: %v\n", rejectErr)
+				s.logger.LogError(audit.NewResourceLogContext(configReloadAuditMethod, s.opts.ConfigFile), rejectErr)
+				return rejectErr
+			}
+			detachHTTPEgress = true
+			_, _ = fmt.Fprintf(s.opts.Stderr, "WARNING: http proxy egress evidence unavailable on reload (best-effort): %v\n", err)
+			s.logger.LogError(audit.NewResourceLogContext(configReloadAuditMethod, s.opts.ConfigFile),
+				fmt.Errorf("http proxy egress evidence unavailable on reload (best-effort): %w", err))
+		}
+	}
 	// The controller must honor the candidate's kill-switch sources (its
 	// `enabled` flag and sentinel_file) before the proxy publishes the
 	// candidate, and keep honoring the current sources until it is live.
@@ -743,7 +882,50 @@ func (s *Server) executeReloadLocked(newCfg *config.Config, restoringPriorPolicy
 	// publication; AbortReload drops the candidate if publication fails.
 	s.killswitch.PrepareReload(newCfg)
 	fireReloadBeforeProxySwapHook(s)
-	if !s.proxy.Reload(newCfg, newSc) {
+	var retiredEgress *egressGeneration
+	var retiredWSEgress *egressGeneration
+	var retiredHTTPEgress *egressGeneration
+	var publishEgress func() bool
+	if stagedEgress != nil || (detachEgress && s.egressEvidence != nil) || stagedWSEgress != nil || (detachWSEgress && s.wsEgressEvidence != nil) ||
+		stagedHTTPEgress != nil || (detachHTTPEgress && s.httpEgressEvidence != nil) {
+		publishEgress = func() bool {
+			var revOp, wsOp, httpOp egressPublishOp
+			switch {
+			case stagedEgress != nil:
+				revOp.staged = stagedEgress
+			case detachEgress && s.egressEvidence != nil:
+				revOp.detach = s.egressEvidence
+			}
+			switch {
+			case stagedWSEgress != nil:
+				wsOp.staged = stagedWSEgress
+			case detachWSEgress && s.wsEgressEvidence != nil:
+				wsOp.detach = s.wsEgressEvidence
+			}
+			switch {
+			case stagedHTTPEgress != nil:
+				httpOp.staged = stagedHTTPEgress
+			case detachHTTPEgress && s.httpEgressEvidence != nil:
+				httpOp.detach = s.httpEgressEvidence
+			}
+			retired, ok := publishEgressOps(revOp, wsOp, httpOp)
+			if !ok {
+				return false
+			}
+			retiredEgress, retiredWSEgress, retiredHTTPEgress = retired[0], retired[1], retired[2]
+			return true
+		}
+	}
+	if !s.proxy.ReloadWithPublish(newCfg, newSc, publishEgress) {
+		if stagedEgress != nil {
+			stagedEgress.Abort()
+		}
+		if stagedWSEgress != nil {
+			stagedWSEgress.Abort()
+		}
+		if stagedHTTPEgress != nil {
+			stagedHTTPEgress.Abort()
+		}
 		s.killswitch.AbortReload()
 		return errors.New("reload failed: proxy kept previous config")
 	}
@@ -756,6 +938,16 @@ func (s *Server) executeReloadLocked(newCfg *config.Config, restoringPriorPolicy
 		s.containmentMetricsDenied.Store(false)
 	}
 	s.reportLapsedContainmentGrants(newCfg, "reload")
+	// Notices describe the published config. A candidate rejected above must
+	// not say the startup detectors drifted, and a reload that restores their
+	// startup inputs must not say a restart is still required.
+	s.trackStartupDetectorInputs(oldCfg, newCfg)
+	// Same-path rotation can replace the receipt emitter without rebuilding
+	// the recorder or the Conductor producer. Compare published identities,
+	// since the file may have changed again during reload.
+	if startup, live := s.recorder.SigningKeyHex(), s.liveReceiptEmitter().SignerKeyHex(); startup != "" && live != "" && startup != live {
+		_, _ = fmt.Fprintln(s.opts.Stderr, "WARNING: config reload: receipt signer differs from the flight recorder startup key. Signed checkpoints and Conductor audit batches, when enabled, still use the startup key. Drain and restart before retiring it.")
+	}
 	// The candidate is live now, so this is true when it is said.
 	if loopbackServicesChanged {
 		_, _ = fmt.Fprintln(s.opts.Stderr, "WARNING: config reload: containment.loopback_services changed — this reload updates policy only; "+
@@ -767,6 +959,24 @@ func (s *Server) executeReloadLocked(newCfg *config.Config, restoringPriorPolicy
 	}
 	fireReloadAfterProxySwapHook(s)
 	s.refreshRuntimeState(oldCfg, newCfg, reloadBundleResult, s.proxy.ScannerPtr().Load())
+	if s.egressEvidence != nil && retiredEgress != nil {
+		if rotErr := s.egressEvidence.FinalizeRetired(retiredEgress, detachEgress, egressevidence.CoverageReasonReloadGap); rotErr != nil {
+			s.logger.LogError(audit.NewResourceLogContext(configReloadAuditMethod, s.opts.ConfigFile),
+				fmt.Errorf("egress evidence run retirement failed: %w", rotErr))
+		}
+	}
+	if s.wsEgressEvidence != nil && retiredWSEgress != nil {
+		if rotErr := s.wsEgressEvidence.FinalizeRetired(retiredWSEgress, detachWSEgress, egressevidence.CoverageReasonReloadGap); rotErr != nil {
+			s.logger.LogError(audit.NewResourceLogContext(configReloadAuditMethod, s.opts.ConfigFile),
+				fmt.Errorf("websocket egress evidence run retirement failed: %w", rotErr))
+		}
+	}
+	if s.httpEgressEvidence != nil && retiredHTTPEgress != nil {
+		if rotErr := s.httpEgressEvidence.FinalizeRetired(retiredHTTPEgress, detachHTTPEgress, egressevidence.CoverageReasonReloadGap); rotErr != nil {
+			s.logger.LogError(audit.NewResourceLogContext(configReloadAuditMethod, s.opts.ConfigFile),
+				fmt.Errorf("http proxy egress evidence run retirement failed: %w", rotErr))
+		}
+	}
 	publishDegradedRuleBundleMetrics(s.metrics, newCfg)
 	if reloadErr := s.proxy.LoadCertCache(newCfg); reloadErr != nil {
 		s.logger.LogError(audit.NewResourceLogContext(configReloadAuditMethod, s.opts.ConfigFile),
@@ -774,8 +984,15 @@ func (s *Server) executeReloadLocked(newCfg *config.Config, restoringPriorPolicy
 	}
 	s.killswitch.Reload(newCfg)
 
-	if needsHITLApprover(newCfg) && !s.hasApprover {
-		_, _ = fmt.Fprintln(s.opts.Stderr, "WARNING: config reloaded to HITL ask mode but approver was not initialized at startup; detections will be blocked")
+	var oldNotices []string
+	if oldCfg != nil {
+		oldNotices = config.FormatApprovalReachabilityNotices(oldCfg.AssessApprovalReachability(s.approvalReachabilityContext(oldCfg)))
+	}
+	newNotices := config.FormatApprovalReachabilityNotices(newCfg.AssessApprovalReachability(s.approvalReachabilityContext(newCfg)))
+	if !slices.Equal(oldNotices, newNotices) {
+		for _, line := range newNotices {
+			_, _ = fmt.Fprintf(s.opts.Stderr, "INFO: approval reachability after reload: %s\n", line)
+		}
 	}
 	reloadHash := newCfg.Hash()
 	if s.reloadDurablePending {
@@ -842,13 +1059,6 @@ func cleanDropsWithoutBundleErrors(drops []bundleCoverageDrop, result *rules.Loa
 		clean = append(clean, drop)
 	}
 	return clean
-}
-
-func boolPtrEqual(a, b *bool) bool {
-	if a == nil || b == nil {
-		return a == b
-	}
-	return *a == *b
 }
 
 func reloadRuntimeModeLabel(mode config.RuntimeMode) string {
@@ -919,7 +1129,10 @@ func implausibleReloadTeardownReasons(oldCfg, newCfg *config.Config) []string {
 		reasons = append(reasons, "dlp.patterns emptied")
 	}
 	if oldCfg.BehavioralBaseline.Enabled && newCfg.BehavioralBaseline.Enabled &&
-		config.ActionDowngraded(oldCfg.BehavioralBaseline.DeviationAction, newCfg.BehavioralBaseline.DeviationAction) {
+		config.ActionDowngraded(
+			config.NormalizeLegacyAskAction(oldCfg.BehavioralBaseline.DeviationAction),
+			config.NormalizeLegacyAskAction(newCfg.BehavioralBaseline.DeviationAction),
+		) {
 		reasons = append(reasons, "behavioral_baseline.deviation_action downgraded")
 	}
 
@@ -933,6 +1146,19 @@ func implausibleReloadTeardownReasons(oldCfg, newCfg *config.Config) []string {
 	}
 
 	return reasons
+}
+
+// rejectInvalidRequestLimits refuses a candidate whose strict policy, or strict
+// agent profile, would run without a request limit.
+func rejectInvalidRequestLimits(cfg *config.Config) error {
+	err := cfg.ValidateRequestLimit()
+	if err == nil {
+		err = cfg.ValidateAgentStrictRequestLimits()
+	}
+	if err != nil {
+		return fmt.Errorf("rejected: invalid config reload: %w", err)
+	}
+	return nil
 }
 
 // requiredModeTeardowns reports the "required" security contracts that this
@@ -1067,11 +1293,12 @@ func bundleResolutionRejectReason(
 	// warning for the same drop. Coupling enforcement to warning generation
 	// would be brittle: a suppressed, renamed, or missed warning must not be
 	// able to bypass this coverage-drop check.
+	oldResponse, oldToolPoison := bundlePhraseRulesToKeep(oldCfg, newCfg, oldToolPoison)
 	var reasons []string
 	if dropped := removedBundleDLPPatterns(oldCfg.DLP.Patterns, newCfg.DLP.Patterns); len(dropped) > 0 {
 		reasons = append(reasons, "dlp.patterns: "+strings.Join(dropped, ", "))
 	}
-	if dropped := removedBundleResponsePatterns(oldCfg.ResponseScanning.Patterns, newCfg.ResponseScanning.Patterns); len(dropped) > 0 {
+	if dropped := removedBundleResponsePatterns(oldResponse, newCfg.ResponseScanning.Patterns); len(dropped) > 0 {
 		reasons = append(reasons, "response_scanning.patterns: "+strings.Join(dropped, ", "))
 	}
 	if dropped := removedBundleToolPoisonPatterns(oldToolPoison, rules.ConvertToolPoison(result.ToolPoison)); len(dropped) > 0 {
@@ -1370,11 +1597,40 @@ func preserveLicenseInputsRestartOnly(newCfg, oldCfg *config.Config) {
 	newCfg.LicenseCRLMaxAgeError = oldCfg.LicenseCRLMaxAgeError
 }
 
+func (s *Server) closeReceiptV3() error {
+	return s.finishReceiptV3(false)
+}
+
+func (s *Server) finishReceiptV3(incomplete bool) error {
+	if s.receiptWriter == nil {
+		return nil
+	}
+	err := finishReceiptV3(context.Background(), s.receiptWriter, incomplete)
+	s.receiptWriter = nil
+	if err != nil {
+		return fmt.Errorf("close v3 receipt writer: %w", err)
+	}
+	return nil
+}
+
 // cleanup closes all owned resources. Safe to call multiple times: each
 // field is niled after its close so repeat calls are no-ops. LIFO order
 // mirrors the original RunCmd deferred closures so shutdown sequencing is
 // preserved.
 func (s *Server) cleanup() {
+	if s.egressEvidence != nil {
+		_ = s.egressEvidence.Close(true)
+		s.egressEvidence = nil
+	}
+	if s.wsEgressEvidence != nil {
+		_ = s.wsEgressEvidence.Close(true)
+		s.wsEgressEvidence = nil
+	}
+	if s.httpEgressEvidence != nil {
+		_ = s.httpEgressEvidence.Close(true)
+		s.httpEgressEvidence = nil
+	}
+	_ = s.closeReceiptV3()
 	if s.recorder != nil {
 		_ = s.recorder.Close()
 		s.recorder = nil
@@ -1383,10 +1639,6 @@ func (s *Server) cleanup() {
 	if s.captureWriter != nil {
 		_ = s.captureWriter.Close()
 		s.captureWriter = nil
-	}
-	if s.approver != nil {
-		s.approver.Close()
-		s.approver = nil
 	}
 	liveScanner := s.scanner
 	if s.proxy != nil {

@@ -90,6 +90,9 @@ func TestAirlockAdmissionAfterHeaderFinding(t *testing.T) {
 		{"forward control", TransportForward, http.MethodPost, config.AirlockTierNone, "", true, http.StatusOK},
 		{"fetch control", TransportFetch, http.MethodGet, config.AirlockTierNone, "", true, http.StatusOK},
 		{"reverse control", TransportReverse, http.MethodPost, config.AirlockTierNone, "", true, http.StatusOK},
+		{"forward clean", TransportForward, http.MethodPost, config.AirlockTierNone, "", false, http.StatusOK},
+		{"fetch clean", TransportFetch, http.MethodGet, config.AirlockTierNone, "", false, http.StatusOK},
+		{"reverse clean", TransportReverse, http.MethodPost, config.AirlockTierNone, "", false, http.StatusOK},
 		{"reverse hard read", TransportReverse, http.MethodGet, config.AirlockTierNone, config.AirlockTierHard, false, http.StatusOK},
 		{"reverse hard write", TransportReverse, http.MethodPost, config.AirlockTierNone, config.AirlockTierHard, false, http.StatusForbidden},
 		{"reverse existing drain", TransportReverse, http.MethodGet, config.AirlockTierNone, config.AirlockTierDrain, false, http.StatusForbidden},
@@ -136,11 +139,16 @@ func TestAirlockAdmissionAfterHeaderFinding(t *testing.T) {
 			} else if calls.Load() != 1 || !strings.Contains(w.Body.String(), "upstream-control") {
 				t.Fatalf("positive control did not reach upstream: calls=%d body=%s", calls.Load(), w.Body.String())
 			}
+			if !tc.finding && tc.initial == "" {
+				if got := len(rec.ScopedSnapshots()); got != 0 {
+					t.Errorf("clean %s admission consumed %d lanes", tc.transport, got)
+				}
+			}
 		})
 	}
 }
 
-func TestAirlockResponseSignalUsesFinalOrigin(t *testing.T) {
+func TestAirlockResponseWordingQuarantinesNeitherOrigin(t *testing.T) {
 	for _, transport := range []string{TransportForward, TransportFetch} {
 		t.Run(transport, func(t *testing.T) {
 			var calls atomic.Int32
@@ -193,8 +201,10 @@ func TestAirlockResponseSignalUsesFinalOrigin(t *testing.T) {
 				t.Fatalf("response control failed: status=%d calls=%d body=%s", w.Code, calls.Load(), w.Body.String())
 			}
 			sess := p.sessionMgrPtr.Load().GetOrCreate(airlockAdmissionClient)
-			if got := airlockTierForScope(sess, adaptiveScopeForHost("127.0.0.2")); got != config.AirlockTierDrain {
-				t.Fatalf("final response origin tier=%q, want drain", got)
+			// Wording in the final origin's response is stripped but never scored,
+			// so it quarantines neither origin.
+			if got := airlockTierForScope(sess, adaptiveScopeForHost("127.0.0.2")); got != config.AirlockTierNone {
+				t.Fatalf("final response origin tier=%q, want none", got)
 			}
 			if got := airlockTierForScope(sess, adaptiveScopeForHost(redirect.Hostname())); got != config.AirlockTierNone {
 				t.Fatalf("redirecting origin tier=%q, want none", got)

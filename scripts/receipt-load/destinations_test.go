@@ -53,10 +53,13 @@ func TestDestinationPlan(t *testing.T) {
 }
 
 func TestPerRequestRealProducer(t *testing.T) {
+	t.Parallel()
 	binary := realPipelock(t)
 	for _, chains := range []int{1, 2} {
 		for _, mode := range []string{modeOff, modeBest, modeRequired} {
 			t.Run(fmt.Sprintf("%s/%d", mode, chains), func(t *testing.T) {
+				t.Parallel()
+				limitRealProxy(t)
 				opt := smallOptions(t, binary)
 				opt.chains, opt.destinations = chains, destinationsPerRequest
 				res, err := runMode(context.Background(), opt, mode)
@@ -102,6 +105,8 @@ func TestPerRequestRealProducer(t *testing.T) {
 // to another in the same shard. These are accounting mutations, not a claim
 // that edited signatures verify; the unmodified producer is verified first.
 func TestPerRequestCompensatedLoss(t *testing.T) {
+	t.Parallel()
+	limitRealProxy(t)
 	for _, mode := range []string{modeRequired, modeBest} {
 		t.Run(mode, func(t *testing.T) {
 			opt := smallOptions(t, realPipelock(t))
@@ -147,23 +152,31 @@ func TestPerRequestCompensatedLoss(t *testing.T) {
 				if json.Unmarshal([]byte(line), &env) != nil {
 					continue
 				}
-				if !strings.Contains(line, from) || (mode == modeRequired && env.Type != recordTypeEvidence) {
+				if mode == modeRequired && env.Type != recordTypeEvidence {
 					continue
 				}
 				var rec map[string]any
 				if err := json.Unmarshal([]byte(line), &rec); err != nil {
 					t.Fatal(err)
 				}
-				detail := rec["detail"].(map[string]any)
+				detail, _ := rec["detail"].(map[string]any)
+				// Match the receipt's own target: another request's receipt can
+				// name this destination elsewhere, e.g. in recent_taint_sources.
+				var target map[string]any
 				switch env.Type {
 				case recordTypeEvidence:
-					detail["event_id"] = fmt.Sprintf("fresh-v2-%d", i)
-					detail["payload"].(map[string]any)["target"] = to
+					target, _ = detail["payload"].(map[string]any)
 				case recordTypeAction:
-					ar := detail["action_record"].(map[string]any)
-					ar["target"], ar["action_id"] = to, freshID
-				default:
+					target, _ = detail["action_record"].(map[string]any)
+				}
+				if target == nil || target["target"] != from {
 					continue
+				}
+				target["target"] = to
+				if env.Type == recordTypeEvidence {
+					detail["event_id"] = fmt.Sprintf("fresh-v2-%d", i)
+				} else {
+					target["action_id"] = freshID
 				}
 				data, err := json.Marshal(rec)
 				if err != nil {

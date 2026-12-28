@@ -7,8 +7,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 
+	"github.com/luckyPipewrench/pipelock/internal/ael"
+	"github.com/luckyPipewrench/pipelock/internal/audit"
+	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/contract/proxydecision"
+	"github.com/luckyPipewrench/pipelock/internal/httpstream"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
 )
 
@@ -61,6 +66,34 @@ func (g *receiptGroupRuntime) failRequired(err error) {
 	}
 }
 
+// A request holds its decision, intent, outcome and supporting receipts on
+// one shard for its entire lifetime.
+const nativeRequestRecords = 79 + receipt.DLPWarningSlots
+
+const (
+	nativeCapacityStopReason = "native_ael_capacity"
+	nativeStreamCloseLayer   = "session_close"
+)
+
+func (p *Proxy) nativeRequestContext(ctx context.Context, w http.ResponseWriter, admission receipt.EmitOpts) (context.Context, func()) {
+	return httpstream.WithCapacityGrace(ctx, w, admission.NativeLease, p.shutdownGraceOrDefault())
+}
+
+func isNativeCapacityStop(err error) bool {
+	return errors.Is(err, ael.ErrCapacity)
+}
+
+// Best-effort streams have no paired intent. Sign a single-phase terminal
+// decision instead of claiming an outcome for a nonexistent intent.
+func nativeStreamCloseReceipt(opts receipt.EmitOpts) receipt.EmitOpts {
+	opts.ActionID = receipt.NewActionID()
+	opts.DecisionPhase = ""
+	opts.Verdict = config.ActionWarn
+	opts.Layer = nativeStreamCloseLayer
+	opts.Pattern = nativeCapacityStopReason
+	return opts
+}
+
 func (p *Proxy) admitReceiptShard() receipt.EmitOpts {
 	if group := p.receiptGroupPtr.Load(); group != nil {
 		return group.shards.Admit(receipt.EmitOpts{})
@@ -68,12 +101,80 @@ func (p *Proxy) admitReceiptShard() receipt.EmitOpts {
 	return receipt.EmitOpts{}
 }
 
-func withReceiptShard(opts, selected receipt.EmitOpts) receipt.EmitOpts {
-	if selected.ShardSelected {
-		opts.ShardIndex = selected.ShardIndex
-		opts.ShardSelected = true
+func (p *Proxy) reserveReceiptAdmission() (receipt.EmitOpts, error) {
+	p.reloadMu.RLock()
+	cfg := p.CurrentConfig()
+	admission := p.admitReceiptShard()
+	var err error
+	if group := p.receiptGroupPtr.Load(); group != nil {
+		admission, err = group.shards.AdmitNative(admission, nativeRequestRecords)
+	} else {
+		admission, err = p.receiptEmitterPtr.Load().AdmitNative(admission, nativeRequestRecords)
 	}
-	return opts
+	p.reloadMu.RUnlock()
+	admission, err = p.resolveNativeAdmission(cfg, admission, err)
+	if err != nil {
+		return admission, err
+	}
+	return admission.ReserveNativeTerminal()
+}
+
+func (p *Proxy) resolveNativeAdmission(cfg *config.Config, admission receipt.EmitOpts, err error) (receipt.EmitOpts, error) {
+	return receipt.ResolveNativeAdmission(admission, err, cfg != nil && cfg.FlightRecorder.RequireReceipts, p.v3ReceiptsEnabled(), func(err error) {
+		logNativeAdmissionError(p.logger, p.metrics, &p.v2EmitFailLog, err)
+	})
+}
+
+func (rp *ReverseProxyHandler) resolveNativeAdmission(cfg *config.Config, admission receipt.EmitOpts, err error) (receipt.EmitOpts, error) {
+	if rp.owner != nil {
+		return rp.owner.resolveNativeAdmission(cfg, admission, err)
+	}
+	return receipt.ResolveNativeAdmission(admission, err, cfg != nil && cfg.FlightRecorder.RequireReceipts, false, func(err error) {
+		logNativeAdmissionError(rp.logger, rp.metrics, nil, err)
+	})
+}
+
+func logNativeAdmissionError(logger *audit.Logger, metrics receipt.MetricsSink, limiter *receipt.FailureLog, err error) {
+	if errors.Is(err, ael.ErrUnavailable) {
+		if metrics != nil {
+			metrics.RecordEmitFailure(receipt.FailReasonAELAdmission)
+		}
+		switch verdict, count := limiter.Observe("native_ael_admission"); verdict {
+		case receipt.SuppressFailure:
+			return
+		case receipt.LogFailureSummary:
+			err = fmt.Errorf("native receipt admission failed %d times in %s: %w", count, receipt.FailureSummaryInterval, err)
+		}
+	}
+	if logger != nil {
+		logger.LogError(audit.NewRequestLogContext(""), err)
+	}
+}
+
+func (p *Proxy) receiptWarningContext(ctx context.Context, admission receipt.EmitOpts) (context.Context, func()) {
+	e := p.receiptEmitterPtr.Load()
+	if group := p.receiptGroupPtr.Load(); group != nil && admission.NativeLease != nil {
+		e, _ = group.shards.SelectedEmitter(admission)
+	}
+	return receipt.WithDLPWarningBudget(ctx, e, admission)
+}
+
+func refuseReceiptAdmission(w http.ResponseWriter, err error, activity *handlerDecision) {
+	// This local refusal uses a plain 503 without a policy reason header.
+	activity.finish(config.ActionBlock)
+	writeHTTPError(w, receipt.NativeAdmissionRefusalText(err), http.StatusServiceUnavailable)
+}
+
+func refuseReceiptCapacity(w http.ResponseWriter, err error, activity *handlerDecision) bool {
+	if !isNativeCapacityStop(err) {
+		return false
+	}
+	refuseReceiptAdmission(w, ael.ErrCapacity, activity)
+	return true
+}
+
+func withReceiptShard(opts, selected receipt.EmitOpts) receipt.EmitOpts {
+	return opts.InheritAdmission(selected)
 }
 
 func receiptShardFromContext(ctx context.Context) receipt.EmitOpts {

@@ -52,7 +52,9 @@ class PackageResult(_ActionResult):
 
 @dataclass
 class TestResult(_ActionResult):
-    pass
+    max_elapsed: float = 0.0
+    has_completed: bool = False
+    paused: bool = False
 
 
 def parse_events(
@@ -95,6 +97,10 @@ def parse_events(
 
         if action == "run" and test_result is not None:
             test_result.action = action
+            test_result.paused = False
+            continue
+        if action in {"pause", "cont"} and test_result is not None:
+            test_result.paused = action == "pause"
             continue
 
         if action in {"pass", "fail", "skip"}:
@@ -102,12 +108,19 @@ def parse_events(
             if test_result is not None:
                 test_result.action = action
                 test_result.elapsed = elapsed
+                test_result.paused = False
+                test_result.has_completed = True
+                test_result.max_elapsed = max(test_result.max_elapsed, elapsed)
                 continue
 
             result.action = action
             result.elapsed = elapsed
 
     return results
+
+
+def retained_elapsed(test_result: TestResult) -> float:
+    return max(test_result.elapsed, test_result.max_elapsed)
 
 
 def format_duration(seconds: float) -> str:
@@ -149,9 +162,9 @@ def print_summary(
         (package, test, test_result)
         for package, result in packages
         for test, test_result in result.tests.items()
-        if test_result.action in {"pass", "fail", "skip"}
+        if test_result.has_completed or test_result.action in {"pass", "fail", "skip"}
     ]
-    tests.sort(key=lambda item: item[2].elapsed, reverse=True)
+    tests.sort(key=lambda item: retained_elapsed(item[2]), reverse=True)
     if tests:
         print(f"slowest {min(top_tests, len(tests))} tests:", file=out)
         print(
@@ -161,7 +174,7 @@ def print_summary(
         )
         for package, test, test_result in tests[:top_tests]:
             print(
-                f"  {format_duration(test_result.elapsed):>8}  "
+                f"  {format_duration(retained_elapsed(test_result)):>8}  "
                 f"{test_result.action:<4}  {escape_terminal_text(package)} "
                 f"{escape_terminal_text(test)}",
                 file=out,
@@ -318,12 +331,31 @@ def tests_over_ceiling(
     over = []
     for package, result in results.items():
         for test, test_result in result.tests.items():
-            if "/" in test or test_result.action not in {"pass", "fail"}:
+            if "/" in test or not (
+                test_result.has_completed or test_result.action in {"pass", "fail", "skip"}
+            ):
                 continue
-            if test_result.elapsed > limit:
-                over.append((package, test, test_result.elapsed))
+            worst = retained_elapsed(test_result)
+            if worst > limit:
+                over.append((package, test, worst))
     over.sort(key=lambda item: item[2], reverse=True)
     return over
+
+
+def tests_nearing_ceiling(
+    results: dict[str, PackageResult], warn_limit: float, max_limit: float = 0.0
+) -> list[tuple[str, str, float]]:
+    """Return (package, test, elapsed) for top-level tests past warn_limit but not over max_limit."""
+    nearing = [
+        item
+        for item in tests_over_ceiling(results, warn_limit)
+        if not (max_limit > 0 and item[2] > max_limit)
+    ]
+    return nearing
+
+
+def _escape_gh_command(value: str) -> str:
+    return escape_terminal_text(value).replace("%", "%25")
 
 
 def report_tests_over_ceiling(
@@ -333,11 +365,32 @@ def report_tests_over_ceiling(
         out = sys.stdout
     for package, test, elapsed in over:
         print(
-            f"::error title=Test over its time ceiling::{escape_terminal_text(package)} "
-            f"{escape_terminal_text(test)} took {format_duration(elapsed)}, over the "
+            f"::error title=Test over its time ceiling::{_escape_gh_command(package)} "
+            f"{_escape_gh_command(test)} took {format_duration(elapsed)}, over the "
             f"{format_duration(limit)} ceiling for one top-level test. Split it into "
             "smaller top-level tests or make it faster: the shard planner places whole "
             "top-level tests, and one this slow can push a shard past its deadline.",
+            file=out,
+        )
+
+
+def report_tests_nearing_ceiling(
+    nearing: list[tuple[str, str, float]],
+    warn_limit: float,
+    ceiling: float = 0.0,
+    out: object | None = None,
+) -> None:
+    if out is None:
+        out = sys.stdout
+    ceiling_note = (
+        f" ({format_duration(ceiling)} hard ceiling)" if ceiling > 0 else ""
+    )
+    for package, test, elapsed in nearing:
+        print(
+            f"::warning title=Test nearing its time ceiling::{_escape_gh_command(package)} "
+            f"{_escape_gh_command(test)} took {format_duration(elapsed)}, over the "
+            f"{format_duration(warn_limit)} early warning{ceiling_note}. Split it into "
+            "smaller top-level tests or make it faster before it crosses the ceiling and reds main.",
             file=out,
         )
 
@@ -372,6 +425,12 @@ def main() -> int:
         default=0.0,
         help="fail when any top-level test ran longer than this many seconds (0 disables)",
     )
+    parser.add_argument(
+        "--warn-test-seconds",
+        type=float,
+        default=0.0,
+        help="warn when any top-level test ran longer than this many seconds without failing (0 disables)",
+    )
     args = parser.parse_args()
 
     if args.top < 1:
@@ -380,6 +439,8 @@ def main() -> int:
         parser.error("--top-tests must be at least 1")
     if args.max_test_seconds < 0 or not math.isfinite(args.max_test_seconds):
         parser.error("--max-test-seconds must be a finite number of seconds, 0 or more")
+    if args.warn_test_seconds < 0 or not math.isfinite(args.warn_test_seconds):
+        parser.error("--warn-test-seconds must be a finite number of seconds, 0 or more")
 
     if args.sanitize_raw:
         for line in sys.stdin:
@@ -391,6 +452,10 @@ def main() -> int:
     else:
         results = parse_events(sys.stdin)
         print_summary(results, label=args.label, top=args.top, top_tests=args.top_tests)
+    if args.warn_test_seconds > 0:
+        nearing = tests_nearing_ceiling(results, args.warn_test_seconds, args.max_test_seconds)
+        if nearing:
+            report_tests_nearing_ceiling(nearing, args.warn_test_seconds, args.max_test_seconds)
     if has_failed_packages(results) and not args.allow_failed_packages:
         return 1
     if args.max_test_seconds > 0:

@@ -13,6 +13,7 @@ that introduced the drift.
 from __future__ import annotations
 
 import copy
+import json
 import os
 import re
 import subprocess
@@ -436,8 +437,8 @@ class TestReleaseArtifacts(unittest.TestCase):
         self.assertEqual(len(gate), 1)
         self.assertEqual(len(setup), 1)
         self.assertLess(setup[0], gate[0])
-        self.assertEqual(steps[setup[0]]["with"]["go-version"], "1.26.11")
-        self.assertIn('"go1.26.11"', steps[setup[0] + 1]["run"])
+        self.assertEqual(steps[setup[0]]["with"]["go-version"], "1.26.12")
+        self.assertIn('"go1.26.12"', steps[setup[0] + 1]["run"])
 
     def test_image_namespace_follows_the_releasing_repository(self) -> None:
         parsed = yaml.load(self.workflow, Loader=WorkflowLoader)
@@ -460,6 +461,7 @@ class TestReleaseArtifacts(unittest.TestCase):
             "release-build": "needs.release-preflight.outputs.image_namespace",
             "release-promote": "needs.release-build.outputs.image_namespace",
             "release-publish-chart": "needs.release-promote.outputs.image_namespace",
+            "release-point-latest": "needs.release-build.outputs.image_namespace",
         }
         for job_name, source in sources.items():
             job = jobs[job_name]
@@ -533,14 +535,14 @@ class TestReleaseArtifacts(unittest.TestCase):
         release_build = self.workflow.index("\n  release-build:\n", gate)
         gate_block = self.workflow[gate:release_build]
 
-        self.assertIn("needs: [release-tests]", gate_block)
+        self.assertIn("needs: [release-preflight]", gate_block)
         self.assertIn("fetch-depth: 0", gate_block)
         self.assertIn(
             'scripts/release-verifier-install-gate.sh --tag "$GITHUB_REF_NAME"',
             gate_block,
         )
         self.assertIn(
-            "needs: [release-preflight, release-tests, release-verifier-install]",
+            "needs: [release-preflight, release-tests, release-verifier-install, release-freeze]",
             self.workflow[release_build:],
         )
 
@@ -571,6 +573,31 @@ class TestReleaseArtifacts(unittest.TestCase):
                 'got="$($tool_dir/crane version)',
             ),
         )
+        parsed = load_workflow(WORKFLOW)
+        crane_install_jobs = []
+        for job_name, job in parsed["jobs"].items():
+            for step in job.get("steps", []):
+                if not isinstance(step, dict):
+                    continue
+                env = step.get("env") or {}
+                run = str(step.get("run", ""))
+                if "CRANE_VERSION" in env or "google/go-containerregistry" in run:
+                    crane_install_jobs.append(job_name)
+                    self.assertEqual(env.get("CRANE_VERSION"), CRANE_VERSION, job_name)
+                    self.assertEqual(
+                        env.get("CRANE_LINUX_AMD64_SHA256"),
+                        CRANE_LINUX_AMD64_SHA256,
+                        job_name,
+                    )
+                    self.assertIn("--repo google/go-containerregistry", run, job_name)
+                    self.assertIn("go-containerregistry_Linux_x86_64.tar.gz", run, job_name)
+                    self.assertIn("sha256sum --check", run, job_name)
+                    self.assertRegex(run, r'"?\$tool_dir/crane"? version', job_name)
+                    self.assertIn('test ', run, job_name)
+        self.assertEqual(
+            crane_install_jobs,
+            ["release-build", "release-promote", "release-publish-chart", "release-point-latest"],
+        )
         for prefix, version, digest, repository, asset, version_check in expected_tools:
             start = self.workflow.index(f"{prefix}_VERSION: {version}")
             end = self.workflow.find("\n      - name:", start)
@@ -588,7 +615,10 @@ class TestReleaseArtifacts(unittest.TestCase):
         self.assertIn("Resolve release image platform digests", self.workflow)
         self.assertIn('for arch in amd64 arm64; do', self.workflow)
         self.assertIn('staging_tag="${TAG#v}-staging"', self.workflow)
-        self.assertIn('"$tool_dir/crane" manifest "${repository}:${staging_tag}"', self.workflow)
+        # The children come from the index digest that is attested and promoted,
+        # never a second read of the mutable staging tag.
+        self.assertIn('"$tool_dir/crane" manifest "${repository}@${index_digest}"', self.workflow)
+        self.assertNotIn('"$tool_dir/crane" manifest "${repository}:${staging_tag}"', self.workflow)
         self.assertIn('"$tool_dir/crane" digest "${repository}:${staging_tag}-${arch}"', self.workflow)
         self.assertIn('is not the index child', self.workflow)
         for name, repository_name in PLATFORM_ARTIFACTS.items():
@@ -1144,15 +1174,17 @@ class TestReleaseArtifacts(unittest.TestCase):
         self.assertLess(bundle, promotion)
         self.assertIn('crane copy --no-clobber "${repository}@${index_digest}"', self.workflow)
         self.assertIn('crane copy --no-clobber "${repository}@${digest}" "$target"', self.workflow)
-        self.assertIn('"${repository}:latest"', self.workflow)
-        self.assertIn('if [[ "$version" != *-* ]]; then', self.workflow)
-        self.assertIn("grep -E '^[0-9]+\\.[0-9]+\\.[0-9]+$'", self.workflow)
-        self.assertIn('if [[ "$newest_stable" = "$version" ]]; then', self.workflow)
-        self.assertIn('if [[ "$latest_digest" != "$index_digest" ]]; then', self.workflow)
         runs = self._job_runs("release-promote")
         image_promotion = dict(runs)["Promote verified image manifests"]
         publish_job_runs = self._job_runs("release-publish")
-        self.assertIn("git ls-remote --tags --refs origin 'refs/tags/v*'", image_promotion)
+        # Promotion runs while the release is still a draft, so it never touches :latest.
+        self.assertFalse(
+            any(":latest" in line for line in self._executable_lines(image_promotion))
+        )
+        for job_name in load_workflow(WORKFLOW)["jobs"]:
+            for _, script in self._job_runs(job_name):
+                if any(":latest" in line for line in self._executable_lines(script)):
+                    self.assertEqual(job_name, "release-point-latest")
         self.assertNotIn("printf '%s\\n%s\\n' \"$tags\" \"$version\"", image_promotion)
         floating_steps = [
             script
@@ -1161,7 +1193,6 @@ class TestReleaseArtifacts(unittest.TestCase):
         ]
         self.assertEqual(len(floating_steps), 1, "expected exactly one floating-tag step")
         floating_lines = self._executable_lines(floating_steps[0])
-        self.assertTrue(any("git ls-remote --tags --refs origin" in line for line in floating_lines))
         self.assertFalse(any("git tag --list" in line for line in floating_lines))
         self.assertTrue(
             any(
@@ -1169,10 +1200,8 @@ class TestReleaseArtifacts(unittest.TestCase):
                 for line in floating_lines
             )
         )
-        self.assertTrue(any('grep -E "^v${major}\\.[0-9]+\\.[0-9]+$"' in line for line in floating_lines))
-        self.assertTrue(
-            any('if [[ "$TAG_NAME" != "$latest_stable_tag" ]]; then' in line for line in floating_lines)
-        )
+        asks = floating_lines.index('newest="$(scripts/release-is-newest.sh "$TAG_NAME" --same-major)"')
+        self.assertEqual(floating_lines[asks + 1], 'if [ "$newest" != true ]; then')
         self.assertTrue(
             any(
                 line.startswith("remote_oid=")
@@ -1211,7 +1240,8 @@ class TestReleaseArtifacts(unittest.TestCase):
         command, and it cannot tell which step a command belongs to.
         """
         parsed = load_workflow(WORKFLOW)
-        steps = parsed["jobs"][job_name]["steps"]
+        # A job that calls a reusable workflow has no steps of its own.
+        steps = parsed["jobs"][job_name].get("steps", [])
         return [
             (step.get("name", ""), step["run"])
             for step in steps
@@ -1233,13 +1263,384 @@ class TestReleaseArtifacts(unittest.TestCase):
             lines.append(line)
         return lines
 
+    def test_every_draft_binding_has_the_release_keyring(self) -> None:
+        # release-bind-draft.sh verifies the signed release.json, and the
+        # verifier refuses an empty keyring, so every call site needs it.
+        parsed = load_workflow(WORKFLOW)
+        sites = 0
+        for job in parsed["jobs"].values():
+            for step in job.get("steps", []):
+                if "release-bind-draft.sh" in str(step.get("run", "")):
+                    sites += 1
+                    self.assertEqual(
+                        (step.get("env") or {}).get("RELEASE_KEYRING_HEX"),
+                        "${{ secrets.RELEASE_KEYRING_HEX }}",
+                        step.get("name"),
+                    )
+                    # The draft must still offer the archive the receipt check ran.
+                    self.assertEqual(
+                        (step.get("env") or {}).get("RECEIPT_ARCHIVE_SHA256"),
+                        "${{ needs.release-receipt-check.outputs.archive_sha256 }}",
+                        step.get("name"),
+                    )
+                    self.assertIn("release-receipt-check", job["needs"])
+        self.assertEqual(sites, 2)
+
+    @staticmethod
+    def _stub_releases(work: Path, public) -> str:
+        """Install the real newest-release script beside a listing of public releases; return a gh stub case for it.
+        None makes the listing fail, and a string is served as it is."""
+        import shutil
+        (work / "scripts").mkdir(exist_ok=True)
+        shutil.copy(ROOT / "scripts/release-is-newest.sh", work / "scripts")
+        pages = public if isinstance(public, str) else "".join(
+            json.dumps([{"tag_name": t, "draft": False, "prerelease": "-" in t}]) for t in public or ()) or "[]"
+        (work / "releases.json").write_text(pages)
+        fail = "exit 1" if public is None else f"cat '{work}/releases.json'"
+        return f'"api --paginate repos/o/r/releases?per_page=100") {fail};;'
+
+    def test_newest_release_is_judged_by_public_stable_releases(self) -> None:
+        import tempfile
+
+        def newest(tag, listing, *option):
+            with tempfile.TemporaryDirectory() as tmp:
+                work = Path(tmp)
+                case = self._stub_releases(work, listing)
+                (work / "gh").write_text(f'#!/bin/bash\ncase "$*" in {case} *) exit 3;; esac\n')
+                (work / "gh").chmod(0o755)
+                env = dict(os.environ, PATH=f"{work}:{os.environ['PATH']}", GITHUB_REPOSITORY="o/r")
+                res = subprocess.run(["bash", str(work / "scripts/release-is-newest.sh"), tag, *option], env=env, capture_output=True, text=True)
+                return res.returncode, res.stdout.strip()
+
+        untagged = json.dumps([{"tag_name": t, "draft": True, "prerelease": False} for t in ("", None)] + [{"tag_name": "v3.9.0", "draft": False, "prerelease": False}])
+        draft = json.dumps([{"tag_name": "v3.10.0", "draft": True, "prerelease": False}, {"tag_name": "v3.11.0", "draft": False, "prerelease": True}])
+        for tag, listing, want in (
+            ("v3.9.1", ("v3.9.0", "v3.8.0"), "true"), ("v3.9.0", ("v3.9.0",), "true"), ("v3.10.0", ("v3.9.9",), "true"),
+            ("v3.9.1", ("v3.10.0", "v3.9.0"), "false"), ("v3.9.1", ("v3.9.0", "v4.0.0"), "false"),
+            ("v3.9.1", (), "true"),                    # the first release
+            ("v3.9.1", draft, "true"),                 # a newer release that never went public
+            ("v3.9.1", untagged, "true"),              # an unfinished draft without a tag stops nothing
+            ("v3.9.1", ("v4.0.0-rc.1", "verifier-v9.0.0", "v3"), "true"),
+            ("v4.0.0-rc.1", ("v3.9.0",), "false"), ("v3", (), "false"), ("main", (), "false"),
+        ):
+            self.assertEqual(newest(tag, listing), (0, want), (tag, listing))
+        # The Action's v3 tag follows its own line, even once v4 exists.
+        self.assertEqual(newest("v3.9.1", ("v3.9.0", "v4.0.0", "v30.0.0"), "--same-major"), (0, "true"))
+        self.assertEqual(newest("v3.9.1", ("v3.10.0", "v4.0.0"), "--same-major"), (0, "false"))
+        self.assertNotEqual(newest("v3.9.1", (), "--other")[0], 0)
+        for listing in (None, "", "not json", '{"message": "Bad credentials"}', '{"error": {"message": "unavailable"}}', "[{}]{}", '[{"tag_name": "v3.10.0"}]', '[{"draft": false, "prerelease": false}]', '[{"tag_name": 310, "draft": false, "prerelease": false}]', '[{"tag_name": "", "draft": false, "prerelease": false}]',
+                        '[{"tag_name": "v3.10.0", "draft": null, "prerelease": false}]', '[{"tag_name": "v3.10.0", "draft": false, "prerelease": "no"}]'):
+            code, out = newest("v3.9.1", listing)
+            self.assertNotEqual(code, 0, listing)
+            self.assertEqual(out, "", listing)
+
+    def test_container_latest_moves_last_and_only_to_a_public_newest_release(self) -> None:
+        """Run the real step against stub gh and crane."""
+        import tempfile
+        job = load_workflow(WORKFLOW)["jobs"]["release-point-latest"]
+        self.assertEqual(job["needs"], ["release-build", "release-publish"])
+        # Only the verified publish step's own output starts it, whatever happened to the other pointers.
+        self.assertEqual(job["if"], "${{ !cancelled() && needs.release-publish.outputs.published == 'true' }}")
+        publish = load_workflow(WORKFLOW)["jobs"]["release-publish"]
+        self.assertEqual(publish["outputs"], {k: "${{ steps.publish.outputs." + k + " }}" for k in ("published", "release_id")})
+        steps = {s["name"]: s for s in publish["steps"] if "name" in s}
+        self.assertEqual(steps["Reverify the release manifest signature and publish"]["id"], "publish")
+        self.assertEqual([s["name"] for s in publish["steps"] if s.get("id") == "publish"], ["Reverify the release manifest signature and publish"])
+        self.assertEqual(steps["Update floating major tag for GitHub Action"]["if"],
+                         "${{ !cancelled() && steps.publish.outputs.published == 'true' }}")
+        self.assertEqual([s["name"] for s in publish["steps"] if "if" in s], ["Update floating major tag for GitHub Action"])
+        self.assertFalse(any("continue-on-error" in s for s in publish["steps"]))
+        self.assertEqual(job["permissions"], {"contents": "read", "packages": "write"})
+        login_steps = [s for s in job["steps"] if str(s.get("uses", "")).startswith("docker/login-action@")]
+        self.assertEqual(len(login_steps), 1)
+        self._assert_action_pin(login_steps[0], "docker/login-action")
+        self.assertEqual(login_steps[0]["with"]["registry"], "ghcr.io")
+        move_step = next(s for s in job["steps"] if s.get("name") == "Move container latest tags")
+        self.assertEqual((move_step.get("env") or {}).get("GH_TOKEN"), "${{ github.token }}")
+        self.assertEqual(move_step["env"]["RELEASE_ID"], "${{ needs.release-publish.outputs.release_id }}")
+        script = move_step["run"]
+        digest = {"pipelock": "sha256:" + "1" * 64, "pipelock-init": "sha256:" + "2" * 64, "pipelock-license-service": "sha256:" + "3" * 64}
+
+        def move(tag="v9.9.9", public="v9.9.9 false false", release_id="101", tags=("v9.9.8", "v9.9.9"), version_ok=True,
+                 initial_latest=None, image_namespace="ghcr.io/x", pipelock_digest=None):
+            with tempfile.TemporaryDirectory() as tmp:
+                work = Path(tmp)
+                for name, d in digest.items():
+                    (work / f"{name}:{tag[1:]}").write_text(d if version_ok else "sha256:other")
+                    init = "sha256:old" if initial_latest is None else initial_latest.get(name)
+                    if init is not None:
+                        (work / f"{name}:latest").write_text(init)
+                    (work / f"{name}@{d}").write_text(d)
+                stubs = {
+                    "gh": f'case "$*" in {self._stub_releases(work, tags)} "api repos/o/r/releases/101 "*|"api repos/o/r/releases/latest "*|"api repos/o/r/releases/tags/"*) [ "{public}" = missing ] && exit 1; echo "{public}";; *) exit 3;; esac',
+                    "crane": 'f() { echo "$WORK/${1#ghcr.io/x/}"; }\ncase "$1" in digest) cat "$(f "$2")";; copy) echo "copy $2 $3" >> "$WORK/copies"; cp "$(f "$2")" "$(f "$3")";; esac',
+                }
+                (work / "bin").mkdir()
+                for name, body in stubs.items():
+                    (work / "bin" / name).write_text("#!/bin/bash\n" + body + "\n")
+                    (work / "bin" / name).chmod(0o755)
+                env = dict(os.environ, PATH=f"{work / 'bin'}:{os.environ['PATH']}", WORK=str(work), TAG=tag, RELEASE_ID=release_id, GITHUB_REPOSITORY="o/r",
+                           IMAGE_NAMESPACE=image_namespace,
+                           PIPELOCK_INDEX_DIGEST=digest["pipelock"] if pipelock_digest is None else pipelock_digest,
+                           PIPELOCK_INIT_INDEX_DIGEST=digest["pipelock-init"], LICENSE_SERVICE_INDEX_DIGEST=digest["pipelock-license-service"])
+                res = subprocess.run(["bash", "-c", script], cwd=work, env=env, capture_output=True, text=True)
+                latest = [(work / f"{name}:latest").read_text() if (work / f"{name}:latest").exists() else None for name in digest]
+                copies = (work / "copies").read_text().splitlines() if (work / "copies").exists() else []
+                return res.returncode, latest, copies, res.stdout + res.stderr
+
+        old = ["sha256:old"] * 3
+        self.assertEqual(move()[:2], (0, list(digest.values())))
+        # First release in a repository: :latest does not exist yet.
+        self.assertEqual(move(initial_latest={})[:2], (0, list(digest.values())))
+        # Idempotent rerun: :latest already matches all digests, so crane copy is skipped.
+        self.assertEqual(move(initial_latest=digest)[:3], (0, list(digest.values()), []))
+        # Partial-failure rerun: first image already moved, remaining two finish.
+        code, latest, copies, _ = move(initial_latest={"pipelock": digest["pipelock"], "pipelock-init": "sha256:old", "pipelock-license-service": "sha256:old"})
+        self.assertEqual((code, latest, len(copies)), (0, list(digest.values()), 2))
+        self.assertEqual(move(tags=("v9.9.9", "v9.10.0"))[:2], (0, old))   # an older patch
+        self.assertEqual(move(tag="v9.9.9-rc.1")[:2], (0, old))
+        for kw in ({"public": "v9.9.9 true false"}, {"public": "v9.9.9 false true"}, {"public": "v9.9.8 false false"}, {"public": "missing"},
+                   {"release_id": ""}, {"release_id": "tags/v9.9.9"}, {"release_id": "latest"}, {"tags": None}, {"version_ok": False},
+                   {"image_namespace": ""}, {"image_namespace": "ghcr.io/Bad/Path"}, {"pipelock_digest": ""}):
+            code, latest, _, output = move(**kw)
+            self.assertNotEqual(code, 0, kw)
+            self.assertEqual(latest, old, kw)
+            if kw == {"pipelock_digest": ""}:
+                self.assertIn("invalid index digest", output)
+            if "image_namespace" in kw:
+                self.assertIn("IMAGE_NAMESPACE is not a registry namespace", output)
+
+    def test_homebrew_step_handles_prereleases_first_release_and_reruns(self) -> None:
+        """Run the real Publish Homebrew formula step against a stub gh."""
+        import base64
+        import tempfile
+        publish_steps = load_workflow(WORKFLOW)["jobs"]["release-publish"]["steps"]
+        brew_step = next(s for s in publish_steps if s.get("name") == "Publish Homebrew formula")
+        self.assertEqual((brew_step.get("env") or {}).get("GH_TOKEN"), "${{ secrets.HOMEBREW_TAP_TOKEN }}")
+        self.assertEqual((brew_step.get("env") or {}).get("RELEASE_READ_TOKEN"), "${{ github.token }}")
+        script = brew_step["run"]
+
+        def run_brew(tag="v9.9.9", tags=("v9.9.8", "v9.9.9"), tap_state="existing_old"):
+            with tempfile.TemporaryDirectory() as tmp:
+                work = Path(tmp)
+                (work / "dist/homebrew/Formula").mkdir(parents=True)
+                formula_text = f'class Pipelock < Formula\n  version "{tag[1:]}"\nend\n'
+                (work / "dist/homebrew/Formula/pipelock.rb").write_text(formula_text)
+                existing_b64 = base64.b64encode(
+                    (formula_text if tap_state == "matching" else "old formula\n").encode()
+                ).decode()
+                (work / "existing.json").write_text(
+                    '{"sha":"deadbeef","content":"' + existing_b64 + '\\n"}\n'
+                )
+                gh_stub = f"""#!/bin/bash
+[ "$2" = --paginate ] || echo "gh $*" >> "$WORK/log"
+case "$*" in
+  "api --paginate repos/o/r/releases?per_page=100")
+    [ "${{GH_TOKEN:-}}" = "release-token" ] || {{ echo "wrong token for releases: ${{GH_TOKEN:-}}" >&2; exit 4; }}
+    {"exit 1" if tags is None else f"cat '{work}/releases.json'"}
+    ;;
+  "api repos/luckyPipewrench/homebrew-tap/contents/Formula/pipelock.rb?ref=main")
+    [ "${{GH_TOKEN:-}}" = "tap-token" ] || {{ echo "wrong token for tap read: ${{GH_TOKEN:-}}" >&2; exit 4; }}
+    case "{tap_state}" in
+      404) echo "gh: Not Found (HTTP 404)" >&2; exit 1;;
+      500) echo "gh: Server Error (HTTP 500)" >&2; exit 1;;
+      *) cat "$WORK/existing.json";;
+    esac
+    ;;
+  "api --method PUT repos/luckyPipewrench/homebrew-tap/contents/Formula/pipelock.rb"*)
+    [ "${{GH_TOKEN:-}}" = "tap-token" ] || {{ echo "wrong token for tap write: ${{GH_TOKEN:-}}" >&2; exit 4; }}
+    echo "{{}}"
+    ;;
+  *) exit 3;;
+esac
+"""
+                self._stub_releases(work, tags)
+                (work / "bin").mkdir()
+                (work / "bin/gh").write_text(gh_stub)
+                (work / "bin/gh").chmod(0o755)
+                env = dict(os.environ, PATH=f"{work / 'bin'}:{os.environ['PATH']}", WORK=str(work),
+                           RUNNER_TEMP=str(work), TAG_NAME=tag, GITHUB_REPOSITORY="o/r",
+                           GH_TOKEN="tap-token", RELEASE_READ_TOKEN="release-token")
+                res = subprocess.run(["bash", "-c", script], cwd=work, env=env, capture_output=True, text=True)
+                log = (work / "log").read_text() if (work / "log").exists() else ""
+                return res.returncode, log, res.stdout + res.stderr
+
+        # First release in a repository when it is a prerelease: succeeds cleanly without touching Homebrew.
+        code, log, _ = run_brew(tag="v0.1.0-rc.1", tags=("v0.1.0-rc.1",))
+        self.assertEqual((code, log), (0, ""))
+        # Older patch: succeeds cleanly without touching Homebrew.
+        code, log, _ = run_brew(tag="v9.9.8", tags=("v9.9.8", "v9.9.9"))
+        self.assertEqual((code, log), (0, ""))
+        # An unreadable release listing: fails closed.
+        code, log, _ = run_brew(tag="v9.9.9", tags=None)
+        self.assertNotEqual(code, 0)
+        self.assertEqual(log, "")
+        # First stable release (tap formula missing / 404): creates Formula/pipelock.rb.
+        code, log, _ = run_brew(tap_state="404")
+        self.assertEqual(code, 0)
+        self.assertIn("message=Add Pipelock v9.9.9", log)
+        # Normal update: PUTs with existing sha.
+        code, log, _ = run_brew(tap_state="existing_old")
+        self.assertEqual(code, 0)
+        self.assertIn("message=Update Pipelock to v9.9.9", log)
+        self.assertIn("sha=deadbeef", log)
+        # Rerun when formula already matches: idempotent no-op.
+        code, log, _ = run_brew(tap_state="matching")
+        self.assertEqual(code, 0)
+        self.assertNotIn("--method PUT", log)
+        # Non-404 API failure: fails closed without PUT.
+        code, log, _ = run_brew(tap_state="500")
+        self.assertNotEqual(code, 0)
+        self.assertNotIn("--method PUT", log)
+
+    def test_floating_major_tag_follows_public_releases_of_its_major_line(self) -> None:
+        """Run the real floating-major-tag step against a stub gh and local bare origin."""
+        import tempfile
+        publish_steps = load_workflow(WORKFLOW)["jobs"]["release-publish"]["steps"]
+        step = next(s for s in publish_steps if s.get("name") == "Update floating major tag for GitHub Action")
+        self.assertEqual((step.get("env") or {}).get("GH_TOKEN"), "${{ github.token }}")
+        script = step["run"]
+
+        def run_floating(tag, listing):
+            with tempfile.TemporaryDirectory() as tmp:
+                base = Path(tmp)
+                origin = base / "origin.git"
+                work = base / "work"
+                git_env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@e",
+                               GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@e")
+                subprocess.run(["git", "init", "--bare", str(origin)], check=True, capture_output=True)
+                subprocess.run(["git", "init", str(work)], check=True, capture_output=True)
+                subprocess.run(["git", "-C", str(work), "remote", "add", "origin", str(origin)], check=True, capture_output=True)
+                # A developer's signing setup stays out of these throwaway objects.
+                for key in ("commit.gpgSign", "tag.gpgSign"):
+                    subprocess.run(["git", "-C", str(work), "config", key, "false"], check=True, capture_output=True)
+                (work / "f").write_text("old\n")
+                subprocess.run(["git", "-C", str(work), "add", "f"], check=True, capture_output=True)
+                subprocess.run(["git", "-C", str(work), "commit", "-m", "old"], check=True, env=git_env, capture_output=True)
+                # Model released history. Both floating tag targets already exist on the remote.
+                subprocess.run(["git", "-C", str(work), "push", "origin", "HEAD:refs/heads/release-fixture"], check=True, capture_output=True)
+                old_commit = subprocess.check_output(["git", "-C", str(work), "rev-parse", "HEAD"], text=True).strip()
+                subprocess.run(["git", "-C", str(work), "tag", "-a", "v3", "-m", "v3", old_commit], check=True, env=git_env, capture_output=True)
+                subprocess.run(["git", "-C", str(work), "push", "origin", "refs/tags/v3"], check=True, capture_output=True)
+                (work / "f").write_text("new\n")
+                subprocess.run(["git", "-C", str(work), "commit", "-am", "new"], check=True, env=git_env, capture_output=True)
+                subprocess.run(["git", "-C", str(work), "push", "origin", "HEAD:refs/heads/release-fixture"], check=True, capture_output=True)
+                new_commit = subprocess.check_output(["git", "-C", str(work), "rev-parse", "HEAD"], text=True).strip()
+                subprocess.run(["git", "-C", str(work), "tag", "-a", tag, "-m", tag, new_commit], check=True, env=git_env, capture_output=True)
+                case = self._stub_releases(work, listing)
+                (work / "bin").mkdir()
+                (work / "bin/gh").write_text(f'#!/bin/bash\ncase "$*" in {case} *) exit 3;; esac\n')
+                (work / "bin/gh").chmod(0o755)
+                env = dict(os.environ, PATH=f"{work / 'bin'}:{os.environ['PATH']}",
+                           TAG_NAME=tag, GITHUB_REPOSITORY="o/r", GH_TOKEN="x")
+                res = subprocess.run(["bash", "-c", script], cwd=work, env=env, capture_output=True, text=True)
+                v3_commit = subprocess.check_output(["git", "-C", str(origin), "rev-parse", "refs/tags/v3^{}"], text=True).strip()
+                return res.returncode, v3_commit, old_commit, new_commit
+
+        draft_newer = json.dumps([
+            {"tag_name": "v3.9.0", "draft": False, "prerelease": False},
+            {"tag_name": "v3.10.0", "draft": True, "prerelease": False},
+            {"tag_name": "v4.0.0", "draft": False, "prerelease": False},
+        ])
+        code, got, _, new = run_floating("v3.9.1", draft_newer)
+        self.assertEqual((code, got), (0, new))
+        # Older patch in same major line: succeeds cleanly and does not roll v3 backward.
+        code, got, old, _ = run_floating("v3.9.0", ("v3.9.1", "v4.0.0"))
+        self.assertEqual((code, got), (0, old))
+        # Prerelease: succeeds cleanly and leaves v3 alone.
+        code, got, old, _ = run_floating("v3.10.0-rc.1", ("v3.9.1",))
+        self.assertEqual((code, got), (0, old))
+        # Unreadable release listing: fails closed and leaves v3 alone.
+        code, got, old, _ = run_floating("v3.9.1", None)
+        self.assertNotEqual(code, 0)
+        self.assertEqual(got, old)
+
+    def test_publish_step_acts_only_on_the_bound_release_id(self) -> None:
+        """Review R19-F1/F2: run the real publish fragment against a stub gh."""
+        import tempfile
+        parsed = load_workflow(WORKFLOW)
+        run = next(script for name, script in self._job_runs("release-publish")
+                   if name == "Reverify the release manifest signature and publish")
+        fragment = run[run.index("# Every read and edit below acts on one release"):]
+        stub = r"""#!/bin/bash
+echo "gh $*" >> "$LOG"
+case "$*" in
+  "release view v9.9.9 --json databaseId --jq .databaseId") cat "$STATE/id";;
+  *"--jq .tag_name") echo "$TAG_OF_ID";;
+  *"--jq .draft") echo true;;
+  *"--jq [.tag_name"*) tag=v9.9.9; draft="$DRAFT_BEFORE"; [ -f "$STATE/published" ] && tag="$TAG_AFTER" && draft="$DRAFT_AFTER"; echo "[\"$tag\",$draft,[[\"a.zip\",1,1,\"sha256:00\"]]]";;
+  *"-F draft=false"*) touch "$STATE/published";;
+  *"-X PATCH"*) :;;
+  *) exit 3;;
+esac
+"""
+        def run_fragment(release_id, tag_of_id="v9.9.9", tag_after="v9.9.9", draft_after="false", draft_before="true",
+                         tag="v9.9.9", public=("v9.9.8", "v10.0.0-rc.1")):
+            work = Path(tempfile.mkdtemp())
+            self.addCleanup(lambda: subprocess.run(["rm", "-rf", str(work)], check=False))
+            (work / "bin").mkdir()
+            (work / "scripts").mkdir()
+            (work / "bin" / "gh").write_text(stub.replace("v9.9.9", tag).replace('case "$*" in\n', 'case "$*" in\n' + self._stub_releases(work, public) + "\n", 1))
+            (work / "bin" / "gh").chmod(0o755)
+            (work / "scripts" / "release-bind-draft.sh").write_text("#!/bin/bash\n")
+            (work / "scripts" / "release-bind-draft.sh").chmod(0o755)
+            (work / "state").mkdir()
+            (work / "state" / "id").write_text(release_id + "\n")
+            (work / "step.sh").write_text("set -euo pipefail\nsleep() { :; }\nverify_dir=$PWD/vd; mkdir -p vd\n" + fragment)
+            env = dict(os.environ, PATH=f"{work / 'bin'}:{os.environ['PATH']}", LOG=str(work / "log"),
+                       STATE=str(work / "state"), TAG_OF_ID=tag_of_id, TAG_AFTER=tag_after, DRAFT_AFTER=draft_after, DRAFT_BEFORE=draft_before, GITHUB_REF_NAME=tag,
+                       GITHUB_REPOSITORY="o/r", FROZEN="/frozen", GITHUB_OUTPUT=str(work / "output"))
+            result = subprocess.run(["bash", "step.sh"], cwd=work, env=env, capture_output=True, text=True)
+            log = (work / "log").read_text() if (work / "log").exists() else ""
+            # The pointers wait for this output, so it exists exactly when the step succeeded.
+            output = (work / "output").read_text() if (work / "output").exists() else ""
+            self.assertEqual(output, f"published=true\nrelease_id={release_id}\n" if result.returncode == 0 else "")
+            return result.returncode, log
+
+        # A malformed ID, or an ID whose release is another tag's, stops the step
+        # before anything is published.
+        for release_id, tag in (("abc", "v9.9.9"), ("", "v9.9.9"), ("101", "v9.9.8")):
+            code, log = run_fragment(release_id, tag)
+            self.assertNotEqual(code, 0, (release_id, tag))
+            self.assertNotIn("draft=false", log, (release_id, tag))
+        # Publication edits release 101 by ID and never by tag.
+        code, log = run_fragment("101")
+        self.assertEqual(code, 0, log)
+        self.assertIn("gh api -X PATCH repos/o/r/releases/101 -F draft=false -F prerelease=false -f make_latest=true", log)
+        # Only the newest stable version becomes the latest release.
+        for tag, public, label in (("v9.8.5", ("v9.9.9",), "false"), ("v10.0.0-rc.1", ("v9.9.9",), "true"), ("v0.1.0-preview.1", (), "true")):
+            code, log = run_fragment("101", tag_of_id=tag, tag_after=tag, tag=tag, public=public)
+            self.assertEqual(code, 0, log)
+            self.assertIn(f"-F draft=false -F prerelease={label} -f make_latest=false", log, tag)
+        # An unreadable release listing publishes nothing.
+        code, log = run_fragment("101", public=None)
+        self.assertNotEqual(code, 0)
+        self.assertNotIn("draft=false", log)
+        self.assertNotIn("release edit", log)
+        self.assertEqual(log.count("gh release view"), 1)
+        self.assertNotIn("draft=true", log)
+        # Review R20-F1: the same release retagged after publication changes the
+        # snapshot, so the step fails and withdraws it by ID.
+        code, log = run_fragment("101", tag_after="v9.9.8")
+        self.assertNotEqual(code, 0)
+        self.assertIn("gh api -X PATCH repos/o/r/releases/101 -F draft=true", log)
+        # Review R21-F1: tag and assets unchanged but the release is a draft
+        # again after the publish edit; the step must not report success.
+        code, log = run_fragment("101", draft_after="true")
+        self.assertNotEqual(code, 0)
+        # Review R22-F1: a rerun that reads the release as already public
+        # never sends a publish edit, and still passes the after checks.
+        code, log = run_fragment("101", draft_before="false")
+        self.assertEqual(code, 0, log)
+        self.assertNotIn("draft=false", log)
+
     def test_promotion_is_separate_protected_and_signature_gated(self) -> None:  # noqa: PLR0915
         parsed = load_workflow(WORKFLOW)
         build = parsed["jobs"]["release-build"]
         promote = parsed["jobs"]["release-promote"]
-        self.assertEqual(promote["needs"], ["release-build"])
+        self.assertEqual(promote["needs"], ["release-tests", "release-build", "release-freeze", "release-receipt-check"])
         self.assertEqual(promote["environment"], "release-promotion")
-        self.assertEqual(promote["permissions"], {"contents": "write", "packages": "write"})
+        self.assertEqual(promote["permissions"], {"contents": "write", "packages": "write", "actions": "read"})
 
         build_runs = self._job_runs("release-build")
         promote_runs = self._job_runs("release-promote")
@@ -1247,7 +1648,9 @@ class TestReleaseArtifacts(unittest.TestCase):
         publish_runs = self._job_runs("release-publish")
         # Consumer-facing publishes wait for promotion, attestation, and the
         # digest-verified chart publication; any failure leaves a draft.
-        self.assertEqual(publish["needs"], ["release-promote", "release-attest-chart", "release-publish-chart"])
+        # release-freeze supplies the frozen manifest the publishing step re-binds
+        # the draft assets to before leaving draft.
+        self.assertEqual(publish["needs"], ["release-promote", "release-attest-chart", "release-publish-chart", "release-freeze", "release-receipt-check"])
         self.assertNotIn("if", publish, "publish must require both successful dependencies")
         self.assertEqual(publish["permissions"], {"contents": "write"})
         self.assertNotIn("environment", publish)
@@ -1276,8 +1679,9 @@ class TestReleaseArtifacts(unittest.TestCase):
             [
                 "Verify Go version",
                 "Preflight Homebrew tap credential",
-                "Publish Homebrew formula",
+                # Every customer pointer moves after the release is public.
                 "Reverify the release manifest signature and publish",
+                "Publish Homebrew formula",
                 "Update floating major tag for GitHub Action",
             ],
         )
@@ -1374,6 +1778,7 @@ class TestReleaseArtifacts(unittest.TestCase):
             build["outputs"],
             {
                 "image_namespace": "${{ needs.release-preflight.outputs.image_namespace }}",
+                "receipt_archive_id": "${{ steps.receipt-archive.outputs.artifact-id }}",
                 **{
                     output: f"${{{{ steps.platform-digests.outputs.{step_output} }}}}"
                     for output, step_output in expected_outputs.items()
@@ -1393,7 +1798,7 @@ class TestReleaseArtifacts(unittest.TestCase):
             self.assertIn(digest_name, input_checks)
         self.assertIn("^sha256:[a-f0-9]{64}$", input_checks)
 
-        undraft_cmd = 'gh release edit "$GITHUB_REF_NAME" --draft=false'
+        undraft_cmd = 'gh api -X PATCH "$release_api" -F draft=false -F prerelease="$prerelease" -f make_latest="$make_latest" > /dev/null'
         verify_cmd = "go run ./cmd/pipelock-release-manifest --verify --manifest"
         promotion_steps = [
             script
@@ -1410,7 +1815,7 @@ class TestReleaseArtifacts(unittest.TestCase):
             (job_name, name)
             for job_name in parsed["jobs"]
             for name, script in self._job_runs(job_name)
-            if any(undraft_cmd in line for line in self._executable_lines(script))
+            if any("draft=false" in line for line in self._executable_lines(script))
         ]
         self.assertEqual(
             undrafting_steps,
@@ -1428,16 +1833,92 @@ class TestReleaseArtifacts(unittest.TestCase):
         undraft_at = [i for i, line in enumerate(promotion_lines) if undraft_cmd in line]
         self.assertEqual(len(verify_at), 1, "promotion step must run the verifier exactly once")
         self.assertEqual(len(undraft_at), 1, "promotion step must undraft exactly once")
-        for i in verify_at + undraft_at:
+        for i in verify_at:
             self.assertNotRegex(
                 promotion_lines[i],
                 r"(\|\||&&|;|\||>|<|\btrue\b)",
                 f"release-gating command must fail closed, found: {promotion_lines[i]}",
             )
         self.assertEqual(promotion_lines[verify_at[0]], canonical_verify)
-        self.assertEqual(promotion_lines[undraft_at[0]], undraft_cmd)
+        # Undraft runs inside `if !`: a failed edit may still have published (a
+        # lost response), so its failure branch fails the step rather than exiting
+        # before any reconciliation, and tries to return the release to draft.
+        # Only a release this attempt found in draft is published (review
+        # R22-F1): a public rerun sends no publish edit at all.
+        self.assertEqual(promotion_lines[undraft_at[0]], f'if [ "$was_draft" = true ] && ! {undraft_cmd}; then')
+        # The same reporting withdrawal as the post-publication branches, so a
+        # failed restore says the release may still be public.
+        self.assertEqual(promotion_lines[undraft_at[0] + 1], 'state="$(withdraw)"')
+        self.assertIn("${state}", promotion_lines[undraft_at[0] + 2])
+        self.assertEqual(promotion_lines[undraft_at[0] + 3], "exit 1")
+        # The draft state comes from the same read as the bound snapshot.
+        was_draft_at = [i for i, text in enumerate(promotion_lines)
+                        if text == 'was_draft="$(jq -r \'.[1]\' <<< "$state_before")"']
+        self.assertEqual(len(was_draft_at), 1)
+        self.assertLess(was_draft_at[0], undraft_at[0])
         self.assertLess(verify_at[0], undraft_at[0])
         self.assertNotIn("- name: Publish GitHub release", self.workflow)
+
+        # Draft assets can change after the binding read them. The asset
+        # identities read before the binding must be the ones attached after
+        # publication, or the step fails and tries to return the release to draft.
+        def index_of(line):
+            found = [i for i, text in enumerate(promotion_lines) if text == line]
+            self.assertEqual(len(found), 1, line)
+            return found[0]
+
+        state_before_at = index_of('state_before="$(release_state)"')
+        bound_at = index_of('bound="$(jq -c \'del(.[1])\' <<< "$state_before")"')
+        self.assertLess(state_before_at, bound_at)
+        # The checked downloads must hash to this snapshot's GitHub digests
+        # (review R4-F1: identities alone cannot bind the bytes checked).
+        snapshot_at = index_of("jq -c '.[1]' <<< \"$bound\" > \"$verify_dir/assets.json\"")
+        bind_at = index_of('scripts/release-bind-draft.sh "$GITHUB_REF_NAME" "$FROZEN" "$verify_dir/assets.json"')
+        self.assertLess(snapshot_at, bind_at)
+        # The re-read runs inside `if`, so a failed read cannot exit before the
+        # step tries to return the release to draft.
+        published_at = index_of('if state_after="$(release_state)" && published="$(jq -c \'del(.[1])\' <<< "$state_after")"; then')
+        unreadable_at = index_of('if [ -z "$published" ]; then')
+        compare_at = index_of('if [ "$published" != "$bound" ]; then')
+        # An unreadable listing is unknown, and a changed one is a swap: both
+        # fail and try to return the release to draft (review R6-F1), whatever
+        # was_draft says. A failed withdrawal is reported, not silent.
+        # The withdrawal acts on the release ID read before publishing, so it
+        # cannot reach a different release later created under the same tag,
+        # and its API output is discarded so it cannot become part of the
+        # captured state in the error annotation (review R9-F1).
+        release_id_at = index_of('release_id="$(gh release view "$GITHUB_REF_NAME" --json databaseId --jq .databaseId)"')
+        release_api_at = index_of('release_api="repos/${GITHUB_REPOSITORY}/releases/${release_id}"')
+        self.assertLess(release_id_at, release_api_at)
+        # Review R19-F1: reads, publication and withdrawal all address the same
+        # release ID; only the ID itself is looked up by tag.
+        tag_lookups = [text for text in promotion_lines
+                       if "gh release view" in text or "gh release edit" in text]
+        self.assertEqual(tag_lookups, ['release_id="$(gh release view "$GITHUB_REF_NAME" --json databaseId --jq .databaseId)"'])
+        withdraw_at = index_of('if gh api -X PATCH "$release_api" -F draft=true > /dev/null; then')
+        self.assertEqual(promotion_lines[withdraw_at - 1], "withdraw() {")
+        self.assertIn("may still be public", promotion_lines[withdraw_at + 3])
+        self.assertLess(release_id_at, withdraw_at)
+        self.assertLess(withdraw_at, undraft_at[0])
+        self.assertNotIn("--draft=true", "\n".join(promotion_lines))
+        withdraw_calls = [i for i, text in enumerate(promotion_lines) if text == 'state="$(withdraw)"']
+        self.assertEqual(len(withdraw_calls), 3)
+        withdraw_calls = withdraw_calls[1:]
+        self.assertLess(bound_at, bind_at)
+        self.assertLess(bind_at, undraft_at[0])
+        self.assertLess(undraft_at[0], published_at)
+        self.assertLess(published_at, unreadable_at)
+        self.assertEqual(withdraw_calls[0], unreadable_at + 1)
+        self.assertEqual(promotion_lines[unreadable_at + 4], "exit 1")
+        self.assertLess(withdraw_calls[0], compare_at)
+        self.assertEqual(withdraw_calls[1], compare_at + 1)
+        self.assertEqual(promotion_lines[compare_at + 5], "exit 1")
+        self.assertNotIn("was_draft", "\n".join(promotion_lines[unreadable_at:compare_at + 6]))
+        self.assertNotIn('published="$(assets)"', promotion_lines)
+        self.assertIn("[.tag_name, .draft, ([.assets[] | [.name, .id, .size, .digest]] | sort)]", promotion_steps[0])
+        public_at = index_of('if [ "$(jq -r \'.[1]\' <<< "$state_after")" != false ]; then')
+        self.assertLess(compare_at, public_at)
+        self.assertEqual(promotion_lines[public_at + 2], "exit 1")
 
         # The same fail-closed treatment for the PRE-promotion gate. Only the
         # publish step was checked this way, so `--verify ... || true` in the
@@ -1498,10 +1979,8 @@ class TestReleaseArtifacts(unittest.TestCase):
         )
         self.assertIn('test "$chart_app_version" = "$app_version"', self.workflow)
         homebrew = dict(publish_runs)["Publish Homebrew formula"]
-        self.assertIn("git ls-remote --tags --refs origin 'refs/tags/v*'", homebrew)
-        self.assertIn('if [[ "$version" != "$newest_stable" ]]; then', homebrew)
         self.assertLess(
-            homebrew.index('if [[ "$version" != "$newest_stable" ]]; then'),
+            homebrew.index('newest="$(GH_TOKEN="$RELEASE_READ_TOKEN" scripts/release-is-newest.sh "$TAG_NAME")"'),
             homebrew.index("gh api --method PUT"),
         )
         digest_vars = {

@@ -354,7 +354,8 @@ type keywordCandidateContext struct {
 	alternatives       []*keywordDecodeSource
 	memo               *decodingMemo
 
-	offsets []int
+	offsets       []int
+	ensureOffsets func() []int
 }
 
 func (c *keywordCandidateContext) matches(gate *config.DLPKeywordMatcher, view string, start, end int) (matched bool) {
@@ -408,6 +409,9 @@ func (c *keywordCandidateContext) matches(gate *config.DLPKeywordMatcher, view s
 		ls, le, ok = c.assembledNormalizedSpan(view, logical, start, end)
 	} else if view != logical {
 		ls, le, ok = c.projectionSpan(logical, view, start, end)
+	}
+	if c.offsets == nil && c.ensureOffsets != nil {
+		c.offsets = c.ensureOffsets()
 	}
 	if c.offsets != nil {
 		ok = start >= 0 && end > start && end <= len(c.offsets)
@@ -1063,8 +1067,22 @@ func (m *decodingMemo) registerKeywordTransform(source, view, encoding string) {
 }
 
 func (p *compiledPattern) matchSpanWithDecodes(view, source string, memo *decodingMemo) (start, end int, matched bool) {
+	return p.matchPositionedSpanWithDecodes(view, source, memo, nil)
+}
+
+func (p *compiledPattern) matchSpanWithDecodesFiltered(view, source string, memo *decodingMemo, skipSpan func(start, end int) bool) (start, end int, matched bool) {
+	if skipSpan == nil {
+		return p.matchSpanWithDecodes(view, source, memo)
+	}
+	pattern := *p
+	prior := p.skipSpan
+	pattern.skipSpan = func(start, end int) bool { return prior != nil && prior(start, end) || skipSpan(start, end) }
+	return pattern.matchSpanWithDecodes(view, source, memo)
+}
+
+func (p *compiledPattern) matchPositionedSpanWithDecodes(view, source string, memo *decodingMemo, positions *matchingView) (start, end int, matched bool) {
 	if p.keywords == nil {
-		return p.matchSpanInView(view, source)
+		return p.matchSpanInPositionedView(view, source, positions)
 	}
 	pattern := *p
 	logical := config.DLPKeywordContext(source)
@@ -1078,7 +1096,7 @@ func (p *compiledPattern) matchSpanWithDecodes(view, source string, memo *decodi
 		context.sourceUnavailable = len(context.alternatives) == 0 && memo.keywordBudget != nil && memo.keywordBudget.incomplete && !strings.Contains(memo.keywordUnit, logical) && !strings.ContainsRune(source, 0)
 	}
 	pattern.keywordContext = &context
-	return pattern.matchSpanInView(view, source)
+	return pattern.matchSpanInPositionedView(view, source, positions)
 }
 
 func (s *keywordDecodeSources) bindParents(text string, parents []*keywordDecodeSource) {

@@ -93,6 +93,8 @@ func TestMCPMediaInspectionDenialWire(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			sc, cfg := newMCPScannerWithMediaPolicy(t)
+			strip := true
+			cfg.MediaPolicy.StripImageMetadata = &strip
 			logger, events := newListenerEventLogger(t)
 			line := `{"jsonrpc":"2.0","id":71,"result":{"content":[` + tc.content + `]}}`
 			var out bytes.Buffer
@@ -769,3 +771,18 @@ func testMCPListenerSetupDenials(t *testing.T) {
 		})
 	}
 }
+
+func TestMCPListenerSSEReportsDownstreamFlushFailure(t *testing.T) {
+	out := &listenerFailedFlushWriter{ResponseRecorder: httptest.NewRecorder()}
+	adapted := &mcpListenerDenialWriter{ResponseWriter: out, descriptor: &mcpDenialAudit{}}
+	stream := &sseMessageWriter{w: adapted, responseWriter: adapted, flusher: out}
+	if err := stream.WriteMessage([]byte(`{"jsonrpc":"2.0","method":"notifications/resources/list_changed"}`)); !errors.Is(err, io.ErrClosedPipe) {
+		t.Fatalf("SSE flush error = %v, want closed pipe", err)
+	}
+}
+
+type listenerFailedFlushWriter struct {
+	*httptest.ResponseRecorder
+}
+
+func (*listenerFailedFlushWriter) FlushError() error { return io.ErrClosedPipe }

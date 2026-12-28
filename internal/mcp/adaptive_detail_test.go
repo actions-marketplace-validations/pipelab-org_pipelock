@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/tools"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/transport"
 )
@@ -49,6 +50,11 @@ func TestAirlockDiagnosticReachesCallerAndLog(t *testing.T) {
 	for _, want := range []string{"hard airlock", `category="airlock"`, "score=6", "escalation_threshold=5", "hard_minutes="} {
 		if !strings.Contains(log.String(), want) {
 			t.Errorf("audit missing %s: %s", want, log.String())
+		}
+	}
+	for _, unavailable := range []string{"airlock release", "session reset"} {
+		if strings.Contains(log.String(), unavailable) {
+			t.Errorf("standalone MCP diagnostic recommends an unavailable admin action %q: %s", unavailable, log.String())
 		}
 	}
 	assertAdaptiveCallerPrivacy(t, message)
@@ -122,7 +128,7 @@ func TestAdaptiveRefusalCommitExplainsLateEscalation(t *testing.T) {
 	state := newMCPListenerClientState("token", "key")
 	reply := upstreamClientError{status: http.StatusBadRequest, header: http.Header{"Allow": {http.MethodPost}}, body: []byte("upstream refusal")}
 	w := httptest.NewRecorder()
-	allowed, reason, detail := reply.writeIfActive(w, state, MCPProxyOpts{
+	allowed, _, reason, detail := reply.writeIfActive(w, state, MCPProxyOpts{
 		Rec:         &mockRecorder{score: 21, level: 3},
 		AdaptiveCfg: &cfg.AdaptiveEnforcement,
 	})
@@ -147,7 +153,7 @@ func TestAdaptiveResponseAndInventoryWarnings(t *testing.T) {
 				sc := newAdaptiveTestScanner()
 				defer sc.Close()
 				rec := &mockRecorder{}
-				cfg := config.Defaults()
+				cfg := configtest.Defaults()
 				cfg.AdaptiveEnforcement.Enabled = true
 				cfg.ApplyDefaults()
 				upgrade := config.ActionBlock

@@ -17,6 +17,8 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+
+	"github.com/luckyPipewrench/pipelock/internal/recorder"
 )
 
 type pathSnapshot struct {
@@ -102,7 +104,10 @@ func newRunVerifierWithSnapshot(recorderDir, run, signerHex string, snapshot fun
 	}
 	for _, path := range paths {
 		info, err := os.Lstat(path)
-		if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		if err != nil {
+			return nil, fmt.Errorf("native AEL directory %q is missing or redirected: %w", path, err)
+		}
+		if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
 			return nil, fmt.Errorf("native AEL directory %q is missing or redirected", path)
 		}
 		verifier.directories = append(verifier.directories, pathSnapshot{path: path, info: info})
@@ -124,7 +129,7 @@ func newRunVerifierWithSnapshot(recorderDir, run, signerHex string, snapshot fun
 	}
 	_ = stream.Close()
 	if streamInfo.Size() > maxVerifyStreamBytes {
-		return nil, errAELStreamTooLarge
+		return nil, ErrStreamTooLarge
 	}
 	verifier.streamInfo = streamInfo
 	if err := verifier.verifyLayout(); err != nil {
@@ -157,8 +162,11 @@ func (v *RunVerifier) Advance(requireClose bool) (VerifiedHead, error) {
 		return v.fail(err)
 	}
 	defer func() { _ = f.Close() }()
-	if !os.SameFile(v.streamInfo, before) || before.Size() > maxVerifyStreamBytes {
-		return v.fail(errors.New("native AEL stream was replaced or exceeds limit"))
+	if before.Size() > maxVerifyStreamBytes {
+		return v.fail(ErrStreamTooLarge)
+	}
+	if !os.SameFile(v.streamInfo, before) {
+		return v.fail(errors.New("native AEL stream was replaced"))
 	}
 	if before.Size() < v.verifiedOffset {
 		return v.fail(errors.New("native AEL stream was truncated after verification"))
@@ -173,7 +181,7 @@ func (v *RunVerifier) Advance(requireClose bool) (VerifiedHead, error) {
 	streamBytes := v.verifiedOffset
 	for {
 		line, readErr := readBoundedAELLine(r, &streamBytes, v.fileOps.maxReadStream)
-		if errors.Is(readErr, errAELStreamTooLarge) {
+		if errors.Is(readErr, ErrStreamTooLarge) {
 			return v.fail(readErr)
 		}
 		if errors.Is(readErr, bufio.ErrBufferFull) {
@@ -197,15 +205,18 @@ func (v *RunVerifier) Advance(requireClose bool) (VerifiedHead, error) {
 		v.prev, v.count, v.closed = next.prev, next.count, next.closed
 	}
 	after, err := v.fileOps.stat(f)
+	if err == nil && after.Size() > maxVerifyStreamBytes {
+		return v.fail(ErrStreamTooLarge)
+	}
 	if err != nil || !os.SameFile(before, after) || after.Size() < before.Size() ||
 		(requireClose && (before.Size() != after.Size() || !before.ModTime().Equal(after.ModTime()))) {
-		return v.fail(errors.New("native AEL stream changed during verification"))
+		return v.fail(fmt.Errorf("native AEL stream changed during verification: %w", recorder.ErrEvidenceChanged))
 	}
 	if err := v.verifyLayout(); err != nil {
 		return v.fail(err)
 	}
 	if requireClose && (!v.closed || v.count < 2) {
-		return v.fail(errors.New("native AEL run has no signed close"))
+		return v.fail(ErrNoSignedClose)
 	}
 	if requireClose {
 		v.finalized = true
@@ -252,6 +263,13 @@ func (v *RunVerifier) verifyPrefixUnchanged(complete bool) error {
 		return err
 	}
 	defer func() { _ = f.Close() }()
+	beforeIdentity, err := captureEvidenceIdentity(v.streamPath, before)
+	if err != nil {
+		return err
+	}
+	if before.Size() > maxVerifyStreamBytes {
+		return ErrStreamTooLarge
+	}
 	if !os.SameFile(v.streamInfo, before) || before.Size() < v.verifiedOffset || complete && before.Size() != v.verifiedOffset {
 		return errors.New("native AEL stream size or identity changed after verification")
 	}
@@ -267,8 +285,11 @@ func (v *RunVerifier) verifyPrefixUnchanged(complete bool) error {
 		return errors.New("native AEL stream bytes changed after verification")
 	}
 	after, err := v.fileOps.stat(f)
-	if err != nil || !os.SameFile(before, after) || before.Size() != after.Size() || !before.ModTime().Equal(after.ModTime()) || complete && after.Size() != v.verifiedOffset {
-		return errors.New("native AEL stream changed during final verification")
+	if err == nil && after.Size() > maxVerifyStreamBytes {
+		return ErrStreamTooLarge
+	}
+	if err != nil || !os.SameFile(before, after) || before.Size() != after.Size() || !before.ModTime().Equal(after.ModTime()) || evidenceIdentityChanged(v.streamPath, beforeIdentity, after) || complete && after.Size() != v.verifiedOffset {
+		return fmt.Errorf("native AEL stream changed during final verification: %w", recorder.ErrEvidenceChanged)
 	}
 	if err := v.verifyLayout(); err != nil {
 		return err
@@ -309,6 +330,10 @@ func readPathSnapshotWithOpen(path string, limit int64, open func(string) (*os.F
 		return pathSnapshot{}, err
 	}
 	defer func() { _ = f.Close() }()
+	beforeIdentity, err := captureEvidenceIdentity(path, before)
+	if err != nil {
+		return pathSnapshot{}, err
+	}
 	if before.Size() > limit {
 		return pathSnapshot{}, fmt.Errorf("native AEL file %q exceeds limit", path)
 	}
@@ -318,8 +343,8 @@ func readPathSnapshotWithOpen(path string, limit int64, open func(string) (*os.F
 	}
 	after, err := f.Stat()
 	pathInfo, pathErr := os.Lstat(path)
-	if err != nil || pathErr != nil || !os.SameFile(before, after) || !os.SameFile(before, pathInfo) || before.Size() != after.Size() || !before.ModTime().Equal(after.ModTime()) {
-		return pathSnapshot{}, fmt.Errorf("native AEL file %q changed while reading", path)
+	if err != nil || pathErr != nil || !os.SameFile(before, after) || !os.SameFile(before, pathInfo) || before.Size() != after.Size() || !before.ModTime().Equal(after.ModTime()) || evidenceIdentityChanged(path, beforeIdentity, after) || evidenceIdentityChanged(path, beforeIdentity, pathInfo) {
+		return pathSnapshot{}, fmt.Errorf("native AEL file %q changed while reading: %w", path, recorder.ErrEvidenceChanged)
 	}
 	return pathSnapshot{path: path, info: before, content: content}, nil
 }
@@ -351,5 +376,5 @@ func (v *RunVerifier) head() VerifiedHead {
 	if v.count > 0 {
 		finalSeq = v.count - 1
 	}
-	return VerifiedHead{FinalSeq: finalSeq, FinalHash: v.prev, RecordCount: v.count}
+	return VerifiedHead{FinalSeq: finalSeq, FinalHash: v.prev, RecordCount: v.count, Closed: v.closed}
 }

@@ -12,6 +12,7 @@ import (
 	"io"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/addressprotect"
@@ -83,7 +84,7 @@ func tryRecoverSession(rec session.Recorder, adaptiveCfg *config.AdaptiveEnforce
 }
 
 func recordCleanSession(rec session.Recorder, adaptiveCfg *config.AdaptiveEnforcement, eligibleForCleanRecovery bool, ctx adaptiveRecoveryContext) {
-	if rec == nil || adaptiveCfg == nil || !adaptiveCfg.Enabled || !ctx.assessment.IsBenign() {
+	if rec == nil || adaptiveCfg == nil || !adaptiveCfg.Enabled || !ctx.assessment.InspectionCompleted() {
 		return
 	}
 	if !eligibleForCleanRecovery {
@@ -140,6 +141,25 @@ const methodResourcesRead = "resources/read"
 
 const methodNotificationsInitialized = "notifications/initialized"
 
+// isStandardMCPMethod reports whether method is a fixed request or notification
+// name from the MCP schema (https://modelcontextprotocol.io/specification)
+// that a client or server may send. The match is exact: any other value is
+// sender-chosen text.
+func isStandardMCPMethod(method string) bool {
+	switch method {
+	case methodToolsCall, methodResourcesRead, methodPromptsGet, methodNotificationsInitialized,
+		"initialize", "ping", "server/discover",
+		"tools/list", "prompts/list", "resources/list", "resources/templates/list",
+		"resources/subscribe", "resources/unsubscribe",
+		"completion/complete", "logging/setLevel",
+		"sampling/createMessage", "roots/list", "elicitation/create",
+		"notifications/cancelled", "notifications/progress", "notifications/roots/list_changed":
+		return true
+	default:
+		return false
+	}
+}
+
 // isRequiredReceiptMetadataMethod reports whether method is part of the
 // ordinary MCP handshake that must receive an action identity when
 // require_receipts is enabled. tools/list has an established ActionRead
@@ -157,6 +177,15 @@ func isRequiredReceiptHandshakeNotification(method string, id json.RawMessage) b
 // errPolicyBlocked is the error message returned when a tool call is denied by policy.
 const errPolicyBlocked = "pipelock: request blocked by tool call policy"
 
+// policyBlockedMessage is errPolicyBlocked with the reason and next step for the
+// built-in rules that decided the refusal and have one.
+func policyBlockedMessage(verdict policy.Verdict) string {
+	if guidance := verdict.RefusalGuidance(); guidance != "" {
+		return errPolicyBlocked + ". " + guidance
+	}
+	return errPolicyBlocked
+}
+
 // patternUnknown is the fallback DLP pattern name when Matches is empty but Clean is false.
 const patternUnknown = "unknown"
 
@@ -166,6 +195,9 @@ const ceeStdioKey = "_default|stdio"
 
 // InputVerdict describes the outcome of scanning a single MCP request.
 type InputVerdict struct {
+	// partialDLP records a known finding on an incomplete scan for local
+	// diagnostics only. Keep it out of match handling and the wire verdict.
+	partialDLP bool
 	// Assessment is runtime recovery evidence, separate from delivery.
 	Assessment      scanner.InjectionAssessment `json:"-"`
 	ID              json.RawMessage             `json:"id"`
@@ -191,6 +223,27 @@ func (v InputVerdict) IsInformationalCardRuns() bool {
 	return scanner.OnlyInformational(v.Matches) && len(v.Inject) == 0 && len(v.URLFindings) == 0 && len(v.AddressFindings) == 0 && v.Error == "" && !v.RedactedDLPOnly
 }
 
+// IsWordingOnly reports whether the request's content findings are
+// prompt-injection wording alone. A phrase match proves which words were
+// present, not that the session is under attack, so a refusal it causes must
+// not raise the session score (DR-489, DR-490). Informational card-number
+// observations carry no signal of their own and do not change the answer.
+func (v InputVerdict) IsWordingOnly() bool {
+	return len(v.Inject) > 0 &&
+		(len(v.Matches) == 0 || scanner.OnlyInformational(v.Matches)) &&
+		len(v.URLFindings) == 0 && len(v.AddressFindings) == 0 &&
+		v.Error == "" && !v.RedactedDLPOnly
+}
+
+// preRedactionSignal scores a refusal made before redaction runs. Only the
+// request content has been judged here, so wording alone adds no points.
+func preRedactionSignal(v InputVerdict) session.SignalType {
+	if v.IsWordingOnly() {
+		return session.WordingRefusalSignal()
+	}
+	return session.SignalBlock
+}
+
 // IsEntropyOnly checks the findings rather than the transport's generic label.
 func (v InputVerdict) IsEntropyOnly() bool {
 	if len(v.URLFindings) == 0 || len(v.Matches) > 0 || len(v.Inject) > 0 ||
@@ -210,6 +263,12 @@ func (v InputVerdict) IsEntropyOnly() bool {
 // When SyntheticResponse is non-nil, the consumer sends it as-is instead of
 // generating an error response (used for redirect success results).
 type BlockedRequest struct {
+	v3RefusalSigned   bool
+	v3RefusalID       string
+	v3RefusalErr      error
+	v3Evidence        receipt.EmitOpts
+	v3ReplyParent     *mcpV3Exchange
+	v3SendDenied      bool
 	terminal          *mcpTerminalDecision
 	ID                json.RawMessage
 	IsNotification    bool // Notifications have no ID - don't send error response.
@@ -303,21 +362,28 @@ func ForwardScannedInput(
 	// the next message). Stop the watcher before the final cancel below.
 	killWatchCtx, stopKillWatch := context.WithCancel(context.Background())
 	go watchDeferredKillSwitch(killWatchCtx, ks, opts.deferManager())
+	capacityDeferralsDone := make(chan struct{})
+	go func() {
+		defer close(capacityDeferralsDone)
+		watchCapacityDeferrals(killWatchCtx, opts)
+	}()
+	var heldCallbacks sync.WaitGroup
 	defer func() {
 		stopKillWatch()
 		resolverRuntime.Cancel()
+		if opts.closeStdioInput != nil {
+			opts.closeStdioInput()
+		}
 		if manager := opts.deferManager(); manager != nil {
 			manager.ResolveAll(config.ActionBlock, deferred.SourceCancel)
 		}
 		resolverRuntime.Wait()
+		<-capacityDeferralsDone
+		// External approvals can own holds already removed from the manager.
+		heldCallbacks.Wait()
 		close(blockedCh)
 	}()
 	var forwardMu sync.Mutex
-	forwardMessage := func(msg []byte) error {
-		forwardMu.Lock()
-		defer forwardMu.Unlock()
-		return writer.WriteMessage(msg)
-	}
 
 	// Helper: record an adaptive signal and handle escalation side-effects.
 	// Eliminates repeated nil/enabled guards at every call site.
@@ -344,14 +410,31 @@ func ForwardScannedInput(
 	// lineNum counts non-empty messages, not raw lines. StdioReader skips
 	// empty lines internally, so this is a message index.
 	lineNum := 0
+	baseOpts := opts
+	var admission receipt.EmitOpts
+	var currentEgress *mcpEgressTracker
+	finishWarnings := func() {}
+	defer func() {
+		currentEgress.close()
+		finishWarnings()
+		admission.ReleaseNativeAdmission()
+	}()
 
 	for {
+		currentEgress.close()
+		finishWarnings()
+		admission.ReleaseNativeAdmission()
+		admission = receipt.EmitOpts{}
+		opts := baseOpts
 		line, err := reader.ReadMessage()
 		if err != nil {
-			expectedClose := opts.sessionExit.inProgress() && isSessionExitCloseErr(err)
+			expectedClose := (opts.sessionExit.inProgress() || opts.nativeCapacityStopError() != nil) && isSessionExitCloseErr(err)
 			if !errors.Is(err, io.EOF) && !expectedClose {
 				_, _ = fmt.Fprintf(logW, "pipelock: input scanner error: %v\n", err)
 			}
+			return
+		}
+		if opts.receiptEffects.enabled && opts.sessionExit.inProgress() {
 			return
 		}
 		lineNum++
@@ -376,6 +459,26 @@ func ForwardScannedInput(
 		// redaction step so downstream gates (DoW, taint) see the
 		// redacted args while ID / Method / ToolCallName stay stable.
 		frame := ParseMCPFrame(line)
+		var v3Evidence receipt.EmitOpts
+		sendInputDenial := func(opts MCPProxyOpts, descriptor mcpDenialAudit, br BlockedRequest, out chan<- BlockedRequest) {
+			if opts.receiptEffects.enabled {
+				br.v3Evidence = mcpInputDenialEvidence(opts, frame, descriptor, v3Evidence)
+				br.v3Evidence.ActionID, br.v3Evidence.ParentActionID = "", ""
+				if br.v3RefusalSigned && br.v3RefusalID != "" {
+					descriptor.recordedID = br.v3RefusalID
+				}
+			}
+			descriptor.policyHash = opts.PolicyHash
+			sendMCPDenial(opts, descriptor, br, out)
+		}
+		var admissionErr error
+		admission, admissionErr = opts.admitNativeRequest(logW)
+		if admissionErr != nil {
+			sendInputDenial(opts, nativeAdmissionAudit(), nativeAdmissionDenial(frame.ID, admissionErr), blockedCh)
+			return
+		}
+		opts.nativeAdmission = admission
+		opts.WarnContext, finishWarnings = opts.nativeWarningContext(opts.warnContext(), admission)
 
 		// Kill switch: deny all messages when active.
 		if ks != nil {
@@ -386,21 +489,21 @@ func ForwardScannedInput(
 				}
 				batchResp := refuseKillSwitchRequest(opts, logW, frame, d)
 				if batchResp != nil {
-					sendMCPDenial(opts, denialAudit, BlockedRequest{
+					sendInputDenial(opts, denialAudit, BlockedRequest{
 						LogMessage:        fmt.Sprintf("pipelock: input line %d: kill switch denied batch (source=%s)", lineNum, d.Source),
 						SyntheticResponse: batchResp,
 					}, blockedCh)
 					continue
 				}
 				if d.IsNotification {
-					dropMCPDenial(opts, denialAudit, "input")
+					dropMCPInputNotification(opts, logW, denialAudit, frame)
 					// Notifications have no ID - silently drop.
 					_, _ = fmt.Fprintf(logW, "pipelock: input line %d: kill switch dropped notification (source=%s)\n",
 						lineNum, d.Source)
 				} else {
 					// Request with ID - send JSON-RPC error response.
 					rpcID := frame.ID
-					sendMCPDenial(opts, denialAudit, BlockedRequest{
+					sendInputDenial(opts, denialAudit, BlockedRequest{
 						ID:             rpcID,
 						IsNotification: false,
 						LogMessage:     fmt.Sprintf("pipelock: input line %d: kill switch denied (source=%s)", lineNum, d.Source),
@@ -428,13 +531,13 @@ func ForwardScannedInput(
 		// use batch messages, and the response path already drops batch
 		// arrays. Forwarding would produce a response blackhole and
 		// bypass per-call checks (DoW, chain) due to the aggregated
-		// verdict having no Method field.
+		// verdict having no Method field. The message format is not
+		// evidence about the session, so the refusal adds no score.
 		trimmedLine := bytes.TrimSpace(line)
 		if len(trimmedLine) > 0 && trimmedLine[0] == '[' {
 			denialAudit = mcpInputGateBlockAudit(scanner.AuditMCPProtocol, mcpBatchReason, audit.BlockClassProtective)
 			_, _ = fmt.Fprintf(logW, "pipelock: input line %d: blocked batch request (not supported by MCP)\n", lineNum)
-			recordAdaptiveSignal(session.SignalBlock)
-			sendMCPDenial(opts, denialAudit, BlockedRequest{
+			sendInputDenial(opts, denialAudit, BlockedRequest{
 				ID:           frame.ID,
 				ErrorCode:    -32600,
 				ErrorMessage: "pipelock: batch requests are not supported by MCP",
@@ -459,18 +562,24 @@ func ForwardScannedInput(
 		if policyHash != "" {
 			warnCtx.PolicyHash = policyHash
 		}
-		stdioInputCtx := scanner.WithDLPWarnContext(opts.warnContext(), warnCtx)
+		opts.egress = opts.beginEgress()
+		currentEgress = opts.egress
+		stdioInputCtx := scanner.WithDLPWarnContext(opts.egress.withContext(opts.warnContext()), warnCtx)
 		var preRedactionDLP []scanner.TextDLPMatch
 		if redactionCfg.Matcher != nil {
+			stdioInputCtx = withEgressMetrics(stdioInputCtx, m)
+			originalCheck := m.BeginEgressCheck()
 			originalVerdict := scanRequestForAgent(stdioInputCtx, line, sc, action, onParseError, opts.addressProtectionAgent())
+			originalCheck.Finish(mcpInputObservation(originalVerdict, true))
 			if !originalVerdict.Clean && originalVerdict.Error == "" && preRedactionBlock(originalVerdict, action) &&
 				auditContentAction(opts.auditMode(), originalVerdict, action) == config.ActionBlock {
 				_, _ = fmt.Fprintf(logW, "pipelock: input line %d: blocked (%s)\n", lineNum, joinInputVerdictReasons(originalVerdict))
 				denialAudit = mcpInputBlockAudit(originalVerdict)
-				recordAdaptiveSignal(session.SignalBlock)
+				recordAdaptiveSignal(preRedactionSignal(originalVerdict))
 				if pendingActionID != "" && (receiptEmitter != nil || opts.ReceiptGroup != nil) {
 					layer, pattern, severity := contentScanAttribution(originalVerdict)
 					if _, emitErr := opts.emitReceiptDecision(MCPDecision{
+						denial: &denialAudit,
 						Receipt: opts.withReceiptPolicyHash(receipt.EmitOpts{
 							ActionID:  pendingActionID,
 							Verdict:   config.ActionBlock,
@@ -483,10 +592,10 @@ func ForwardScannedInput(
 							ToolName:  pendingToolCallName,
 						}),
 					}); emitErr != nil {
-						logReceiptEmitFailure(logW, emitErr, opts.requireReceipts(), config.ActionBlock)
+						logReceiptEmitFailure(logW, emitErr, opts.legacyReceiptsRequired(), config.ActionBlock)
 					}
 				}
-				sendMCPDenial(opts, denialAudit, BlockedRequest{
+				sendInputDenial(opts, denialAudit, BlockedRequest{
 					ID:             originalVerdict.ID,
 					IsNotification: isRPCNotification(originalVerdict.ID),
 					LogMessage:     fmt.Sprintf("pipelock: input line %d: blocked", lineNum),
@@ -516,6 +625,7 @@ func ForwardScannedInput(
 			if pendingActionID != "" && (receiptEmitter != nil || opts.ReceiptGroup != nil) {
 				layer, pattern, severity := redactionBlockAttribution(redactErr)
 				if _, emitErr := opts.emitReceiptDecision(MCPDecision{
+					denial: &denialAudit,
 					Receipt: opts.withReceiptPolicyHash(receipt.EmitOpts{
 						ActionID:         pendingActionID,
 						Verdict:          config.ActionBlock,
@@ -529,10 +639,10 @@ func ForwardScannedInput(
 						ToolName:         pendingToolCallName,
 					}),
 				}); emitErr != nil {
-					logReceiptEmitFailure(logW, emitErr, opts.requireReceipts(), config.ActionBlock)
+					logReceiptEmitFailure(logW, emitErr, opts.legacyReceiptsRequired(), config.ActionBlock)
 				}
 			}
-			sendMCPDenial(opts, denialAudit, BlockedRequest{
+			sendInputDenial(opts, denialAudit, BlockedRequest{
 				ID:             rpcID,
 				IsNotification: isRPCNotification(rpcID),
 				LogMessage:     fmt.Sprintf("pipelock: input line %d: blocked (redaction)", lineNum),
@@ -567,6 +677,13 @@ func ForwardScannedInput(
 		// recorded. Feeding it back into eval keeps the receipt attribution and
 		// the downstream reasons consistent with the restored verdict.
 		verdict = restoreRedactedDLPEvidence(verdict, preRedactionDLP, redactionReport, action)
+		if opts.egress != nil {
+			opts.egress.transformed = redactionReport != nil && redactionReport.Applied && redactionReport.TotalRedactions > 0
+			opts.egress.redacted = verdict.RedactedDLPOnly
+			if verdict.Error != "" {
+				opts.egress.incomplete = true
+			}
+		}
 		if verdict.RedactedDLPOnly {
 			eval.ContentVerdict = verdict
 		}
@@ -675,7 +792,7 @@ func ForwardScannedInput(
 		actionID := ""
 		receiptTarget := toolCallName
 		receiptBearingMethod := verdict.Method == methodToolsCall ||
-			(opts.requireReceipts() && isRequiredReceiptMetadataMethod(verdict.Method))
+			isPairedMCPMethod(verdict.Method) || (opts.legacyReceiptsRequired() && isRequiredReceiptHandshakeNotification(verdict.Method, verdict.ID))
 		if receiptTarget == "" && IsA2AMethod(verdict.Method) {
 			receiptTarget = verdict.Method
 			receiptBearingMethod = true
@@ -691,6 +808,7 @@ func ForwardScannedInput(
 			}
 		}
 		receiptEmitted := false
+		forwardReceiptVerdict := ""
 		redirectReceiptActionID := ""
 		receiptDecisionPhase := ""
 		receiptDeferID := ""
@@ -703,23 +821,23 @@ func ForwardScannedInput(
 		receiptSeverityOverride := ""
 		// Keep the admission choice for the later response outcome. Blocked
 		// requests also choose once when their first receipt is emitted.
-		var receiptShard receipt.EmitOpts
+		receiptShard := admission
 
+		var outcome TrackedRequestOutcome
+		var forwardAdmission receipt.EmitOpts
 		emitToolReceipt := func(receiptVerdict string, contractGate ...mcpContractGateOutput) error {
-			if verdict.Method != methodToolsCall && receiptVerdict == config.ActionAllow && !opts.requireReceipts() {
-				return nil
-			}
 			// Delegate to the shared helper so stdio and HTTP/WS emit
 			// tool receipts through the same EmitMCPDecision entry.
 			layer, pattern, severity := pickAttribution(eval)
 			if receiptLayerOverride != "" {
 				layer, pattern, severity = receiptLayerOverride, receiptPatternOverride, receiptSeverityOverride
 			}
-			requireReceipts := opts.requireReceipts()
+			requireReceipts := opts.legacyReceiptsRequired()
 			if opts.ReceiptGroup != nil && opts.ReceiptGroup.Shards != nil && !receiptShard.ShardSelected {
 				receiptShard = opts.ReceiptGroup.Shards.Admit(receiptShard)
 			}
 			receiptOpts := mcpToolReceiptOpts{
+				denial:            &denialAudit,
 				ProxyOpts:         opts,
 				Shard:             receiptShard,
 				Log:               logW,
@@ -751,7 +869,36 @@ func ForwardScannedInput(
 			if len(contractGate) > 0 {
 				receiptOpts.ContractGate = &contractGate[0]
 			}
-			return emitMCPToolReceipt(receiptOpts)
+			if receiptVerdict == config.ActionBlock && forwardReceiptVerdict != "" && actionID != "" {
+				if outcome.handle != nil {
+					refusal := outcome
+					refusal.Receipt.Layer = layer
+					refusal.Receipt.TaintDecision = receiptOpts.Decision.Result.Decision.String()
+					refusal.Receipt.TaintDecisionReason = receiptOpts.Decision.Result.Reason
+					refusal.Receipt.Severity = severity
+					refusal.settle(logW, opts, mcpOutcomeStatusBlocked, -1, pattern)
+					return nil
+				}
+				receiptOpts.ParentActionID = actionID
+				receiptOpts.ActionID = receipt.NewActionID()
+			}
+			if receiptVerdict == config.ActionAllow && isPairedMCPMethod(verdict.Method) {
+				outcome.Method = verdict.Method
+				receiptOpts.Outcome = &outcome
+			}
+			if opts.receiptEffects.enabled {
+				v3Evidence = opts.withReceiptPolicyHash(receiptOpts.receiptOptions())
+				if receiptVerdict == config.ActionDefer {
+					return nil
+				}
+			}
+			if err := emitMCPToolReceipt(receiptOpts); err != nil {
+				return err
+			}
+			if receiptVerdict == config.ActionForward {
+				forwardAdmission = receiptOpts.receiptOptions()
+			}
+			return nil
 		}
 
 		logTaintDecision := func() {
@@ -776,6 +923,98 @@ func ForwardScannedInput(
 				},
 			)
 		}
+		refuseTaskRelease := func(reason string) {
+			refusalReason := taintDecision.recordTaskReleaseRefusal(reason)
+			receiptLayerOverride, receiptPatternOverride, receiptSeverityOverride = mcpReceiptLayerTaint, refusalReason, taintReceiptSeverity(taintDecision)
+			v3Evidence.Layer, v3Evidence.Pattern, v3Evidence.Severity = receiptLayerOverride, receiptPatternOverride, receiptSeverityOverride
+			sendInputDenial(opts, mcpTaintDenialAudit(), BlockedRequest{
+				ID: verdict.ID, IsNotification: isRPCNotification(verdict.ID),
+				ErrorCode: -32002, ErrorMessage: "pipelock: " + reason,
+			}, blockedCh)
+			_ = emitToolReceipt(config.ActionBlock)
+		}
+		checkTaskRelease := func(redirected bool) bool {
+			if reason := mcpTaskReleaseRefusal(opts, frame, taintDecision, redirected); reason != "" {
+				refuseTaskRelease(reason)
+				return false
+			}
+			return true
+		}
+		taskReleaseReason := func() string {
+			return mcpTaskReleaseRefusal(opts, frame, taintDecision, false)
+		}
+		writeReleasedMessage := func(msg []byte) (bool, error) {
+			ctx := opts.warnContext()
+			var effect *mcpV3Exchange
+			var admitErr error
+			if !opts.egress.admit(ctx, true) {
+				admitErr = ErrReceiptRequired
+			} else {
+				effect, admitErr = opts.startV3Send(ctx, frame, v3Evidence)
+			}
+			if admitErr != nil {
+				settleWithheldAdmission(logW, opts, forwardAdmission)
+				outcome.settle(logW, opts, mcpOutcomeStatusBlocked, -1, "receipt_admission_failed")
+				logMCPV3Error(logW, admitErr)
+				sendInputDenial(opts, mcpReceiptMcpInputDenialAudit(), mcpV3SendDenial(frame, effect, admitErr), blockedCh)
+				return false, nil
+			}
+			awaitReply := isTrackableRequest(msg, frame.ID)
+			attempted := false
+			var registration *requestRegistration
+			var trackingErr error
+			refusal, err := func() (string, error) {
+				forwardMu.Lock()
+				defer forwardMu.Unlock()
+				if effect != nil && ctx.Err() != nil {
+					return "", ctx.Err()
+				}
+				if reason := taskReleaseReason(); reason != "" {
+					return reason, nil
+				}
+				if awaitReply {
+					outcome.Method = verdict.Method
+					outcome.firstToolListPage = frame.isFirstToolListPage()
+					outcome.Receipt = outcome.Receipt.InheritAdmission(admission)
+					registration, trackingErr = trackMCPAdmittedOutcome(logW, opts, tracker, verdict.ID, outcome, effect != nil)
+					if trackingErr != nil {
+						return "", nil
+					}
+					if reason := taskReleaseReason(); reason != "" {
+						tracker.removeOwnedOutcome(verdict.ID, registration)
+						return reason, nil
+					}
+					if bindErr := opts.bindV3Send(effect); bindErr != nil {
+						tracker.removeOwnedOutcome(verdict.ID, registration)
+						trackingErr = bindErr
+						return "", nil
+					}
+				}
+				attempted = true
+				writeErr := writer.WriteMessage(msg)
+				opts.egress.finish(true, writeErr == nil)
+				return "", writeErr
+			}()
+			switch {
+			case err != nil || !attempted:
+				opts.finishV3Send(ctx, logW, effect, attempted)
+			case effect != nil && !awaitReply:
+				logMCPV3Error(logW, confirmMCPV3Effect(ctx, effect.token, true))
+			}
+			if trackingErr != nil {
+				outcome.settle(logW, opts, mcpOutcomeStatusBlocked, -1, "request_tracking_failed")
+				sendInputDenial(opts, nativeAdmissionAudit(), nativeAdmissionDenial(verdict.ID, trackingErr), blockedCh)
+				return false, nil
+			}
+			if refusal != "" {
+				refuseTaskRelease(refusal)
+				return false, nil
+			}
+			if err != nil {
+				tracker.removeOwnedOutcome(verdict.ID, registration)
+			}
+			return true, err
+		}
 
 		// DoW diagnostic log. Runs on any !allowed outcome (block or
 		// warn). Held in a local so the block-dispatch case below can
@@ -798,19 +1037,21 @@ func ForwardScannedInput(
 			_, _ = fmt.Fprintf(logW, "pipelock: input line %d: a2a input blocked (%s)\n", lineNum, eval.A2AResult.Reason)
 			switch {
 			case eval.A2AResult.IsAdaptiveNeutral():
+			case eval.a2aWordingOnlyRefusal():
+				recordAdaptiveFinding(session.WordingRefusalSignal(), "a2a", eval.A2AResult.Reason)
 			case eval.A2AResult.IsConfigMismatch():
 				recordAdaptiveFinding(session.SignalNearMiss, "a2a", eval.A2AResult.Reason)
 			default:
 				recordAdaptiveFinding(session.SignalBlock, "a2a", eval.A2AResult.Reason)
 			}
-			sendMCPDenial(opts, denialAudit, BlockedRequest{
+			_ = emitToolReceipt(config.ActionBlock)
+			sendInputDenial(opts, denialAudit, BlockedRequest{
 				ID:             verdict.ID,
 				IsNotification: isRPCNotification(verdict.ID),
 				LogMessage:     fmt.Sprintf("pipelock: input line %d: blocked (a2a input scanning)", lineNum),
 				ErrorCode:      -32001,
 				ErrorMessage:   "pipelock: request blocked by A2A input scanning",
 			}, blockedCh)
-			_ = emitToolReceipt(config.ActionBlock)
 			continue
 		case blockingGateAirlockHard, blockingGateAirlockMissing:
 			blockMessage := mcpAirlockDiagnostic(eval, opts, rec, logW)
@@ -829,7 +1070,9 @@ func ForwardScannedInput(
 			if m != nil {
 				m.RecordAirlockDenial(eval.AirlockTier, "mcp", methodToolsCall)
 			}
-			sendMCPDenial(opts, mcpAirlockDenialAudit(), BlockedRequest{
+			denialAudit = mcpAirlockDenialAudit()
+			_ = emitToolReceipt(config.ActionBlock)
+			sendInputDenial(opts, denialAudit, BlockedRequest{
 				ID:             verdict.ID,
 				IsNotification: isRPCNotification(verdict.ID),
 				LogMessage:     airlockMsg,
@@ -837,20 +1080,25 @@ func ForwardScannedInput(
 				ErrorMessage:   blockMessage,
 				ErrorData:      mcpBlockReasonData(blockreason.AirlockActive),
 			}, blockedCh)
-			_ = emitToolReceipt(config.ActionBlock)
 			continue
 		case blockingGateDoW:
 			denialAudit = mcpDoWDenialAudit(opts, enforcementTarget, eval.DoWReason)
 			recordDoWMetric(m, config.ActionBlock, opts)
 			recordAdaptiveFinding(session.SignalBlock, scanner.ScannerDenialOfWallet, eval.DoWReason)
-			sendMCPDenial(opts, denialAudit, BlockedRequest{
+			_ = emitToolReceipt(config.ActionBlock)
+			sendInputDenial(opts, denialAudit, BlockedRequest{
 				ID:             verdict.ID,
 				IsNotification: isRPCNotification(verdict.ID),
 				LogMessage:     dowLogMsg,
 				ErrorCode:      -32600,
 				ErrorMessage:   "pipelock: " + eval.DoWReason,
 			}, blockedCh)
+			continue
+		case blockingGateToolDefinition:
+			var blocked BlockedRequest
+			blocked, denialAudit = toolDefinitionCallDenial(opts, eval, logW)
 			_ = emitToolReceipt(config.ActionBlock)
+			sendInputDenial(opts, denialAudit, blocked, blockedCh)
 			continue
 		case blockingGateFrozenTool:
 			frozenMsg := fmt.Sprintf("pipelock: input line %d: tools/call %q blocked by frozen tool inventory", lineNum, eval.FrozenToolName)
@@ -860,48 +1108,50 @@ func ForwardScannedInput(
 				m.RecordBlocked("mcp", "frozen_tool", 0, "")
 			}
 			recordAdaptiveSignal(session.SignalBlock)
-			sendMCPDenial(opts, denialAudit, BlockedRequest{
+			_ = emitToolReceipt(config.ActionBlock)
+			sendInputDenial(opts, denialAudit, BlockedRequest{
 				ID:             verdict.ID,
 				IsNotification: isRPCNotification(verdict.ID),
 				LogMessage:     frozenMsg,
 				ErrorCode:      -32600,
 				ErrorMessage:   "pipelock: tool not in frozen inventory",
 			}, blockedCh)
-			_ = emitToolReceipt(config.ActionBlock)
 			continue
 		case blockingGateChain:
 			denialAudit = mcpChainBlockAudit(eval.ChainPatternName)
 			recordAdaptiveFinding(session.SignalBlock, "chain", eval.ChainPatternName)
-			sendMCPDenial(opts, denialAudit, BlockedRequest{
+			_ = emitToolReceipt(config.ActionBlock)
+			sendInputDenial(opts, denialAudit, BlockedRequest{
 				ID:             verdict.ID,
 				IsNotification: isRPCNotification(verdict.ID),
 				LogMessage:     fmt.Sprintf("pipelock: input line %d: chain pattern %q blocked", lineNum, eval.ChainPatternName),
 				ErrorCode:      -32004,
 				ErrorMessage:   fmt.Sprintf("tool call blocked: chain pattern %q detected", eval.ChainPatternName),
 			}, blockedCh)
-			_ = emitToolReceipt(config.ActionBlock)
 			continue
 		case blockingGateParseError:
 			_, _ = fmt.Fprintf(logW, "pipelock: input line %d: %s\n", lineNum, verdict.Error)
 			denialAudit = mcpInputBlockAudit(verdict)
-			sendMCPDenial(opts, denialAudit, BlockedRequest{
+			_ = emitToolReceipt(config.ActionBlock)
+			sendInputDenial(opts, denialAudit, BlockedRequest{
 				ID:             verdict.ID,
 				IsNotification: isRPCNotification(verdict.ID),
 				LogMessage:     fmt.Sprintf("pipelock: input line %d: blocked (parse error)", lineNum),
 				ErrorCode:      jsonRPCErrorCodeForInputError(verdict.Error),
 			}, blockedCh)
-			_ = emitToolReceipt(config.ActionBlock)
 			continue
 		case blockingGateTaintBlock, blockingGateTaintAskDenied:
 			logTaintDecision()
-			sendMCPDenial(opts, mcpTaintDenialAudit(), BlockedRequest{
+			denialAudit = mcpTaintDenialAudit()
+			_ = emitToolReceipt(config.ActionBlock)
+			sendInputDenial(opts, denialAudit, BlockedRequest{
 				ID:             verdict.ID,
 				IsNotification: isRPCNotification(verdict.ID),
 				LogMessage:     fmt.Sprintf("pipelock: input line %d: blocked by taint policy", lineNum),
 				ErrorCode:      -32002,
-				ErrorMessage:   "pipelock: " + taintDecision.Result.Reason,
+				ErrorMessage:   taintDecision.refusalMessage(),
+				ErrorData:      taintDecision.refusalData(),
 			}, blockedCh)
-			_ = emitToolReceipt(config.ActionBlock)
 			continue
 		}
 
@@ -924,7 +1174,7 @@ func ForwardScannedInput(
 			recordDoWMetric(m, config.ActionWarn, opts)
 			recordAdaptiveFinding(session.SignalWarning, scanner.ScannerDenialOfWallet, eval.DoWReason)
 		}
-		if eval.TaintApproved {
+		if eval.TaintDecision.Result.Reason == session.TaintTrustOverrideAfterHostile {
 			logTaintDecision()
 		}
 
@@ -942,14 +1192,14 @@ func ForwardScannedInput(
 					if baselineDecision.Action == config.ActionAsk {
 						errMsg = "pipelock: MCP request blocked by behavioral baseline"
 					}
-					sendMCPDenial(opts, denialAudit, BlockedRequest{
+					_ = emitToolReceipt(config.ActionBlock)
+					sendInputDenial(opts, denialAudit, BlockedRequest{
 						ID:             verdict.ID,
 						IsNotification: isRPCNotification(verdict.ID),
 						LogMessage:     fmt.Sprintf("pipelock: input line %d: blocked (baseline deviation)", lineNum),
 						ErrorCode:      -32001,
 						ErrorMessage:   errMsg,
 					}, blockedCh)
-					_ = emitToolReceipt(config.ActionBlock)
 					continue
 				case config.ActionWarn:
 					_, _ = fmt.Fprintf(logW, "pipelock: input line %d: warning — %s request contains flagged content (%s)\n",
@@ -965,7 +1215,7 @@ func ForwardScannedInput(
 				if m != nil {
 					m.RecordAdaptiveUpgrade("", config.ActionBlock, session.EscalationLabel(rec.EscalationLevel()))
 				}
-				sendMCPDenial(opts, denialAudit, BlockedRequest{
+				sendInputDenial(opts, denialAudit, BlockedRequest{
 					ID:             verdict.ID,
 					IsNotification: isRPCNotification(verdict.ID),
 					LogMessage:     fmt.Sprintf("pipelock: input line %d: blocked (session deny)", lineNum),
@@ -992,6 +1242,7 @@ func ForwardScannedInput(
 				matchedPattern: &matchedPattern,
 				blockKind:      &ceeBlockKind,
 				contributors:   &ceeContributors,
+				egress:         opts.egress,
 			}
 			if reason := ceeRecordMCP(ceeOpts); reason != "" {
 				// Capture: record CEE verdict.
@@ -1013,13 +1264,6 @@ func ForwardScannedInput(
 					InspectionMode:  inspectionMode,
 					FallbackReason:  fallbackReason,
 				})
-				sendMCPDenial(opts, denialAudit, BlockedRequest{
-					ID:             verdict.ID,
-					IsNotification: isRPCNotification(verdict.ID),
-					LogMessage:     fmt.Sprintf("pipelock: input line %d: CEE blocked", lineNum),
-					ErrorCode:      -32005,
-					ErrorMessage:   fmt.Sprintf("pipelock: %s", reason),
-				}, blockedCh)
 				// A method that carries neither a tool call nor required receipt
 				// metadata never minted a receipt identity, and the emitter drops
 				// a receipt with an empty action ID. Mint one here so a CEE block
@@ -1037,28 +1281,36 @@ func ForwardScannedInput(
 					receiptPatternOverride = matchedPattern
 				}
 				receiptSeverityOverride = "critical"
+				v3Evidence.Layer, v3Evidence.Pattern, v3Evidence.Severity = receiptLayerOverride, receiptPatternOverride, receiptSeverityOverride
 				_ = emitToolReceipt(config.ActionBlock)
+				sendInputDenial(opts, denialAudit, BlockedRequest{
+					ID:             verdict.ID,
+					IsNotification: isRPCNotification(verdict.ID),
+					LogMessage:     fmt.Sprintf("pipelock: input line %d: CEE blocked", lineNum),
+					ErrorCode:      -32005,
+					ErrorMessage:   fmt.Sprintf("pipelock: %s", reason),
+				}, blockedCh)
 				continue
 			}
 			contractGate, contractErr := evaluateMCPToolGate(frame, config.ActionAllow, false, opts)
 			if contractErr != nil {
 				denialAudit = mcpInputGateBlockAudit(scanner.AuditContract, mcpContractEvalReason, audit.BlockClassInfrastructureError)
 				_, _ = fmt.Fprintf(logW, "pipelock: input line %d: contract tool-call evaluation failed: %v\n", lineNum, contractErr)
-				sendMCPDenial(opts, denialAudit, BlockedRequest{
+				_ = emitToolReceipt(config.ActionBlock)
+				sendInputDenial(opts, denialAudit, BlockedRequest{
 					ID:             verdict.ID,
 					IsNotification: isRPCNotification(verdict.ID),
 					LogMessage:     fmt.Sprintf("pipelock: input line %d: contract tool-call evaluation failed", lineNum),
 					ErrorCode:      -32006,
 					ErrorMessage:   "pipelock: contract tool-call evaluation failed",
 				}, blockedCh)
-				_ = emitToolReceipt(config.ActionBlock)
 				continue
 			}
 			if contractGate.Verdict == config.ActionBlock {
 				denialAudit = mcpInputGateBlockAudit(scanner.AuditContract, mcpContractDenyAuditReason, audit.BlockClassProtective)
 				_, _ = fmt.Fprintf(logW, "pipelock: input line %d: contract blocked %s %q (%s)\n", lineNum, enforcementKind, enforcementTarget, contractGate.Reason)
-				sendMCPDenial(opts, denialAudit, mcpContractBlockRequest(verdict.ID, contractGate, "pipelock: request blocked by live-lock contract"), blockedCh)
 				_ = emitToolReceipt(config.ActionBlock, contractGate)
+				sendInputDenial(opts, denialAudit, mcpContractBlockRequest(verdict.ID, contractGate, "pipelock: request blocked by live-lock contract"), blockedCh)
 				continue
 			}
 			if err := authorizeMCP(stdioInputCtx, authorityRef, authorityCarrierErr, frame, opts); err != nil {
@@ -1069,8 +1321,12 @@ func ForwardScannedInput(
 					receiptTarget = verdict.Method
 				}
 				receiptLayerOverride, receiptPatternOverride, receiptSeverityOverride = authorityReceiptAttribution()
+				denialAudit = mcpAuthorityDenialAudit()
 				_ = emitToolReceipt(config.ActionBlock, contractGate)
-				sendMCPDenial(opts, mcpAuthorityDenialAudit(), *authorityBlockedRequest(frame), blockedCh)
+				sendInputDenial(opts, denialAudit, *authorityBlockedRequest(frame), blockedCh)
+				continue
+			}
+			if !checkTaskRelease(false) {
 				continue
 			}
 			fwdLine := line
@@ -1091,7 +1347,7 @@ func ForwardScannedInput(
 				})
 				if emitErr != nil {
 					denialAudit = mcpInputGateBlockAudit(scanner.AuditMediationEnvelope, mcpEnvelopeReason, audit.BlockClassInfrastructureError)
-					sendMCPDenial(opts, denialAudit, BlockedRequest{
+					sendInputDenial(opts, denialAudit, BlockedRequest{
 						ID:             verdict.ID,
 						IsNotification: isRPCNotification(verdict.ID),
 						LogMessage:     "mediation envelope injection failed",
@@ -1106,8 +1362,10 @@ func ForwardScannedInput(
 				receiptVerdict = config.ActionForward
 			}
 			if err := emitToolReceipt(receiptVerdict, contractGate); err != nil {
+				outcome.Receipt.Layer = "receipt_emission"
+				outcome.settle(logW, opts, mcpOutcomeStatusBlocked, -1, "receipt_emission_failed")
 				denialAudit = mcpOperationalBlockAudit(scanner.AuditReceiptEmission, "mcp_input", mcpReceiptEmissionReason)
-				sendMCPDenial(opts, denialAudit, BlockedRequest{
+				sendInputDenial(opts, denialAudit, BlockedRequest{
 					ID:             verdict.ID,
 					IsNotification: isRPCNotification(verdict.ID),
 					LogMessage:     "receipt emission failed",
@@ -1117,38 +1375,17 @@ func ForwardScannedInput(
 				}, blockedCh)
 				continue
 			}
-			// Track request ID immediately before forwarding so response-side
-			// can validate without leaving stale state when a required
-			// receipt fails before the request is written.
-			if isTrackableRequest(fwdLine, verdict.ID) && opts.requireReceipts() && actionID != "" {
-				outcomeReceipt := opts.withReceiptPolicyHash(receipt.EmitOpts{
-					ActionID:            actionID,
-					Verdict:             config.ActionAllow,
-					Transport:           opts.Transport,
-					Target:              receiptTarget,
-					MCPMethod:           verdict.Method,
-					ToolName:            toolCallName,
-					SessionTaintLevel:   taintDecision.Risk.Level.String(),
-					SessionContaminated: taintDecision.Risk.Contaminated,
-					RecentTaintSources:  taintDecision.Risk.Sources,
-					SessionTaskID:       taintDecision.Task.CurrentTaskID,
-					SessionTaskLabel:    taintDecision.Task.CurrentTaskLabel,
-					AuthorityKind:       taintDecision.Authority.String(),
-					TaintDecision:       taintDecision.Result.Decision.String(),
-					TaintDecisionReason: taintDecision.Result.Reason,
-					TaskOverrideApplied: taintDecision.TaskOverrideApplied,
-					PolicyHash:          policyHash,
-				})
-				outcomeReceipt = mcpWithContractReceipt(outcomeReceipt, contractGate)
-				outcomeReceipt.ShardIndex = receiptShard.ShardIndex
-				outcomeReceipt.ShardSelected = receiptShard.ShardSelected
-				tracker.TrackOutcome(verdict.ID, TrackedRequestOutcome{Receipt: outcomeReceipt, Method: verdict.Method})
-			} else if isTrackableRequest(fwdLine, verdict.ID) {
-				tracker.TrackRequest(verdict.ID, verdict.Method)
-			}
-			if err := forwardMessage(fwdLine); err != nil {
+			forwardReceiptVerdict = receiptVerdict
+			if released, err := writeReleasedMessage(fwdLine); err != nil {
+				warnTransportAdmission(logW, opts, forwardAdmission, mcpUpstreamWriteFailed)
+				outcome.settle(logW, opts, "error", -1, mcpUpstreamWriteFailed)
 				_, _ = fmt.Fprintf(logW, "pipelock: input forward error: %v\n", err)
 				return
+			} else if !released {
+				continue
+			}
+			if isRPCNotification(verdict.ID) {
+				outcome.settle(logW, opts, "forwarded", -1, "notification_forwarded")
 			}
 			commitMCPToolCall(baselineMetricsRecorder(opts, rec), baselineIdentity)
 			if !hadAdaptiveFinding {
@@ -1213,7 +1450,7 @@ func ForwardScannedInput(
 		errMsg := "" // default message
 		if isPolicyOnly {
 			errCode = -32002 // policy-specific error code
-			errMsg = errPolicyBlocked
+			errMsg = policyBlockedMessage(policyVerdict)
 		}
 
 		// Escalation upgrade: may promote warn/ask to block for elevated sessions.
@@ -1269,7 +1506,13 @@ func ForwardScannedInput(
 					errMsg = "pipelock: " + bindingReason
 				}
 			}
-			sendMCPDenial(opts, denialAudit, BlockedRequest{
+			// Finalization publishes the alert immediately. Record this
+			// decision first and skip the common trailing emission.
+			if !opts.receiptEffects.enabled {
+				_ = emitToolReceipt(config.ActionBlock)
+				receiptEmitted = true
+			}
+			sendInputDenial(opts, denialAudit, BlockedRequest{
 				ID:             verdict.ID,
 				IsNotification: isNotification,
 				LogMessage:     fmt.Sprintf("pipelock: input line %d: blocked", lineNum),
@@ -1278,6 +1521,25 @@ func ForwardScannedInput(
 				ErrorData:      mcpBlockReasonData(blockReason),
 			}, blockedCh)
 		case config.ActionRedirect:
+			if opts.receiptEffects.enabled {
+				effectiveAction = config.ActionBlock
+				denialAudit = mcpInputGateBlockAudit(scanner.AuditMCPRedirect, mcpV3RedirectRefusal, audit.BlockClassProtective)
+				refusalID := receipt.NewActionID()
+				refusalErr := opts.refuseV3Reply(opts.warnContext(), receipt.EmitOpts{ActionID: refusalID, Method: method, Transport: opts.Transport, Target: "mcp://response", RequestID: canonicalID(verdict.ID)})
+				br := BlockedRequest{
+					ID: verdict.ID, IsNotification: isNotification,
+					LogMessage: mcpV3RedirectRefusal, ErrorCode: -32002, ErrorMessage: mcpV3RedirectRefusal,
+					v3RefusalSigned: refusalErr == nil, v3RefusalErr: refusalErr,
+				}
+				if refusalErr == nil {
+					br.v3RefusalID = refusalID
+				}
+				sendInputDenial(opts, denialAudit, br, blockedCh)
+				break
+			}
+			if !checkTaskRelease(true) {
+				continue
+			}
 			// Batch requests cannot be redirected element-by-element.
 			// Fail closed: block the entire batch.
 			trimmed := bytes.TrimSpace(line)
@@ -1285,7 +1547,7 @@ func ForwardScannedInput(
 				denialAudit = mcpInputGateBlockAudit(scanner.AuditMCPRedirect, mcpRedirectBatchReason, audit.BlockClassProtective)
 				_, _ = fmt.Fprintf(logW, "pipelock: input line %d: blocked batch request (%s) [redirect not supported for batches]\n",
 					lineNum, reasonStr)
-				sendMCPDenial(opts, denialAudit, BlockedRequest{
+				sendInputDenial(opts, denialAudit, BlockedRequest{
 					ID:             verdict.ID,
 					IsNotification: isNotification,
 					LogMessage:     fmt.Sprintf("pipelock: input line %d: blocked (batch redirect)", lineNum),
@@ -1300,7 +1562,7 @@ func ForwardScannedInput(
 				denialAudit = mcpInputGateBlockAudit(scanner.AuditMCPRedirect, mcpRedirectProfileReason, audit.BlockClassConfigMismatch)
 				_, _ = fmt.Fprintf(logW, "pipelock: input line %d: blocked %s request (%s) [redirect profile %q not found]\n",
 					lineNum, method, reasonStr, policyVerdict.RedirectProfile)
-				sendMCPDenial(opts, denialAudit, BlockedRequest{
+				sendInputDenial(opts, denialAudit, BlockedRequest{
 					ID:             verdict.ID,
 					IsNotification: isNotification,
 					LogMessage:     fmt.Sprintf("pipelock: input line %d: blocked (redirect profile missing)", lineNum),
@@ -1316,10 +1578,10 @@ func ForwardScannedInput(
 			}
 			// A redirect handler can execute the action itself. Required receipt
 			// admission must precede the handler, not just its synthetic response.
-			if opts.requireReceipts() {
+			if opts.legacyReceiptsRequired() {
 				if err := emitToolReceipt(config.ActionRedirect); err != nil {
 					denialAudit = mcpOperationalBlockAudit(scanner.AuditReceiptEmission, "mcp_input", mcpReceiptEmissionReason)
-					sendMCPDenial(opts, denialAudit, BlockedRequest{
+					sendInputDenial(opts, denialAudit, BlockedRequest{
 						ID: verdict.ID, IsNotification: isNotification,
 						LogMessage: "receipt emission failed", ErrorCode: -32007,
 						ErrorMessage: requiredReceiptFailureMessage(err),
@@ -1376,7 +1638,7 @@ func ForwardScannedInput(
 				}
 				if finalResponseVerdict.Error != "" {
 					denialAudit = mcpResponseInspectionBlockAudit(finalResponseVerdict.Error)
-					sendMCPDenial(opts, denialAudit, BlockedRequest{
+					sendInputDenial(opts, denialAudit, BlockedRequest{
 						ID: verdict.ID, IsNotification: isNotification,
 						LogMessage: "blocked (redirect output scan failed)", ErrorCode: -32001,
 						ErrorMessage: "pipelock: redirect handler output scan failed",
@@ -1385,7 +1647,7 @@ func ForwardScannedInput(
 				} else if !scanVerdict.Clean {
 					denialAudit = mcpRedirectOutputBlockAudit(scanner.AuditMCPRedirectOutputInjection, mcpRedirectOutputInjectionReason)
 					_, _ = fmt.Fprintf(logW, "pipelock: input line %d: blocked redirect response (injection detected in handler output)\n", lineNum)
-					sendMCPDenial(opts, denialAudit, BlockedRequest{
+					sendInputDenial(opts, denialAudit, BlockedRequest{
 						ID:             verdict.ID,
 						IsNotification: isNotification,
 						LogMessage:     fmt.Sprintf("pipelock: input line %d: blocked (redirect output injection)", lineNum),
@@ -1399,7 +1661,7 @@ func ForwardScannedInput(
 						pattern = dlpResult.Matches[0].PatternName
 					}
 					_, _ = fmt.Fprintf(logW, "pipelock: input line %d: blocked redirect response (DLP match in handler output: %s)\n", lineNum, pattern)
-					sendMCPDenial(opts, denialAudit, BlockedRequest{
+					sendInputDenial(opts, denialAudit, BlockedRequest{
 						ID:             verdict.ID,
 						IsNotification: isNotification,
 						LogMessage:     fmt.Sprintf("pipelock: input line %d: blocked (redirect output DLP)", lineNum),
@@ -1424,7 +1686,7 @@ func ForwardScannedInput(
 				receiptEmitted = false
 				_, _ = fmt.Fprintf(logW, "pipelock: input line %d: blocked %s request (%s) [redirect failed: %s]\n",
 					lineNum, method, reasonStr, result.Error)
-				sendMCPDenial(opts, denialAudit, BlockedRequest{
+				sendInputDenial(opts, denialAudit, BlockedRequest{
 					ID:             verdict.ID,
 					IsNotification: isNotification,
 					LogMessage:     fmt.Sprintf("pipelock: input line %d: blocked (redirect failed)", lineNum),
@@ -1444,6 +1706,30 @@ func ForwardScannedInput(
 				})
 			}
 		case config.ActionDefer:
+			contractGate, contractErr := evaluateMCPToolGate(frame, effectiveAction, len(reasons) > 0, opts)
+			if contractErr != nil {
+				denialAudit = mcpInputGateBlockAudit(scanner.AuditContract, mcpContractEvalReason, audit.BlockClassInfrastructureError)
+				_, _ = fmt.Fprintf(logW, "pipelock: input line %d: contract tool-call evaluation failed: %v\n", lineNum, contractErr)
+				sendInputDenial(opts, denialAudit, BlockedRequest{
+					ID:             verdict.ID,
+					IsNotification: isRPCNotification(verdict.ID),
+					LogMessage:     fmt.Sprintf("pipelock: input line %d: contract tool-call evaluation failed", lineNum),
+					ErrorCode:      -32006,
+					ErrorMessage:   "pipelock: contract tool-call evaluation failed",
+				}, blockedCh)
+				effectiveAction = config.ActionBlock
+				break
+			}
+			if contractGate.Verdict == config.ActionBlock {
+				denialAudit = mcpInputGateBlockAudit(scanner.AuditContract, mcpContractDenyAuditReason, audit.BlockClassProtective)
+				_, _ = fmt.Fprintf(logW, "pipelock: input line %d: contract blocked %s %q (%s)\n", lineNum, enforcementKind, enforcementTarget, contractGate.Reason)
+				v3Evidence = mcpWithContractReceipt(v3Evidence, contractGate)
+				sendInputDenial(opts, denialAudit, mcpContractBlockRequest(verdict.ID, contractGate, "pipelock: request blocked by live-lock contract"), blockedCh)
+				contractGateForReceipt = &contractGate
+				effectiveAction = config.ActionBlock
+				break
+			}
+			v3Hold := opts.receiptEffects.enabled
 			manager := opts.deferManager()
 			if err := deferred.ValidateAction(opts.Transport, config.ActionDefer); err != nil {
 				denialAudit = mcpInputGateBlockAudit(scanner.AuditMCPDefer, mcpDeferUnsupportedReason, audit.BlockClassConfigMismatch)
@@ -1459,26 +1745,29 @@ func ForwardScannedInput(
 				effectiveAction = config.ActionBlock
 				break
 			}
-			if manager == nil || !manager.Enabled() {
+			if err := deferredAdmissionError(manager, opts.requireReceipts() && !v3Hold); err != nil {
 				denialAudit = mcpInputGateBlockAudit(scanner.AuditMCPDefer, mcpDeferDisabledReason, audit.BlockClassConfigMismatch)
-				_, _ = fmt.Fprintf(logW, "pipelock: input line %d: blocked %s request (%s) [defer manager disabled]\n",
-					lineNum, method, reasonStr)
+				_, _ = fmt.Fprintf(logW, "pipelock: input line %d: blocked %s request (%s) [%v]\n",
+					lineNum, method, reasonStr, err)
 				sendMCPDenial(opts, denialAudit, BlockedRequest{
 					ID:             verdict.ID,
 					IsNotification: isNotification,
 					LogMessage:     fmt.Sprintf("pipelock: input line %d: blocked (defer disabled)", lineNum),
 					ErrorCode:      -32002,
-					ErrorMessage:   "pipelock: defer is disabled",
+					ErrorMessage:   deferredAdmissionMessage(err),
 				}, blockedCh)
 				effectiveAction = config.ActionBlock
 				break
+			}
+			if actionID == "" {
+				actionID = receipt.NewActionID()
 			}
 			receiptDecisionPhase = receipt.DecisionPhaseDefer
 			receiptDeferID = actionID
 			receiptResolutionPolicy = deferred.ReceiptPolicyString(manager.Policy(), policyVerdict.ResolutionPolicy)
 			receiptSessionID = captureSessionID(opts.Transport)
 			receiptSessionIDOriginal = captureSessionIDOriginal(opts.Transport)
-			if err := emitToolReceipt(config.ActionDefer); err != nil {
+			if deferReceiptErr := emitToolReceipt(config.ActionDefer); deferReceiptErr != nil {
 				denialAudit = mcpOperationalBlockAudit(scanner.AuditReceiptEmission, "mcp_input", mcpReceiptEmissionReason)
 				sendMCPDenial(opts, denialAudit, BlockedRequest{
 					ID:             verdict.ID,
@@ -1510,7 +1799,22 @@ func ForwardScannedInput(
 			// block unrelated upstream work. OnceFunc also makes the manager's
 			// deferred cleanup safe after this early denial cleanup.
 			var finishDeniedRelease func()
-			holdErr := manager.Hold(deferred.HeldAction{
+			var taskRefusal string
+			var v3Release deferred.Release
+			var v3HeldEvidence receipt.EmitOpts
+			heldOpts, releaseHeldAdmission, holdErr := opts.splitDeferredAdmission()
+			heldEgress := opts.egress
+			opts.egress = nil
+			currentEgress = nil
+			heldCallbacks.Add(1)
+			finishHeldAdmission := func() {
+				heldEgress.close()
+				releaseHeldAdmission()
+				heldCallbacks.Done()
+			}
+			var definitionBlock *BlockedRequest
+			var definitionAudit mcpDenialAudit
+			heldAction := deferred.HeldAction{
 				DeferID:       actionID,
 				ActionID:      actionID,
 				ShardIndex:    receiptShard.ShardIndex,
@@ -1528,7 +1832,7 @@ func ForwardScannedInput(
 					SessionIDOriginal: receiptSessionIDOriginal,
 				},
 				BeforeAllow: func() (func(), bool) {
-					return deferredReleasePrecheck(opts, deferredGeneration)
+					return deferredReleasePrecheck(heldOpts, deferredGeneration)
 				},
 				// Prepare settles the final decision before the manager
 				// journals it, so the journal and the receipt agree. On an
@@ -1537,7 +1841,7 @@ func ForwardScannedInput(
 				// returns or panics.
 				Prepare: func(res deferred.Resolution) (deferred.Resolution, func()) {
 					if res.FinalDecision == config.ActionAllow {
-						if authErr := authorizeMCP(stdioInputCtx, heldAuthorityRef, heldAuthorityCarrierErr, heldAuthorityFrame, opts); authErr != nil {
+						if authErr := authorizeMCP(heldOpts.warnContext(), heldAuthorityRef, heldAuthorityCarrierErr, heldAuthorityFrame, heldOpts); authErr != nil {
 							res.FinalDecision = config.ActionBlock
 							res.ResolutionSource = deferred.SourceAuthority
 							res.Reason = "authority verification failed"
@@ -1546,6 +1850,10 @@ func ForwardScannedInput(
 					if res.ResolutionSource == deferred.SourceKillSwitch {
 						markDeferredKillSwitch(&res)
 					}
+					if res.FinalDecision == config.ActionAllow && !heldEgress.admit(heldOpts.warnContext(), true) {
+						res.FinalDecision = config.ActionBlock
+						res.Reason = mcpReceiptEmissionReason
+					}
 					if res.FinalDecision != config.ActionAllow {
 						return res, nil
 					}
@@ -1553,26 +1861,41 @@ func ForwardScannedInput(
 					// first so no wait for another write sits between the
 					// kill-switch claim and this write; see
 					// claimDeferredRelease for the ordering argument.
-					prepared, finish := lockAndClaimDeferredRelease(&forwardMu, opts, deferredGeneration, res)
+					prepared, finish := lockAndClaimDeferredRelease(&forwardMu, heldOpts, deferredGeneration, res)
+					definitionBlock, definitionAudit = deferredDefinitionRefusal(heldOpts, heldAuthorityFrame, &prepared, logW)
+					if prepared.FinalDecision == config.ActionAllow {
+						if reason := mcpTaskReleaseRefusal(heldOpts, heldAuthorityFrame, taintDecision, false); reason != "" {
+							prepared.FinalDecision = config.ActionBlock
+							prepared.Reason = reason
+							taskRefusal = reason
+						}
+					}
 					if finish != nil {
 						finish = sync.OnceFunc(finish)
 						finishDeniedRelease = finish
 					}
-					prepared = receiptSettle.probeAllow(opts, prepared)
+					if !v3Hold {
+						prepared = receiptSettle.probeAllow(heldOpts, prepared)
+					}
 					return prepared, finish
 				},
 				// The release receipt is written while the journal shows the
 				// release as pending: the allow first, then a corrective block
 				// if the journal cannot record the allow as final.
 				AfterJournal: func(res deferred.Resolution) error {
-					return receiptSettle.commitAllow(opts, logW, res)
+					return receiptSettle.commitRelease(heldOpts, logW, res)
 				},
-				Resolve: func(res deferred.Resolution) {
-					denialOpts := opts
+				ResolveWithReleaseRefusal: func(res deferred.Resolution, refuse func(string) deferred.Resolution) {
+					defer finishHeldAdmission()
+					denialOpts := heldOpts
 					denialOpts.denialTerminal = &terminalSlot
 					denialAudit := mcpDeferredDenialAudit(res)
 					authorityDenied := res.ResolutionSource == deferred.SourceAuthority
-					if emitErr := receiptSettle.ensure(opts, logW, res); emitErr != nil {
+					var emitErr error
+					if !v3Hold {
+						emitErr = receiptSettle.ensure(heldOpts, logW, res)
+					}
+					if emitErr != nil {
 						if finishDeniedRelease != nil {
 							finishDeniedRelease()
 						}
@@ -1593,18 +1916,110 @@ func ForwardScannedInput(
 					}
 					switch res.FinalDecision {
 					case config.ActionAllow:
+						releaseOutcome := receiptSettle.release
+						releaseOutcome.Method = res.Method
+						var readyToCorrelate atomic.Bool
+						if v3Hold {
+							releaseOutcome.readyToCorrelate = &readyToCorrelate
+						}
+						var registration *requestRegistration
 						if isTrackableRequest(heldLine, heldID) {
-							tracker.TrackRequest(heldID, heldAuthorityFrame.Method)
+							releaseOutcome.Receipt = releaseOutcome.Receipt.InheritAdmission(heldOpts.nativeAdmission)
+							var trackErr error
+							registration, trackErr = trackMCPAdmittedOutcome(logW, heldOpts, tracker, heldID, releaseOutcome, v3Hold)
+							if trackErr != nil {
+								refuse("request_tracking_failed")
+								if finishDeniedRelease != nil {
+									finishDeniedRelease()
+								}
+								sendMCPDenial(heldOpts, nativeAdmissionAudit(), nativeAdmissionDenial(heldID, trackErr), blockedCh)
+								return
+							}
+						}
+						if reason := mcpTaskReleaseRefusal(heldOpts, heldAuthorityFrame, taintDecision, false); reason != "" {
+							tracker.removeOwnedOutcome(heldID, registration)
+							res = refuse(reason)
+							if finishDeniedRelease != nil {
+								finishDeniedRelease()
+							}
+							if heldNotification {
+								dropMCPDenial(denialOpts, mcpDeferredDenialAudit(res), "input")
+							} else {
+								sendMCPDenial(denialOpts, mcpDeferredDenialAudit(res), BlockedRequest{
+									ID: heldID, ErrorCode: -32002, ErrorMessage: "pipelock: " + reason,
+								}, blockedCh)
+							}
+							return
+						}
+						releaseCtx := heldOpts.warnContext()
+						var exchange *mcpV3Exchange
+						if v3Hold {
+							var admitErr error
+							exchange, admitErr = heldOpts.admitV3HeldSend(releaseCtx, v3HeldEvidence, v3Release)
+							releaseErr := errors.Join(admitErr, releaseCtx.Err(), v3Release.ApprovalContext.Err())
+							if releaseErr == nil {
+								releaseErr = heldOpts.commitV3HeldSend(releaseCtx, exchange, v3Release, &readyToCorrelate)
+							}
+							if releaseErr != nil {
+								tracker.removeOwnedOutcome(heldID, registration)
+								if admitErr == nil {
+									heldOpts.refuseV3HeldIntent(releaseCtx, exchange, v3Release)
+								}
+								finishDeniedRelease()
+								logMCPV3Error(logW, admitErr)
+								if heldNotification {
+									dropMCPDenial(denialOpts, mcpReceiptMcpInputDenialAudit(), "input")
+								} else {
+									br := mcpV3HeldSendDenial(heldAuthorityFrame, v3HeldEvidence, exchange, releaseErr)
+									sendMCPDenial(denialOpts, mcpReceiptMcpInputDenialAudit(), br, blockedCh)
+								}
+								return
+							}
 						}
 						// forwardMu is held by Prepare's release claim.
+						heldWriteComplete := false
+						defer func() { heldEgress.finish(true, heldWriteComplete) }()
 						if err := writer.WriteMessage(heldLine); err != nil {
+							tracker.removeOwnedOutcome(heldID, registration)
+							releaseOutcome.settle(logW, heldOpts, "error", -1, mcpUpstreamWriteFailed)
+							if v3Hold {
+								heldOpts.finishV3Send(releaseCtx, logW, exchange, true)
+							} else {
+								res = refuse(mcpUpstreamWriteFailed)
+							}
+							if finishDeniedRelease != nil {
+								finishDeniedRelease()
+							}
+							// Settlement logs any receipt write failure.
+							if !v3Hold {
+								_ = receiptSettle.ensure(heldOpts, logW, res)
+							}
+							if !heldNotification {
+								sendMCPDenial(denialOpts, mcpDeferredDenialAudit(res), BlockedRequest{
+									ID: heldID, ErrorCode: -32603, ErrorMessage: "pipelock: upstream write failed",
+									v3ReplyParent: exchange,
+								}, blockedCh)
+							}
 							_, _ = fmt.Fprintf(logW, "pipelock: input forward error: %v\n", err)
 							return
+						}
+						heldWriteComplete = true
+						heldOpts.confirmV3HeldSend(releaseCtx, logW, exchange, true)
+						if heldNotification {
+							releaseOutcome.settle(logW, heldOpts, "forwarded", -1, "notification_forwarded")
 						}
 						commitMCPToolCall(baselineMetricsRecorder(opts, rec), heldBaselineIdentity)
 					default:
 						if finishDeniedRelease != nil {
 							finishDeniedRelease()
+						}
+						if definitionBlock != nil && res.ResolutionSource == deferred.SourceToolInventory {
+							if heldNotification {
+								dropMCPDenial(denialOpts, definitionAudit, "input")
+							} else {
+								sendMCPDenial(denialOpts, definitionAudit, *definitionBlock, blockedCh)
+							}
+							return
 						}
 						if res.ResolutionSource == deferred.SourceKillSwitch {
 							denialAudit = mcpInputGateBlockAudit(scanner.AuditKillSwitch, mcpKillSwitchReason, audit.BlockClassProtective)
@@ -1627,16 +2042,37 @@ func ForwardScannedInput(
 								}, blockedCh)
 								return
 							}
+							message := "pipelock: deferred action denied"
+							if taskRefusal != "" {
+								message = "pipelock: " + taskRefusal
+							}
 							sendMCPDenial(denialOpts, denialAudit, BlockedRequest{
 								ID:           heldID,
 								ErrorCode:    -32002,
-								ErrorMessage: "pipelock: deferred action denied",
+								ErrorMessage: message,
 							}, blockedCh)
 						}
 					}
 				},
-			})
+			}
+			if v3Hold {
+				v3Evidence.RequestID, v3Evidence.Method = canonicalID(heldID), verdict.Method
+				v3HeldEvidence = heldOpts.setupV3Hold(&heldAction, v3Evidence)
+				resolve := heldAction.ResolveWithReleaseRefusal
+				heldAction.ResolveWithReleaseRefusal = nil
+				heldAction.ResolveReceipt = func(res deferred.Resolution, release deferred.Release) {
+					v3Release = release
+					resolve(res, func(reason string) deferred.Resolution { return release.Refuse(reason, nil) })
+				}
+			}
+			if holdErr == nil {
+				holdErr = manager.HoldContext(heldOpts.warnContext(), heldAction)
+			}
+			if holdErr == nil && heldOpts.nativeAdmission.NativeLease.Stopping() {
+				_ = manager.Resolve(actionID, config.ActionBlock, deferred.SourceCancel)
+			}
 			if holdErr != nil {
+				finishHeldAdmission()
 				errorMessage, emitErr := emitHoldFailureResolution(opts, logW, holdErr, holdFailureResolution{
 					DeferID:       actionID,
 					ShardIndex:    receiptShard.ShardIndex,
@@ -1681,7 +2117,11 @@ func ForwardScannedInput(
 			_, _ = fmt.Fprintf(logW, "pipelock: input line %d: blocked %s request (%s) [ask not supported for input scanning]\n",
 				lineNum, method, reasonStr)
 			denialAudit = mcpInputDecisionBlockAudit(verdict, contentBlock || (!verdict.Clean && !policyVerdict.Matched && bindingAction == "" && chainAction == "" && baselineAction == ""), policyVerdict, bindingAction, chainAction, eval.ChainPatternName, baselineAction)
-			sendMCPDenial(opts, denialAudit, BlockedRequest{
+			if opts.receiptEffects.enabled {
+				layer, pattern, severity := pickAttribution(eval)
+				v3Evidence = receipt.EmitOpts{Target: receiptTarget, Layer: layer, Pattern: pattern, Severity: severity}
+			}
+			sendInputDenial(opts, denialAudit, BlockedRequest{
 				ID:             verdict.ID,
 				IsNotification: isNotification,
 				LogMessage:     fmt.Sprintf("pipelock: input line %d: blocked (ask fallback)", lineNum),
@@ -1709,6 +2149,7 @@ func ForwardScannedInput(
 				matchedPattern: &matchedPattern,
 				blockKind:      &ceeBlockKind,
 				contributors:   &ceeContributors,
+				egress:         opts.egress,
 			}
 			if reason := ceeRecordMCP(ceeOpts); reason != "" {
 				// Capture: record CEE verdict (warn-path).
@@ -1730,13 +2171,6 @@ func ForwardScannedInput(
 					InspectionMode:  inspectionMode,
 					FallbackReason:  fallbackReason,
 				})
-				sendMCPDenial(opts, denialAudit, BlockedRequest{
-					ID:             verdict.ID,
-					IsNotification: isRPCNotification(verdict.ID),
-					LogMessage:     fmt.Sprintf("pipelock: input line %d: CEE blocked", lineNum),
-					ErrorCode:      -32005,
-					ErrorMessage:   fmt.Sprintf("pipelock: %s", reason),
-				}, blockedCh)
 				// A method that carries neither a tool call nor required receipt
 				// metadata never minted a receipt identity, and the emitter drops
 				// a receipt with an empty action ID. Mint one here so a CEE block
@@ -1754,28 +2188,36 @@ func ForwardScannedInput(
 					receiptPatternOverride = matchedPattern
 				}
 				receiptSeverityOverride = "critical"
+				v3Evidence.Layer, v3Evidence.Pattern, v3Evidence.Severity = receiptLayerOverride, receiptPatternOverride, receiptSeverityOverride
 				_ = emitToolReceipt(config.ActionBlock)
+				sendInputDenial(opts, denialAudit, BlockedRequest{
+					ID:             verdict.ID,
+					IsNotification: isRPCNotification(verdict.ID),
+					LogMessage:     fmt.Sprintf("pipelock: input line %d: CEE blocked", lineNum),
+					ErrorCode:      -32005,
+					ErrorMessage:   fmt.Sprintf("pipelock: %s", reason),
+				}, blockedCh)
 				continue
 			}
 			contractGate, contractErr := evaluateMCPToolGate(frame, effectiveAction, len(reasons) > 0, opts)
 			if contractErr != nil {
 				denialAudit = mcpInputGateBlockAudit(scanner.AuditContract, mcpContractEvalReason, audit.BlockClassInfrastructureError)
 				_, _ = fmt.Fprintf(logW, "pipelock: input line %d: contract tool-call evaluation failed: %v\n", lineNum, contractErr)
-				sendMCPDenial(opts, denialAudit, BlockedRequest{
+				_ = emitToolReceipt(config.ActionBlock)
+				sendInputDenial(opts, denialAudit, BlockedRequest{
 					ID:             verdict.ID,
 					IsNotification: isRPCNotification(verdict.ID),
 					LogMessage:     fmt.Sprintf("pipelock: input line %d: contract tool-call evaluation failed", lineNum),
 					ErrorCode:      -32006,
 					ErrorMessage:   "pipelock: contract tool-call evaluation failed",
 				}, blockedCh)
-				_ = emitToolReceipt(config.ActionBlock)
 				continue
 			}
 			if contractGate.Verdict == config.ActionBlock {
 				denialAudit = mcpInputGateBlockAudit(scanner.AuditContract, mcpContractDenyAuditReason, audit.BlockClassProtective)
 				_, _ = fmt.Fprintf(logW, "pipelock: input line %d: contract blocked %s %q (%s)\n", lineNum, enforcementKind, enforcementTarget, contractGate.Reason)
-				sendMCPDenial(opts, denialAudit, mcpContractBlockRequest(verdict.ID, contractGate, "pipelock: request blocked by live-lock contract"), blockedCh)
 				_ = emitToolReceipt(config.ActionBlock, contractGate)
+				sendInputDenial(opts, denialAudit, mcpContractBlockRequest(verdict.ID, contractGate, "pipelock: request blocked by live-lock contract"), blockedCh)
 				continue
 			}
 			contractGateForReceipt = &contractGate
@@ -1787,11 +2229,15 @@ func ForwardScannedInput(
 					receiptTarget = verdict.Method
 				}
 				receiptLayerOverride, receiptPatternOverride, receiptSeverityOverride = authorityReceiptAttribution()
+				denialAudit = mcpAuthorityDenialAudit()
 				_ = emitToolReceipt(config.ActionBlock, contractGate)
-				sendMCPDenial(opts, mcpAuthorityDenialAudit(), *authorityBlockedRequest(frame), blockedCh)
+				sendInputDenial(opts, denialAudit, *authorityBlockedRequest(frame), blockedCh)
 				continue
 			}
 			// Inject envelope for warn-mode tool calls before forwarding.
+			if !checkTaskRelease(false) {
+				continue
+			}
 			fwdLine := line
 			if verdict.Method == methodToolsCall {
 				buildOpts := envelope.BuildOpts{
@@ -1810,7 +2256,7 @@ func ForwardScannedInput(
 				})
 				if emitErr != nil {
 					denialAudit = mcpInputGateBlockAudit(scanner.AuditMediationEnvelope, mcpEnvelopeReason, audit.BlockClassInfrastructureError)
-					sendMCPDenial(opts, denialAudit, BlockedRequest{
+					sendInputDenial(opts, denialAudit, BlockedRequest{
 						ID:             verdict.ID,
 						IsNotification: isRPCNotification(verdict.ID),
 						LogMessage:     "mediation envelope injection failed",
@@ -1822,7 +2268,7 @@ func ForwardScannedInput(
 			}
 			if err := emitToolReceipt(effectiveAction, contractGate); err != nil {
 				denialAudit = mcpOperationalBlockAudit(scanner.AuditReceiptEmission, "mcp_input", mcpReceiptEmissionReason)
-				sendMCPDenial(opts, denialAudit, BlockedRequest{
+				sendInputDenial(opts, denialAudit, BlockedRequest{
 					ID:             verdict.ID,
 					IsNotification: isRPCNotification(verdict.ID),
 					LogMessage:     "receipt emission failed",
@@ -1833,13 +2279,13 @@ func ForwardScannedInput(
 				continue
 			}
 			receiptEmitted = true
+			forwardReceiptVerdict = receipt.NormalizeVerdict(effectiveAction)
 			// Forward anyway (warn mode).
-			if isTrackableRequest(fwdLine, verdict.ID) {
-				tracker.TrackRequest(verdict.ID, verdict.Method)
-			}
-			if err := forwardMessage(fwdLine); err != nil {
+			if released, err := writeReleasedMessage(fwdLine); err != nil {
 				_, _ = fmt.Fprintf(logW, "pipelock: input forward error: %v\n", err)
 				return
+			} else if !released {
+				continue
 			}
 			commitMCPToolCall(baselineMetricsRecorder(opts, rec), baselineIdentity)
 		}
@@ -1850,8 +2296,14 @@ func ForwardScannedInput(
 		case entropyOnlyDecision || numberOnlyDecision:
 			// Heuristic findings do not affect the adaptive score.
 		case effectiveAction == config.ActionBlock || effectiveAction == config.ActionAsk:
-			// Input ask falls back to refusal, so it retains block scoring.
-			recordAdaptiveFinding(decide.UpgradedWarningSignal(scoringAction, session.SignalBlock), "mcp_input", joinStrings(reasons))
+			switch {
+			case eval.plainToolPolicyRefusal(verdict, scoringAction, baselineAction):
+			case eval.neutralInputRefusal(verdict, scoringAction, baselineAction):
+				recordAdaptiveFinding(session.WordingRefusalSignal(), "mcp_input", joinStrings(reasons))
+			default:
+				// Input ask falls back to refusal, so it retains block scoring.
+				recordAdaptiveFinding(decide.UpgradedWarningSignal(scoringAction, session.SignalBlock), "mcp_input", joinStrings(reasons))
+			}
 		case effectiveAction == config.ActionRedirect && !redirectSucceeded:
 			recordAdaptiveFinding(session.SignalBlock, "mcp_input", joinStrings(reasons))
 		case len(reasons) > 0:
@@ -1961,6 +2413,9 @@ func inputVerdictReasons(verdict InputVerdict) []string {
 	reasons := make([]string, 0, len(verdict.Matches)+len(verdict.Inject)+len(verdict.URLFindings)+len(verdict.AddressFindings)+1)
 	for _, m := range verdict.Matches {
 		reasons = append(reasons, m.PatternName)
+	}
+	if detail := scanner.WithCompressionInspectionDetail("", verdict.Matches); detail != "" {
+		reasons = append(reasons, detail)
 	}
 	for _, m := range verdict.Inject {
 		reasons = append(reasons, m.PatternName)

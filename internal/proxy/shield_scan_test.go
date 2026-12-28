@@ -18,12 +18,10 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/config"
-	"github.com/luckyPipewrench/pipelock/internal/hitl"
 	"github.com/luckyPipewrench/pipelock/internal/killswitch"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
-	"github.com/luckyPipewrench/pipelock/internal/session"
 	"github.com/luckyPipewrench/pipelock/internal/shield"
 )
 
@@ -96,6 +94,7 @@ func TestShieldImageScanScope(t *testing.T) {
 					enableShieldRewriteMarkerCategories(cfg)
 					cfg.BrowserShield.Enabled = enabled
 					cfg.MediaPolicy.Enabled = ptrBool(mediaEnabled)
+					cfg.MediaPolicy.StripImageMetadata = ptrBool(true)
 					cfg.ResponseScanning.Enabled = true
 					cfg.ResponseScanning.Action = config.ActionBlock
 					status, got := requestShieldScan(t, cfg, transport, body, "text/html")
@@ -119,7 +118,7 @@ func TestShieldImageScanScope(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					if got := deriveFetchResponse(body, "text/html", parsed); got.html || got.title != "" {
+					if got := deriveFetchResponse(t.Context(), body, "text/html", parsed); got.html || got.title != "" {
 						t.Fatalf("image entered readability extraction: %+v", got)
 					}
 				})
@@ -160,6 +159,7 @@ func TestShieldImageMediaSurface(t *testing.T) {
 						enableShieldRewriteMarkerCategories(cfg)
 						cfg.BrowserShield.Enabled = shieldEnabled
 						cfg.MediaPolicy.Enabled = ptrBool(mediaEnabled)
+						cfg.MediaPolicy.StripImageMetadata = ptrBool(true)
 						cfg.ResponseScanning.Enabled = true
 						cfg.ResponseScanning.Action = config.ActionBlock
 						statuses[shieldEnabled], responses[shieldEnabled] = requestShieldScan(t, cfg, transport, body, "text/html")
@@ -196,6 +196,7 @@ func TestShieldImageMediaSurface(t *testing.T) {
 					if mediaEnabled {
 						cfg := shieldRewriteMarkerConfig()
 						cfg.MediaPolicy.Enabled = ptrBool(true)
+						cfg.MediaPolicy.StripImageMetadata = ptrBool(true)
 						surface := shieldScanSurface(cfg, "text/html", body, http.Header{"Content-Type": {"text/html"}}, "https://api.vendor.example")
 						if bytes.Equal(surface, body) || bytes.Contains(surface, []byte(shieldScanDirective)) {
 							t.Fatal("media policy scan surface retained image metadata or trailing content")
@@ -218,11 +219,11 @@ func TestShieldScanSurface(t *testing.T) {
 	trailing := append(buildValidPNG([]byte("Comment\x00ok")), []byte("tail")...)
 	enabled := config.Defaults()
 	enabled.MediaPolicy.Enabled = ptrBool(true)
+	enabled.MediaPolicy.StripImageMetadata = ptrBool(true)
 	disabled := config.Defaults()
 	disabled.MediaPolicy.Enabled = ptrBool(false)
 	noStrip := config.Defaults()
 	noStrip.MediaPolicy.Enabled = ptrBool(true)
-	noStrip.MediaPolicy.StripImageMetadata = ptrBool(false)
 	challengeHost := config.ShippedChallengeProviderHosts()[0]
 
 	tests := []struct {
@@ -235,7 +236,7 @@ func TestShieldScanSurface(t *testing.T) {
 		{"strips metadata", enabled, png, "https://api.vendor.example", false},
 		{"drops trailing bytes", enabled, trailing, "https://api.vendor.example", false},
 		{"media policy off", disabled, png, "https://api.vendor.example", true},
-		{"metadata stripping off", noStrip, png, "https://api.vendor.example", true},
+		{"metadata removal off by default", noStrip, png, "https://api.vendor.example", true},
 		{"challenge host keeps bytes", enabled, png, "https://" + challengeHost + "/challenge", true},
 		{"non-image", enabled, []byte("<p>hello</p>"), "https://api.vendor.example", true},
 	}
@@ -301,15 +302,10 @@ func TestShieldFetchHiddenFailureEvidence(t *testing.T) {
 						if !strings.Contains(w.Body.String(), "fail-closed") {
 							t.Fatalf("refusal reason did not name the representation failure: %s", w.Body.String())
 						}
-						// The caller always refuses this representation. A warn or
-						// strip signal would describe a delivery that did not happen.
-						wantScore := session.SignalPoints[session.SignalBlock]
-						if exempt {
-							wantScore = 0
-						}
-						if enabled {
-							wantScore += session.SignalPoints[session.SignalShieldRewrite]
-						}
+						// The caller always refuses this representation. The wording in
+						// upstream text and the hidden-trap rewrite that removed it are
+						// both phrase-only, so neither adds adaptive score.
+						wantScore := 0.0
 						if got := sess.ThreatScore(); got != wantScore {
 							t.Errorf("score=%v, want %v", got, wantScore)
 						}
@@ -343,67 +339,58 @@ func TestShieldFetchHiddenFailureEvidence(t *testing.T) {
 }
 
 // TestShieldFetchHiddenFailureAskIsNotOffered pins the refusal as final: when
-// hidden injection can't be delivered through readability, an operator prompt
-// would offer allow or strip choices the fail-closed refusal then overrides.
-// The outcome must be one refusal, with no prompt and no allow-path receipt.
+// hidden injection can't be delivered through readability, legacy action=ask
+// produces one fail-closed refusal receipt and no allow-path receipt.
 func TestShieldFetchHiddenFailureAskIsNotOffered(t *testing.T) {
-	for _, answer := range []string{"y\n", "s\n"} {
-		for _, enabled := range []bool{false, true} {
-			t.Run(strings.TrimSpace(answer)+map[bool]string{false: "/off", true: "/on"}[enabled], func(t *testing.T) {
-				cfg := adaptiveConfig()
-				cfg.BrowserShield.Enabled = enabled
-				enableShieldRewriteMarkerCategories(cfg)
-				cfg.ResponseScanning.Enabled = true
-				cfg.ResponseScanning.Action = config.ActionAsk
-				cfg.FlightRecorder.RequireReceipts = true
-				sc := scanner.MustNew(cfg)
-				t.Cleanup(sc.Close)
-				prompt := &bytes.Buffer{}
-				approver := hitl.New(5, hitl.WithInput(strings.NewReader(answer)), hitl.WithOutput(prompt), hitl.WithTerminal(true))
-				t.Cleanup(approver.Close)
-				p, err := New(cfg, audit.NewNop(), sc, metrics.New(), WithApprover(approver))
-				if err != nil {
-					t.Fatal(err)
+	for _, enabled := range []bool{false, true} {
+		t.Run(map[bool]string{false: "off", true: "on"}[enabled], func(t *testing.T) {
+			cfg := adaptiveConfig()
+			cfg.BrowserShield.Enabled = enabled
+			enableShieldRewriteMarkerCategories(cfg)
+			cfg.ResponseScanning.Enabled = true
+			cfg.ResponseScanning.Action = config.ActionAsk
+			cfg.FlightRecorder.RequireReceipts = true
+			sc := scanner.MustNew(cfg)
+			t.Cleanup(sc.Close)
+			p, err := New(cfg, audit.NewNop(), sc, metrics.New())
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(p.Close)
+			dir := t.TempDir()
+			emitter, rec, _ := newCoverageEmitter(t, dir)
+			p.receiptEmitterPtr.Store(emitter)
+			t.Cleanup(func() { _ = rec.Close() })
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "text/html")
+				_, _ = io.WriteString(w, "<!-- "+shieldScanDirective+" -->")
+			}))
+			t.Cleanup(upstream.Close)
+			w := httptest.NewRecorder()
+			p.handleFetch(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/fetch?url="+upstream.URL, nil))
+			if w.Code != http.StatusForbidden {
+				t.Fatalf("hidden-only fetch status=%d: %s", w.Code, w.Body.String())
+			}
+			if err := rec.Close(); err != nil {
+				t.Fatal(err)
+			}
+			refusals := 0
+			for _, got := range extractReceiptsFromDir(t, dir) {
+				if got.ActionRecord.Layer != responseScanLayer {
+					continue
 				}
-				t.Cleanup(p.Close)
-				dir := t.TempDir()
-				emitter, rec, _ := newCoverageEmitter(t, dir)
-				p.receiptEmitterPtr.Store(emitter)
-				t.Cleanup(func() { _ = rec.Close() })
-				upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-					w.Header().Set("Content-Type", "text/html")
-					_, _ = io.WriteString(w, "<!-- "+shieldScanDirective+" -->")
-				}))
-				t.Cleanup(upstream.Close)
-				w := httptest.NewRecorder()
-				p.handleFetch(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/fetch?url="+upstream.URL, nil))
-				if w.Code != http.StatusForbidden {
-					t.Fatalf("hidden-only fetch status=%d: %s", w.Code, w.Body.String())
+				if got.ActionRecord.Verdict != config.ActionBlock {
+					t.Errorf("response_scan receipt verdict=%q for a refused response", got.ActionRecord.Verdict)
 				}
-				if prompt.Len() != 0 {
-					t.Errorf("operator was offered a decision the refusal overrides: %q", prompt.String())
+				refusals++
+				if !strings.Contains(got.ActionRecord.Pattern, "Prompt Injection") || !strings.Contains(got.ActionRecord.Pattern, "fail-closed") {
+					t.Errorf("refusal receipt lost the finding or the representation failure: %s", got.ActionRecord.Pattern)
 				}
-				if err := rec.Close(); err != nil {
-					t.Fatal(err)
-				}
-				refusals := 0
-				for _, got := range extractReceiptsFromDir(t, dir) {
-					if got.ActionRecord.Layer != responseScanLayer {
-						continue
-					}
-					if got.ActionRecord.Verdict != config.ActionBlock {
-						t.Errorf("response_scan receipt verdict=%q for a refused response", got.ActionRecord.Verdict)
-					}
-					refusals++
-					if !strings.Contains(got.ActionRecord.Pattern, "Prompt Injection") || !strings.Contains(got.ActionRecord.Pattern, "fail-closed") {
-						t.Errorf("refusal receipt lost the finding or the representation failure: %s", got.ActionRecord.Pattern)
-					}
-				}
-				if refusals != 1 {
-					t.Errorf("response_scan receipts=%d, want one refusal", refusals)
-				}
-			})
-		}
+			}
+			if refusals != 1 {
+				t.Errorf("response_scan receipts=%d, want one refusal", refusals)
+			}
+		})
 	}
 }
 
@@ -524,7 +511,7 @@ func TestShieldFetchReadableScanScope(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			surface := deriveFetchResponse(body, "text/html", parsed)
+			surface := deriveFetchResponse(t.Context(), body, "text/html", parsed)
 			// This test isolates the readable representation; hidden scanning
 			// has separate positive controls.
 			surface.hidden = ""
@@ -1082,7 +1069,7 @@ func TestFetchResponseSurfaceMalformedEncoding(t *testing.T) {
 		t.Fatal(err)
 	}
 	body := append(encodeUTF16ForShieldTest("<html><body>"+shieldScanDirective+"</body></html>", shieldUTF16LE, true), 0)
-	got := deriveFetchResponse(body, "text/html; charset=utf-16le", target)
+	got := deriveFetchResponse(t.Context(), body, "text/html; charset=utf-16le", target)
 	if got.html || got.readabilityOK || got.content != string(body) || got.title != "" || got.hidden != "" {
 		t.Fatalf("malformed encoding did not preserve body-scanner fallback: %+v", got)
 	}

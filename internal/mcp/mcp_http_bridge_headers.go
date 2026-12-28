@@ -27,7 +27,12 @@ func bridgeHeaderRefusal(err error) (mcpDenialAudit, string, string) {
 	case errors.Is(err, errBridgeAlreadyInitialized):
 		return mcpBridgeInitializeDenialAudit(), "pipelock: " + errBridgeAlreadyInitialized.Error(), "bridge_already_initialized"
 	default:
-		return mcpListenerInspectionDenialAudit(), "pipelock: cannot establish tool header contract", "tool_header_contract_unavailable"
+		message := "pipelock: cannot establish tool header contract"
+		var refusal transport.AuthRefusalError
+		if errors.As(err, &refusal) {
+			message += ": " + refusal.Error()
+		}
+		return mcpListenerInspectionDenialAudit(), message, "tool_header_contract_unavailable"
 	}
 }
 
@@ -109,7 +114,11 @@ func (b *mcpBridgeHeaders) prepare(ctx context.Context, msg []byte) (http.Header
 		req := &http.Request{Header: make(http.Header)}
 		req = req.WithContext(ctx)
 		req.Header.Set(listenerProtocolVersion, version)
-		release, err := b.state.acquireToolContract(ctx, frame.RoutingName, func() error {
+		acquire := b.state.acquireToolContract
+		if b.opts.receiptEffects.enabled {
+			acquire = b.state.acquireToolContractWithDiscovery
+		}
+		release, err := acquire(ctx, frame.RoutingName, func() error {
 			return discoverMCPToolContract(mcpContractDiscoveryRequest{
 				request: req, state: b.state, bridge: b.client, opts: b.opts, log: b.log, tool: frame.RoutingName,
 			})

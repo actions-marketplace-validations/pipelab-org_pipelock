@@ -1,18 +1,18 @@
 # Using Pipelock with CrewAI
 
 Pipelock wraps CrewAI's MCP servers as a stdio proxy, scanning every request and
-response for credential leaks, prompt injection, and tool description poisoning.
+response for credential leaks and for wording rules that are on. It checks tool definitions for changes. Built-in phrase rules are off unless you opt in.
 This guide covers both the `mcps=` DSL and the `MCPServerAdapter` approach.
 
 ## Quick Start
 
 ```bash
 # 1. Install pipelock
-git clone --branch v3.8.0 --depth 1 https://github.com/pipelab-org/pipelock.git
+git clone --branch v3.9.0 --depth 1 https://github.com/pipelab-org/pipelock.git
 make -C pipelock install
 
 # 2. Generate a config (or copy a preset)
-pipelock generate config --preset generic-agent > pipelock.yaml
+pipelock generate config --preset generic-agent -o pipelock.yaml
 
 # 3. Verify
 pipelock version
@@ -54,9 +54,9 @@ Pipelock scans three things:
 
 1. **Outbound requests.** Catches credentials leaking through tool arguments
    (API keys, tokens, private key material).
-2. **Inbound responses.** Catches prompt injection in tool results.
-3. **Tool descriptions.** Catches poisoned tool definitions and mid-session
-   rug-pull changes.
+2. **Inbound responses.** Checks tool results for secrets and for wording rules that are on. Built-in phrase rules are off unless you opt in.
+3. **Tool descriptions.** Catches mid-session rug-pull changes and lookalike
+   tool names. Wording rules that are on read descriptions too.
 
 ## Integration Patterns
 
@@ -107,7 +107,7 @@ result = crew.kickoff()
 ```
 
 Each server gets its own Pipelock proxy instance. If one server returns a
-poisoned response, Pipelock blocks it without affecting the other.
+blocked response, Pipelock stops it without affecting the other.
 
 ### Pattern B: `MCPServerAdapter` (crewai-tools)
 
@@ -195,10 +195,10 @@ identifies several threats. Here's what Pipelock detects at runtime:
 | Threat | CrewAI's Guidance | Pipelock's Detection |
 |--------|-------------------|---------------------|
 | Credential exposure | "Use trusted servers" | DLP scanner catches 74 built-in credential patterns in tool arguments (API keys, tokens, private keys) |
-| Prompt injection via tool metadata | "Only connect to trusted servers" | Tool description scanning detects hidden instructions, exfiltration directives, cross-tool manipulation |
+| Prompt injection via tool metadata | "Only connect to trusted servers" | Changed-tool and lookalike-name checks. Built-in phrase matching on descriptions is opt-in and doesn't detect prompt injection |
 | Tool behavior changes mid-session | Not addressed | Rug-pull detection tracks tool definition hashes per session, alerts on changes |
 | DNS exfiltration via subdomains | Not addressed | Dot-collapse scanning and subdomain entropy analysis |
-| Data exfiltration through responses | Not addressed | Response scanning with injection pattern matching |
+| Data exfiltration through responses | Not addressed | Secret checks on MCP tool results |
 
 CrewAI's `tool_filter` (allowlist/blocklist by name) controls which tools the
 agent sees. Pipelock scans what those tools actually say and do.
@@ -218,7 +218,7 @@ networks:
 
 services:
   pipelock:
-    image: ghcr.io/pipelab-org/pipelock:3.8.0
+    image: ghcr.io/pipelab-org/pipelock:3.9.0
     networks:
       - pipelock-internal
       - pipelock-external
@@ -266,7 +266,7 @@ For scanning HTTP traffic from CrewAI agents (web searches, API calls), run
 Pipelock as a fetch proxy:
 
 ```bash
-pipelock generate config --preset balanced > pipelock.yaml
+pipelock generate config --preset balanced -o pipelock.yaml
 pipelock run --config pipelock.yaml
 ```
 
@@ -293,8 +293,8 @@ def fetch_through_pipelock(url: str) -> str:
 When using pipelock as an HTTP forward proxy (`HTTPS_PROXY`), CONNECT tunnels
 are opaque by default: pipelock only sees the hostname, not the request body or
 response content. Enabling TLS interception closes this gap by performing a MITM
-on HTTPS connections, giving you full DLP on request bodies and response
-injection detection through CONNECT tunnels.
+on HTTPS connections, giving you DLP on request bodies and wording rules that
+are on through CONNECT tunnels.
 
 To enable it:
 
@@ -319,7 +319,8 @@ traffic in both directions without certificates.
 | `claude-code` | block | Claude Code, unattended agents |
 | `strict` | block | High-security, production |
 
-Start with `generic-agent` to log detections without blocking. Review the
+Start with `generic-agent`. It logs many findings without blocking, but still refuses
+matching MCP tool results and credentials (see [False positives](#false-positives)). Review the
 logs, tune thresholds, then switch to `strict` for production.
 
 ## Troubleshooting
@@ -350,16 +351,20 @@ echo '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | \
 
 ### False positives
 
-Switch to `warn` mode to see what's being flagged without blocking:
+If you enabled the built-in wording rules, you can log their matches while
+you investigate a refusal:
 
 ```yaml
-response_scanning:
-  action: warn
-mcp_input_scanning:
-  action: warn
-mcp_tool_scanning:
+prompt_injection_detection:
   action: warn
 ```
+
+This setting opts into the built-in rules even if you leave `enabled` unset.
+It logs matches across wording checks, including tool arguments and descriptions.
+A secret in an untrusted server's result still blocks. If only a rule you wrote
+is matching, narrow that rule to keep the built-in list off. For a match in a
+server's response, you can also [scope a suppression to the server](../mcp/per-server-false-positives.md).
+Suppressions don't change checks on tool arguments or descriptions.
 
 Review stderr output, then tighten thresholds.
 

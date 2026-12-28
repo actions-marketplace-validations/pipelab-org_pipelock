@@ -20,7 +20,7 @@ Processes that open a TCP or UDP socket directly without going through the confi
 
 ## SSH and other non-HTTP egress
 
-Pipelock does not speak SSH. It does not parse, terminate, or scan SSH sessions, and it has no allow or deny rules for SSH connections. SSH, SFTP, `scp`, and Git over SSH run as encrypted raw TCP sessions, so Pipelock's content scanning (DLP, injection detection, request and response scanning) never sees what they carry. What Pipelock can do is decline to carry them. Whether it does depends on how it is deployed and configured.
+Pipelock does not speak SSH. It does not parse, terminate, or scan SSH sessions, and it has no allow or deny rules for SSH connections. SSH, SFTP, `scp`, and Git over SSH run as encrypted raw TCP sessions, so Pipelock's content scanning (DLP, request and response scanning) never sees what they carry. What Pipelock can do is decline to carry them. Whether it does depends on how it is deployed and configured.
 
 ### Through the forward proxy: `forward_proxy.sni_require_tls`
 
@@ -28,9 +28,9 @@ An SSH client can be told to reach its server through an HTTP proxy, which it do
 
 1. Pipelock checks the CONNECT destination as usual (allowlist, blocklist, SSRF), then answers `200 Connection Established`.
 2. Before relaying any bytes, it reads the first bytes the client sends into the tunnel, waiting up to five seconds.
-3. It splices the tunnel only if those bytes are a TLS ClientHello carrying an SNI name that matches the CONNECT host.
+3. It splices the tunnel only if those bytes are a TLS ClientHello carrying an SNI name that matches the CONNECT host. If the CONNECT target is an IP address, the named host has to pass the same checks and resolve to that address.
 
-An SSH client opens with a plain-text version line (`SSH-2.0-...`), not a TLS record. Pipelock classifies the tunnel as `not_tls` and closes both connections. A client that waits for the server to speak first sends nothing, so it hits the five-second limit and is closed as well. That limit is part of `sni_verification`, which is on by default. In both cases the SSH server's own banner is never relayed. The client sees `200 Connection Established` followed by the connection closing, and the SSH client reports that the connection closed before the server's banner arrived. `pipelock run` logs an `sni_mismatch` event with `"category":"not_tls"` or `"category":"timeout"`. The proxy that `pipelock sandbox` starts for its bridge refuses the same tunnels but doesn't write structured audit events, so there is no `sni_mismatch` entry for a sandbox launch.
+An SSH client opens with a plain-text version line (`SSH-2.0-...`), not a TLS record. Pipelock classifies the tunnel as `not_tls` and closes both connections. A client that waits for the server to speak first sends nothing, so it hits the five-second limit and is closed as well. That limit is part of `sni_verification`, which is on by default. In both cases the SSH server's own banner is never relayed. The client sees `200 Connection Established` followed by the connection closing, and the SSH client reports that the connection closed before the server's banner arrived. `pipelock run` logs an `sni_mismatch` event with `"category":"not_tls"` or `"category":"timeout"`. The proxy that `pipelock sandbox` starts for its bridge refuses the same tunnels. It writes the `sni_mismatch` event only when `logging.output` is `file` or `both` and `logging.file` is a private file outside the workspace and the other sandbox grants. Any other logging setup leaves a sandbox launch with no `sni_mismatch` entry.
 
 The same check refuses any other protocol that does not begin with TLS, as well as TLS ClientHellos with no SNI extension (`no_extension`). It looks at how a tunnel begins. It does not decrypt the tunnel or identify the protocol inside it, so SSH carried inside a TLS session to an allowed host with a matching SNI name passes this check. It stops SSH sent directly, not SSH wrapped in TLS.
 
@@ -47,14 +47,27 @@ This protection depends on that setting:
 - `sni_require_tls: true` together with `sni_verification: false` is rejected when the config loads, whether or not `forward_proxy.enabled` is set. `pipelock sandbox` and other launchers turn the forward proxy on after loading, so the check doesn't depend on that setting.
 - With `pipelock run`, turning `sni_require_tls` on takes effect on hot reload for new CONNECT requests. A tunnel opened before the reload keeps the configuration it started with and keeps relaying, so close existing tunnels (or restart) after enabling it. Turning it off with a reload is rejected as a security downgrade, and the running configuration stays active until you restart. `pipelock sandbox` reads its config once at launch and doesn't reload it, so restart a running sandbox after changing this setting.
 
+### Through the forward proxy: `forward_proxy.connect_ports`
+
+`forward_proxy.connect_ports` refuses a CONNECT tunnel by port before Pipelock resolves, scans or dials the destination. With `connect_ports: [443]`, `CONNECT host.vendor.example:22` gets HTTP 403 with the `connect_port_not_allowed` block reason, and the SSH server never sees a connection. An empty or absent list admits every port, which is the default.
+
+```yaml
+forward_proxy:
+  enabled: true
+  connect_ports: [443]
+  sni_require_tls: true    # still needed: it refuses non-TLS on port 443
+```
+
+The port list doesn't inspect what a tunnel carries. Any protocol can run on an allowed port, so keep `sni_require_tls` on to refuse non-TLS tunnels there, and remember that a TLS tunnel to an allowed port is relayed unscanned unless TLS interception decrypts it. The check applies in audit mode too. `pipelock sandbox` and the `mcp proxy --sandbox` bridge read the list once at launch, so restart them after changing it.
+
 ### Inside `pipelock sandbox`: no direct route out
 
 By default, `pipelock sandbox` starts the command in its own network namespace and refuses to launch if it cannot create one. Inside that namespace, the only route out is a loopback bridge at `127.0.0.1:8888`. It relays each connection over a Unix socket to the Pipelock proxy running outside the sandbox, and `HTTP_PROXY` and `HTTPS_PROXY` point at it.
 
-A process in the sandbox that tries to open its own TCP connection, such as an SSH client dialing port 22 directly, has nowhere to go. Connections to non-loopback addresses fail with "Network is unreachable", and the host's loopback services are not reachable from the sandbox's separate loopback. The bridge is the only way out, and a CONNECT through it is handled by the forward proxy as described above. Pass your Pipelock config with `--config`:
+A process in the sandbox that tries to open its own TCP connection, such as an SSH client dialing port 22 directly, has nowhere to go. Connections to non-loopback addresses fail with "Network is unreachable", and the host's loopback services are not reachable from the sandbox's separate loopback. The bridge is the only way out, and a CONNECT through it is handled by the forward proxy as described above. Pass your Pipelock config with `--config` and keep its audit file outside the workspace and other filesystem grants.
 
 ```bash
-pipelock sandbox --config pipelock.yaml -- COMMAND [ARGS...]
+pipelock sandbox --config ../pipelock.yaml -- COMMAND [ARGS...]
 ```
 
 Check the launch status line. `network: ACTIVE (isolated namespace)` means the namespace is in place. An authorized best-effort launch (the `--best-effort` flag or `sandbox.best_effort: true` in the config) can fall back to running without a network namespace when namespaces are unavailable. That fallback is reported as `advisory-override`; direct egress, SSH included, can then bypass Pipelock (see [Advisory network override](../guides/sandbox.md#advisory-network-override)).
@@ -65,7 +78,7 @@ No built-in tool-policy rule matches `ssh`, `scp`, `sftp`, or SSH Git remotes. I
 
 ```yaml
 mcp_tool_policy:
-  enabled: true   # required for any rule here to be checked
+  enabled: true   # rules are not checked when this is false
   # Keep action and every other existing setting and rule as they are.
   rules:
     # ...existing rules...
@@ -103,7 +116,9 @@ If a user opens Chrome, Firefox, Safari, or Edge on the workstation and the brow
 
 Some tooling does not honour the standard proxy environment variables. Examples include `git` without `http.proxy` configured, `curl` invoked with `--noproxy`, language SDKs with their own proxy logic, and container runtimes that do not propagate proxy settings to child processes.
 
-**Integrator action.** Enumerate the tooling on the workstation, set explicit proxy configuration per tool, and audit periodically. First-party config installers exist for Claude Code (`pipelock claude setup`), Cursor (`pipelock cursor install`), VS Code (`pipelock vscode install`), JetBrains (`pipelock jetbrains install`), Cline (`pipelock cline install`), OpenCode (`pipelock opencode install`), Codex (`pipelock codex install`), and Zed (`pipelock zed install`). These installers wire known MCP config surfaces; they do not make unrelated child processes honor proxy environment variables.
+**Integrator action.** Enumerate the tooling on the workstation, set explicit proxy configuration per tool, and audit periodically. First-party config installers exist for Claude Code (`pipelock claude setup`), Cursor (`pipelock cursor install`), VS Code (`pipelock vscode install`), JetBrains (`pipelock jetbrains install`), Cline (`pipelock cline install`), OpenCode (`pipelock opencode install`), Codex (`pipelock codex install`), and Zed (`pipelock zed install`). The Claude Code and Cursor installers register tool hooks. The other installers listed here wrap configured MCP servers. Unrelated child processes can still ignore proxy environment variables.
+
+Claude Code versions before 2.1.295 can proceed with a tool call when the Pipelock hook fails. [Upgrade Claude Code and rerun setup](../guides/claude-code.md#fail-closed-defaults) to enable blocking on hook failure.
 
 ## MCP stdio servers without Pipelock wrapping
 
@@ -123,7 +138,7 @@ The installers above are not uniform in how they carry a remote (`url`-based) MC
 | OpenCode | Same sidecar mechanism as VS Code. | Same as VS Code. |
 | JetBrains | Rejected: a remote server with a `headers` block is skipped with a warning rather than wrapped, because this installer has no sidecar mechanism. | Same as VS Code. |
 | Continue | Rejected: a remote server with a nonempty `headers` block is refused before any config file is written, including a `headers` field left on an entry an older installer already wrapped. Wrap it by hand with `pipelock mcp proxy --upstream <url> --header-file <path>`. | Same as VS Code. |
-| Codex | Rejected: a remote server with HTTP auth/header settings is left un-wrapped (`codex mcp add` has no header passthrough). | The literal value is written into the `codex mcp add --env KEY=VALUE` invocation, because Codex's own storage is not a config file Pipelock rewrites — it is reached only through that CLI call. |
+| Codex | Rejected: a remote server with HTTP auth or header settings, or one the user signed in to through Codex, is left un-wrapped with a reason, so its MCP traffic isn't scanned. | Only the name is written to `config.toml`, in `env_vars`. The value must be exported where Codex starts; install refuses a literal `env` entry whose exported value doesn't match. |
 
 ## Cluster MCP clients that ignore the launcher contract
 

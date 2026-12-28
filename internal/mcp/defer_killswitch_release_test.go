@@ -21,6 +21,7 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/blockreason"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/contract"
 	contractruntime "github.com/luckyPipewrench/pipelock/internal/contract/runtime"
 	"github.com/luckyPipewrench/pipelock/internal/contract/runtime/contractruntimetest"
@@ -86,7 +87,7 @@ func assertSingleAllowResolution(t *testing.T, recs []receipt.ActionRecord) {
 }
 
 func deferKillTestController() *killswitch.Controller {
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.KillSwitch.Message = deferKillTestMessage
 	return killswitch.New(cfg)
 }
@@ -178,13 +179,94 @@ func assertTerminalJournalSequence(t *testing.T, m *deferred.Manager, deferID st
 		if err := json.Unmarshal([]byte(line), &entry); err != nil {
 			t.Fatalf("parse journal line %q: %v", line, err)
 		}
-		if entry.DeferID == deferID && entry.State != deferred.StateHeld {
+		if entry.DeferID != deferID {
+			continue
+		}
+		switch entry.State {
+		case deferred.StateResolvedAllow, deferred.StateResolvedBlock, deferred.StateResolvedStepUp:
 			terminal = append(terminal, entry.State+"/"+entry.Source)
 		}
 	}
 	if strings.Join(terminal, " ") != strings.Join(want, " ") {
 		t.Fatalf("journal terminal entries = %v, want exactly %v", terminal, want)
 	}
+}
+
+type blockedDeferredWrite struct {
+	started chan struct{}
+	closed  chan struct{}
+}
+
+func (w blockedDeferredWrite) WriteMessage([]byte) error {
+	close(w.started)
+	<-w.closed
+	return io.ErrClosedPipe
+}
+
+func TestDeferredStdioEOFInterruptsClaimedWrite(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), testwait.Deadline(5*time.Second))
+	defer cancel()
+	input, feed := io.Pipe()
+	defer func() { _ = feed.Close() }()
+	writer := blockedDeferredWrite{started: make(chan struct{}), closed: make(chan struct{})}
+	closeUpstream := sync.OnceFunc(func() { close(writer.closed) })
+	defer closeUpstream()
+	manager := newDeferKillManager(t)
+	policy := deferApprovalPolicy(config.DeferResolverProfile{})
+	policy.Rules[0].ResolutionPolicy.ResolverProfile = ""
+	emitter, _, _, _ := newReceiptTestHarness(t)
+	opts := MCPProxyOpts{
+		Scanner: testInputScanner(t), DeferManager: manager, PolicyCfg: policy, ReceiptEmitter: emitter,
+		Transport: deferred.SurfaceMCPStdio, WarnContext: ctx, closeStdioInput: closeUpstream,
+	}
+	blocked := make(chan BlockedRequest, 1)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer func() { _ = input.Close() }()
+		ForwardScannedInput(transport.NewStdioReader(input), writer, io.Discard,
+			config.ActionWarn, config.ActionBlock, blocked, nil, NewRequestTracker(), opts)
+	}()
+	if _, err := io.WriteString(feed, deferKillTestCall); err != nil {
+		t.Fatal(err)
+	}
+	testwait.ForContext(t, ctx, func() bool { return manager.HeldCount() == 1 }, "deferred stdio action")
+	hold := manager.Snapshot()[0]
+	applied := make(chan string, 1)
+	go func() {
+		decision, err := manager.ResolveApprovalResult(hold.DeferID, config.ActionAllow, deferred.SourceApproval)
+		if err != nil {
+			t.Errorf("approve held action: %v", err)
+		}
+		applied <- decision
+	}()
+	select {
+	case <-writer.started:
+	case <-ctx.Done():
+		t.Fatal("approval did not reach upstream write")
+	}
+	if err := feed.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-done:
+	case <-ctx.Done():
+		t.Fatal("stdin EOF did not interrupt the claimed write")
+	}
+	select {
+	case decision := <-applied:
+		if decision != config.ActionBlock {
+			t.Errorf("approval applied %q after the upstream write failed", decision)
+		}
+	case <-ctx.Done():
+		t.Fatal("approval callback did not finish")
+	}
+	denial, ok := <-blocked
+	if !ok || denial.ErrorCode != -32603 {
+		t.Fatalf("expected upstream write error before channel closed, got %+v", denial)
+	}
+	assertTerminalJournalSequence(t, manager, hold.DeferID,
+		deferred.StateResolvedAllow+"/"+deferred.SourceApproval, deferred.StateResolvedBlock+"/"+deferred.SourceCancel)
 }
 
 func TestDeferredStdioReleaseKillSwitchOrdering(t *testing.T) {
@@ -541,4 +623,59 @@ func TestDeferredHTTPReleaseSeesPromotionThatDeniesUpstream(t *testing.T) {
 	}
 	assertTerminalJournal(t, run.manager, held.DeferID, deferred.StateResolvedBlock, deferred.SourceUpstreamContract)
 	run.stop(t)
+}
+
+// A call that waited for approval gets the same explanation as any other when
+// the upstream then refuses the sign-in, and so does the log.
+func TestDeferredHTTPReleaseExplainsRefusedSignIn(t *testing.T) {
+	const marker = "upstream-fixture-text"
+	for _, contentType := range []string{"text/plain", "application/json"} {
+		t.Run(contentType, func(t *testing.T) {
+			upstream := newUpstreamStatusServer(t, upstreamStatusReply{
+				status: http.StatusUnauthorized, header: http.Header{"Content-Type": {contentType}}, body: []byte(`{"error":"` + marker + `"}`),
+			})
+			manager := newDeferKillManager(t)
+			emitter, _, _, _ := newReceiptTestHarness(t)
+			policyCfg := deferApprovalPolicy(config.DeferResolverProfile{})
+			policyCfg.Rules[0].ResolutionPolicy.ResolverProfile = ""
+			input, feed := io.Pipe()
+			var stdout, stderr syncBuffer
+			done := make(chan error, 1)
+			go func() {
+				done <- RunHTTPProxy(t.Context(), input, &stdout, &stderr, upstream.URL, nil, MCPProxyOpts{
+					Scanner: testInputScanner(t), PolicyCfg: policyCfg, DeferManager: manager,
+					ReceiptEmitter: emitter, KillSwitch: deferKillTestController(),
+				})
+			}()
+			if _, err := io.WriteString(feed, deferKillTestCall); err != nil {
+				t.Fatal(err)
+			}
+			testwait.For(t, 5*time.Second, func() bool { return len(manager.Snapshot()) == 1 }, "deferred HTTP hold")
+			if err := manager.Resolve(manager.Snapshot()[0].DeferID, config.ActionAllow, deferred.SourceApproval); err != nil {
+				t.Fatal(err)
+			}
+			if err := feed.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+			var reply struct {
+				ID    int `json:"id"`
+				Error struct {
+					Code    int
+					Message string
+				} `json:"error"`
+			}
+			if err := json.Unmarshal([]byte(stdout.String()), &reply); err != nil || reply.ID != 1 || reply.Error.Code != -32003 || !strings.Contains(reply.Error.Message, "--header-file") {
+				t.Errorf("client reply = %s: %v", stdout.String(), err)
+			}
+			if n := strings.Count(stderr.String(), "--header-file"); n != 1 {
+				t.Errorf("refusal logged %d times: %s", n, stderr.String())
+			}
+			if strings.Contains(stdout.String()+stderr.String(), marker) {
+				t.Errorf("upstream text reached the client or the log: %s%s", stdout.String(), stderr.String())
+			}
+		})
+	}
 }

@@ -205,6 +205,8 @@ func proxyBindAddrFor(port int) (string, error) {
 
 func liveRunProxyConfig(opts LiveRunOpts) (*config.Config, error) {
 	cfg := config.Defaults()
+	// Disable taint to preserve the published replay surface and keep the demo focused on its scenario.
+	cfg.Taint.Enabled = false
 	cfg.ForwardProxy.Enabled = true
 
 	// DNS host overrides: .test hosts -> loopback
@@ -477,7 +479,7 @@ func StartLiveRun(ctx context.Context, opts LiveRunOpts) (*LiveRun, error) {
 		Dir:                lr.evidenceDir,
 		CheckpointInterval: 1000,
 		Redact:             true,
-	}, lr.sc.ScanTextForDLP, lr.pipelockPriv)
+	}, lr.sc.ScanTextForReceiptDLP, lr.pipelockPriv)
 	if err != nil {
 		return nil, fmt.Errorf("recorder: %w", err)
 	}

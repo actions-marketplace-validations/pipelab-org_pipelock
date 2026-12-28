@@ -17,14 +17,17 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/authority"
 	"github.com/luckyPipewrench/pipelock/internal/capture"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/contract/egresswriter"
 	"github.com/luckyPipewrench/pipelock/internal/contract/proxydecision"
 	contractruntime "github.com/luckyPipewrench/pipelock/internal/contract/runtime"
 	"github.com/luckyPipewrench/pipelock/internal/deferred"
+	"github.com/luckyPipewrench/pipelock/internal/egressevidence"
 	"github.com/luckyPipewrench/pipelock/internal/envelope"
 	"github.com/luckyPipewrench/pipelock/internal/filesentry"
-	"github.com/luckyPipewrench/pipelock/internal/hitl"
 	"github.com/luckyPipewrench/pipelock/internal/killswitch"
+	"github.com/luckyPipewrench/pipelock/internal/launchcontract"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/chains"
+	"github.com/luckyPipewrench/pipelock/internal/mcp/door"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/policy"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/tools"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
@@ -133,6 +136,30 @@ func (o MCPProxyOpts) minSubjectTrust() config.DoWSubjectTrust {
 // Required: Scanner (dereferenced unconditionally in all scan paths).
 // Optional (nil-safe): all other fields - functions check before use.
 type MCPProxyOpts struct {
+	// A nil pointer disables signed egress evidence. An empty active slot
+	// instead means a configured writer is unavailable.
+	EgressEvidenceRun           *atomic.Pointer[egresswriter.Run]
+	EgressEvidenceRotate        func(context.Context, *egresswriter.Run) (*egresswriter.Run, func(), error)
+	EgressEvidenceTransport     egressevidence.Transport
+	EgressEvidenceDestRef       string
+	EgressEvidenceDestRedaction *egressevidence.DestinationRedaction
+	egress                      *mcpEgressTracker
+
+	receiptEffects mcpReceiptEffects
+	v3Session      *mcpV3Session
+	v3POST         *mcpV3POST
+	// A POST without its own registration can still need delivery guidance.
+	// Never use it for scanning, correlation or receipt settlement.
+	untrackedPOST         *MCPFrame
+	onLocalV3ReplyFailure func(error)
+	nativeAdmission       receipt.EmitOpts
+	nativeSSE             bool
+	nativeSSEPending      func() bool
+	nativeStdio           bool
+	// requestID is the proxy-minted ID of the HTTP request this copy serves. It
+	// is set only by the listener, which answers with it, so a refusal's audit
+	// record and its response headers carry the same ID. Stdio leaves it empty.
+	requestID string
 	// ListenerShutdownTimeout bounds graceful HTTP listener shutdown. Zero uses
 	// the existing five-second grace period.
 	ListenerShutdownTimeout time.Duration
@@ -140,7 +167,13 @@ type MCPProxyOpts struct {
 	denialTerminal *mcpDeferredTerminal
 	// The listener carries the finalized response denial to its HTTP adapter
 	// before delivery commits headers or adds SSE framing.
-	responseDenial func(*mcpTerminalDecision)
+	responseDenial  func(*mcpTerminalDecision)
+	responseDropped func()
+	// The HTTP listener keeps the outcome handle through its response adapter.
+	listenerOwnsResponseOutcome bool
+	bufferedCardDelivery        func(*mcpV3EffectToken)
+	// A buffered listener response cannot settle on the buffer write.
+	bufferedResponseOutcome func(status, reason string, size int64)
 	// Modern HTTP lists enforce structural contracts independently of drift trust.
 	validateToolHeaders bool
 	// Internal discovery inspects definitions without claiming client delivery.
@@ -148,6 +181,8 @@ type MCPProxyOpts struct {
 	// JSON listener scanning writes to a buffer. Defer inventory admission until
 	// the real downstream write succeeds; streaming transports commit directly.
 	toolInventoryDelivery func(commit, release func())
+	// The JSON listener admits recovery at its downstream write boundary.
+	bufferedDefinitionRecovery func(confirm func())
 	// A bridge queues held-action decisions until its inventory lock is released.
 	// A release can itself acquire a header contract; resolving under the writer
 	// hold would deadlock. Private discovery never invokes this callback.
@@ -169,6 +204,8 @@ type MCPProxyOpts struct {
 	// listener bearer credential and is the integration seam for OAuth or mTLS.
 	// Client-declared MCP metadata must never be returned as a principal.
 	ListenerPrincipalResolver ListenerPrincipalResolver
+	// ListenerDoor requires OAuth on every protected request; no other auth mode may be combined.
+	ListenerDoor *door.Verifier
 	// ListenerAllowedOrigins is an exact allowlist for browser Origin headers.
 	// An empty list rejects every request carrying Origin.
 	ListenerAllowedOrigins []string
@@ -206,7 +243,6 @@ type MCPProxyOpts struct {
 	// ReloadMu is the publisher's lock, shared with config/scanner reloads.
 	// Request snapshots hold it only while resolving the scanner and policy hash.
 	ReloadMu       *sync.RWMutex
-	Approver       *hitl.Approver
 	InputCfg       *InputScanConfig
 	InputCfgFn     func() *InputScanConfig
 	RequestBodyCfg *config.RequestBodyScanning
@@ -231,24 +267,26 @@ type MCPProxyOpts struct {
 	stdioInputScanDisabled bool
 
 	// Session and adaptive enforcement
-	Store         session.Store
-	Rec           session.Recorder // set by RunProxy after Store.GetOrCreate
-	BaselineRec   session.ToolCallBaselineRecorder
-	Baseline      session.BaselineChecker
-	BaselineFn    func() session.BaselineChecker
-	AdaptiveCfg   *config.AdaptiveEnforcement
-	AdaptiveCfgFn AdaptiveConfigFunc // hot-reload aware; used by listener proxy. Nil = use static AdaptiveCfg.
-	AirlockCfg    *config.Airlock
-	AirlockCfgFn  func() *config.Airlock
-	TaintCfg      *config.TaintConfig
-	TaintCfgFn    func() *config.TaintConfig
+	Store session.Store
+	Rec   session.Recorder // invocation state shared with a child egress proxy when configured
+	// LaunchEnvironment is Pipelock-owned child proxy and CA configuration.
+	// User environment overrides are checked independently and cannot set it.
+	LaunchEnvironment []launchcontract.Variable
+	BaselineRec       session.ToolCallBaselineRecorder
+	Baseline          session.BaselineChecker
+	BaselineFn        func() session.BaselineChecker
+	AdaptiveCfg       *config.AdaptiveEnforcement
+	AdaptiveCfgFn     AdaptiveConfigFunc // hot-reload aware; used by listener proxy. Nil = use static AdaptiveCfg.
+	AirlockCfg        *config.Airlock
+	AirlockCfgFn      func() *config.Airlock
+	TaintCfg          *config.TaintConfig
+	TaintCfgFn        func() *config.TaintConfig
 	// TaintExternalSource marks responses from this MCP transport as external
 	// content by default (HTTP/SSE and WebSocket upstreams).
 	TaintExternalSource bool
 	// TaintTrustedSource marks this MCP server's responses as operator-trusted
-	// for taint classification. Prompt-injection hits can still raise hostile
-	// taint unless prompt_injection_detection is off or warn-only; this only
-	// changes clean response-source classification.
+	// for taint classification. Independent findings such as DLP and tool
+	// poisoning can still raise hostile taint.
 	TaintTrustedSource bool
 	// TaintTrustedSourceFn returns the current MCP taint trust decision for
 	// hot-reload-aware proxy surfaces. Nil falls back to TaintTrustedSource.
@@ -272,6 +310,7 @@ type MCPProxyOpts struct {
 	// resolved by the trusted transport/runtime, never from client metadata.
 	AuthorityVerifier    authority.Verifier
 	AuthorityActor       string
+	v3DoorIdentity       *door.Identity
 	AuthorityDestination string
 
 	// Redirect handler runtime config (nil-safe).
@@ -331,8 +370,6 @@ type MCPProxyOpts struct {
 	// privacy-safe audit correlation after DoWSubjectKey has been blanked by a
 	// minimum-trust refusal. It does not participate in enforcement.
 	DoWAttribution DoWAttribution
-	// DoWSessionKey is a deprecated alias for older direct pipeline callers.
-	DoWSessionKey string
 	// DoWSubjectAgent and DoWSubjectAgentAuth are the configured fallback
 	// identity components used when no future authenticated MCP principal is
 	// available. Only bound/config-default auth contributes the agent name.
@@ -413,6 +450,15 @@ type MCPProxyOpts struct {
 	// ServerRevision is the registered identity revision of a verified local
 	// service, empty for a legacy launch. It versions the adaptive session key.
 	ServerRevision string
+	// taskSubject is set only by a verified listener principal or a local
+	// stdio invocation. Request routing identifiers never fill it.
+	taskSubject string
+	// TaskOperatorAPI indicates that an authenticated task grant route is available.
+	TaskOperatorAPI bool
+	// TaskOperatorAPIFn returns whether an authenticated task grant route is
+	// currently available for hot-reload-aware proxy surfaces. Nil falls back
+	// to TaskOperatorAPI.
+	TaskOperatorAPIFn func() bool
 	// ServerIdentityFn re-resolves the server identity for each request of a
 	// long-lived listener, so a hot reload that changes or removes the
 	// registration is seen. Its result replaces the five static identity fields
@@ -483,6 +529,9 @@ type MCPProxyOpts struct {
 	// one proxy invocation. It is wired by proxy entry points, not config.
 	DeferResolverRuntime *DeferResolverRuntime
 
+	// closeStdioInput interrupts an upstream subprocess write during EOF.
+	closeStdioInput func()
+
 	// Learn-lock contract enforcement for MCP transports. HTTP listener and
 	// stdio-to-HTTP modes gate the configured upstream URL; every transport
 	// gates tools/call messages with runtime.EvaluateMCP. ContractLoaderPtr
@@ -513,6 +562,9 @@ type MCPProxyOpts struct {
 	// die, so the in-process teardown path is otherwise reachable only
 	// from a helper subprocess; production wiring leaves it nil.
 	sessionExitForTest *sessionExitTestHooks
+	// inputDrainGraceForTest shortens the input-drain window used when
+	// receipts are off. Production wiring leaves it zero.
+	inputDrainGraceForTest time.Duration
 	// outputForwardStartedForTest signals that RunProxy has entered its
 	// server-output forwarding loop. Production wiring leaves it nil.
 	outputForwardStartedForTest func()
@@ -520,6 +572,9 @@ type MCPProxyOpts struct {
 	// Tests use it to release a child held after closing stdout; production
 	// wiring leaves it nil.
 	outputForwardDoneForTest func()
+
+	// afterWSBindForTest controls cancellation at the pre-write boundary.
+	afterWSBindForTest func()
 	// sessionExit marks Pipelock-initiated descriptor closes during a
 	// session-bound teardown. It is wired only by proxy entry points.
 	sessionExit *sessionExitState
@@ -539,6 +594,15 @@ type MCPProxyOpts struct {
 	// File sentry (stdio proxy only)
 	Lineage      filesentry.Lineage
 	OnChildReady func() // called after child process starts
+}
+
+// taskOperatorAPI reports whether an authenticated task grant route is
+// currently available for this proxy surface.
+func (o MCPProxyOpts) taskOperatorAPI() bool {
+	if o.TaskOperatorAPIFn != nil {
+		return o.TaskOperatorAPIFn()
+	}
+	return o.TaskOperatorAPI
 }
 
 // responseTarget returns the suppress-rule target for this server's MCP
@@ -697,7 +761,7 @@ func (o MCPProxyOpts) warnContext() context.Context {
 		ctx = context.Background()
 	}
 	wc := scanner.DLPWarnContextFromCtx(ctx)
-	wc.PromptInjectionMode = o.scanner().PromptInjectionMode()
+	wc.PromptInjectionMode = o.scanner().OperatorLanguageMode()
 	if hash := o.receiptPolicyHash(); hash != "" {
 		wc.PolicyHash = hash
 	}
@@ -719,13 +783,25 @@ func (o MCPProxyOpts) warnContext() context.Context {
 	return scanner.WithDLPWarnContext(ctx, wc)
 }
 
+// pinReceiptWriters keeps a transport result on the writers that admitted it.
+func (o MCPProxyOpts) pinReceiptWriters() MCPProxyOpts {
+	o.ReceiptEmitter = o.receiptEmitter()
+	o.V2ReceiptEmitter = o.v2ReceiptEmitter()
+	o.RequireReceipts = o.requireReceipts()
+	o.ReceiptEmitterFn = nil
+	o.V2ReceiptEmitterFn = nil
+	o.RequireReceiptsFn = nil
+	return o
+}
+
 // snapshotScanPolicy pins the scanner and its receipt policy to the same
-// reload revision. Copies retain the snapshot through input, response and
+// reload revision, including the configured writers. Copies retain the snapshot through input, response and
 // asynchronous receipt emission; other live resolvers keep their own semantics.
 func (o MCPProxyOpts) snapshotScanPolicy() MCPProxyOpts {
 	if o.ReloadMu != nil {
 		o.ReloadMu.RLock()
 		defer o.ReloadMu.RUnlock()
+		o = o.pinReceiptWriters()
 	}
 	o.Scanner = o.scanner()
 	o.PolicyHash = o.receiptPolicyHash()
@@ -818,6 +894,16 @@ func (o MCPProxyOpts) taintCfg() *config.TaintConfig {
 	return o.TaintCfg
 }
 
+// Remote transport writes cross a service boundary even when its responses are trusted.
+func (o MCPProxyOpts) mcpActionExternal() bool {
+	switch o.Transport {
+	case transportMCPHTTP, "mcp_http_upstream", "mcp_http_listener", "mcp_ws":
+		return true
+	default:
+		return o.mcpResponseTaintExternal()
+	}
+}
+
 func (o MCPProxyOpts) mcpResponseTaintExternal() bool {
 	trusted := o.TaintTrustedSource
 	if o.TaintTrustedSourceFn != nil {
@@ -902,6 +988,10 @@ func (o MCPProxyOpts) receiptEmitter() *receipt.Emitter {
 	return o.ReceiptEmitter
 }
 
+func (o MCPProxyOpts) legacyReceiptsRequired() bool {
+	return !o.receiptEffects.enabled && o.requireReceipts()
+}
+
 func (o MCPProxyOpts) requireReceipts() bool {
 	if o.RequireReceiptsFn != nil {
 		return o.RequireReceiptsFn()
@@ -927,15 +1017,16 @@ func (o MCPProxyOpts) emitAdmittedReceiptDecision(d MCPDecision) ([]byte, error)
 }
 
 func (o MCPProxyOpts) emitMCPReceiptDecision(d MCPDecision, admit bool) ([]byte, error) {
+	d.receiptMetrics = o.Metrics
 	d.Receipt = o.withReceiptPolicyHash(d.Receipt)
 	if o.ReceiptGroup != nil {
 		if admit && o.ReceiptGroup.Shards != nil && d.Receipt.ActionID != "" && !d.Receipt.ShardSelected {
 			d.Receipt = o.ReceiptGroup.Shards.Admit(d.Receipt)
 		}
-		if o.requireReceipts() && d.Receipt.ActionID != "" {
+		if o.legacyReceiptsRequired() && d.Receipt.ActionID != "" {
 			d.RequireReceipt = true
 		}
-		d.RequiredMode = o.requireReceipts()
+		d.RequiredMode = o.legacyReceiptsRequired()
 		return EmitMCPGroupDecision(*o.ReceiptGroup, nil, d)
 	}
 	return EmitMCPDecision(o.receiptEmitter(), o.v2ReceiptEmitter(), nil, d)
@@ -954,11 +1045,14 @@ func (o MCPProxyOpts) receiptPolicyHash() string {
 }
 
 func (o MCPProxyOpts) withReceiptPolicyHash(opts receipt.EmitOpts) receipt.EmitOpts {
+	if opts.NativeLease == nil {
+		opts = opts.InheritAdmission(o.nativeAdmission)
+	}
 	o = o.snapshotScanPolicy()
 	if opts.PolicyHash == "" {
 		opts.PolicyHash = o.receiptPolicyHash()
 	}
-	return receipt.WithPromptInjectionMode(opts, o.scanner().PromptInjectionMode())
+	return receipt.WithPromptInjectionMode(opts, o.scanner().OperatorLanguageMode())
 }
 
 func (o MCPProxyOpts) deferManager() *deferred.Manager {

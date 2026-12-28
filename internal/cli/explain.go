@@ -26,6 +26,11 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
 
+// explainNoWordingRuleNote keeps ALLOWED from reading as "checked and clean".
+const explainNoWordingRuleNote = "no wording rule read this text: built-in prompt-injection wording rules are optional and none of your own is on, so this verdict says nothing about its wording"
+
+const explainWordingTaintWarning = "Taint treats wording alone as a warning. Response delivery follows the configured scan action."
+
 // explain output view labels. For a raw URL the matching surface is URL
 // scanning; we report which component of the URL the blocking scanner
 // inspects so the operator knows whether the credential is in the host, the
@@ -49,8 +54,8 @@ const (
 
 const (
 	explainResponseScanExemptNarrowAdvice = "response_scanning.exempt_domains configured: prefer narrower knobs first - use `response_scanning.size_exempt_domains` for large-response false positives, or `dlp.patterns[].exempt_domains` for one noisy DLP pattern."
-	explainResponseScanExemptDisabled     = "With `response_scanning.enabled=false`, the full-trust streaming bypass is inactive; immutable core response findings may still be treated as trusted/warn-only for matching hosts."
-	explainResponseScanExemptBlastRadius  = "Use `response_scanning.exempt_domains` only when the whole host is trusted: responses are fully unscanned for injection, including oversized over-cap responses that stream unscanned."
+	explainResponseScanExemptDisabled     = "With `response_scanning.enabled=false`, the full-trust streaming bypass is inactive; if the config asks for the built-in wording rules, core findings may still be treated as trusted/warn-only for matching hosts."
+	explainResponseScanExemptBlastRadius  = "Use `response_scanning.exempt_domains` only when the whole host is trusted: eligible complete forward and TLS-intercepted responses, including oversized downloads, can stream unscanned. Event streams and declared SVG stay on separate paths."
 )
 
 // explainReport is the structured form of an `explain` verdict. It mirrors the
@@ -68,6 +73,7 @@ type explainReport struct {
 	Scanner       string              `json:"scanner,omitempty"`
 	Layer         string              `json:"layer,omitempty"`
 	TargetView    string              `json:"target_view,omitempty"`
+	MatchView     string              `json:"match_view,omitempty"`
 	Host          string              `json:"host,omitempty"`
 	PatternName   string              `json:"pattern_name,omitempty"`
 	Reason        string              `json:"reason,omitempty"`
@@ -77,6 +83,8 @@ type explainReport struct {
 	WarnMatches   []explainWarnMatch  `json:"warn_matches,omitempty"`
 	AgentReason   string              `json:"agent_reason,omitempty"`
 	Remediation   *explainRemediation `json:"remediation,omitempty"`
+
+	WithoutVerifiedDoorCaller bool `json:"without_verified_door_caller,omitempty"`
 }
 
 type explainWarnMatch struct {
@@ -458,6 +466,9 @@ func buildExplainReport(cmd *cobra.Command, cfg *config.Config, cfgLabel, rawURL
 	report.Score = result.Score
 	report.Host = explainHost(rawURL)
 	report.TargetView = explainTargetView(result, rawURL)
+	if result.Scanner == scanner.ScannerDLP || result.Scanner == scanner.ScannerCoreDLP {
+		report.MatchView = result.MatchView()
+	}
 	for _, w := range result.WarnMatches {
 		report.WarnMatches = append(report.WarnMatches, explainWarnMatch{
 			PatternName: w.PatternName,
@@ -465,6 +476,9 @@ func buildExplainReport(cmd *cobra.Command, cfg *config.Config, cfgLabel, rawURL
 		})
 	}
 	report.PatternName = explainPatternName(result)
+	if result.PathIDScope != "" {
+		report.Notes = append(report.Notes, "Applied path entropy exemption for "+result.PathIDScope+". Other path segments and query values still undergo their configured checks.")
+	}
 	report.Notes = append(report.Notes, explainResponseScanExemptNotes(cfg, report.Host)...)
 
 	if result.Allowed {
@@ -589,17 +603,17 @@ func explainUnevaluatedContentLayers(cfg *config.Config, host string) []string {
 		return nil
 	}
 	var layers []string
-	// An exempt host narrows what response scanning does; it does not switch it
-	// off. `response_scanning.exempt_domains` skips INJECTION scanning only and
-	// response DLP still applies (internal/config/schema.go on the field, and
-	// internal/mcp/sse_generic.go where the flag gates injection findings
-	// alone). Dropping the whole disclosure here would hide a check that can
-	// still block this request, so the exemption changes the WORDING rather
-	// than removing the entry.
+	// An exempt host changes what response scanning does; it does not switch off
+	// every response check. Eligible complete forward and TLS-intercepted
+	// responses stream unscanned, while event streams keep SSE DLP (see
+	// internal/mcp/sse_generic.go) and declared SVG stays on Browser Shield.
+	// Dropping the whole disclosure here would hide checks that can still block
+	// this request, so the exemption narrows the wording rather than removing
+	// the entry.
 	if cfg.ResponseScanning.Enabled {
 		layer := "response scanning"
 		if _, exempt := explainResponseScanExemptDomain(cfg, host); exempt {
-			layer = "response DLP (injection scanning is exempt for this host, DLP is not)"
+			layer = "separate response-path checks (event-stream DLP and declared SVG; eligible complete forward and TLS-intercepted responses from this host can stream unscanned)"
 		}
 		layers = append(layers, layer)
 	}
@@ -640,7 +654,7 @@ func explainResponseScanExemptNotes(cfg *config.Config, host string) []string {
 	}
 	notes := []string{explainResponseScanExemptNarrowAdvice + " " + explainResponseScanExemptBlastRadius}
 	if domain, exempt := explainResponseScanExemptDomain(cfg, host); exempt {
-		notes = append(notes, fmt.Sprintf("this host matches `response_scanning.exempt_domains` (%s): responses are fully unscanned for injection, including oversized over-cap responses that stream unscanned", domain))
+		notes = append(notes, fmt.Sprintf("this host matches `response_scanning.exempt_domains` (%s)", domain))
 	}
 	return notes
 }
@@ -684,9 +698,16 @@ func buildExplainSurfaceReport(cmd *cobra.Command, cfg *config.Config, cfgLabel,
 	}
 	defer sc.Close()
 	pc := policy.New(cfg.MCPToolPolicy)
+	if notes := pc.CallerSelectorNotes(""); len(notes) > 0 {
+		report.WithoutVerifiedDoorCaller = true
+		report.Notes = append(report.Notes, notes...)
+	}
 	// Explain answers what an agent hook on this host would decide, so it
 	// resolves paths here the same way the hooks do.
 	pc.EnableLocalPathIdentity()
+	if cfg.PromptInjectionMode() == config.ActionAllow {
+		report.Notes = append(report.Notes, explainNoWordingRuleNote)
+	}
 	decision := decide.Decide(cmd.Context(), cfg, sc, pc, action)
 
 	report.Allowed = decision.Outcome == decide.Allow
@@ -797,19 +818,26 @@ func explainTargetView(result scanner.Result, rawURL string) string {
 
 func explainTargetViewFromSpans(spans []scanner.MatchSpan) string {
 	for _, span := range spans {
-		label := span.ViewLabel
-		switch {
-		case strings.Contains(label, "query"):
-			return explainViewURLQuery
-		case strings.Contains(label, "subdomain"):
-			return explainViewHost
-		case strings.Contains(label, "path"):
-			return explainViewPath
-		case strings.Contains(label, "url"):
-			return explainViewURL
+		if view := explainTargetViewFromMatch(span.ViewLabel); view != "" {
+			return view
 		}
 	}
 	return ""
+}
+
+func explainTargetViewFromMatch(label string) string {
+	switch {
+	case strings.Contains(label, "query"):
+		return explainViewURLQuery
+	case strings.Contains(label, "subdomain"):
+		return explainViewHost
+	case strings.Contains(label, "path"):
+		return explainViewPath
+	case strings.Contains(label, "url"):
+		return explainViewURL
+	default:
+		return ""
+	}
 }
 
 func explainURLComponentView(rawURL string) string {
@@ -925,8 +953,12 @@ func printExplainReport(w io.Writer, report explainReport, opts explainPrintOpti
 	}
 	_, _ = fmt.Fprintln(w)
 
+	verdictLabel := "Verdict"
+	if report.WithoutVerifiedDoorCaller {
+		verdictLabel = "Verdict without a verified door caller"
+	}
 	if report.Allowed {
-		_, _ = fmt.Fprintln(w, "Verdict: ALLOWED")
+		_, _ = fmt.Fprintf(w, "%s: ALLOWED\n", verdictLabel)
 		_, _ = fmt.Fprintf(w, "Score:   %.2f\n", report.Score)
 		for _, note := range report.Notes {
 			printExplainField(w, "note", note, false, opts)
@@ -934,11 +966,14 @@ func printExplainReport(w io.Writer, report explainReport, opts explainPrintOpti
 		return
 	}
 
-	_, _ = fmt.Fprintln(w, "Verdict: BLOCKED")
+	_, _ = fmt.Fprintf(w, "%s: BLOCKED\n", verdictLabel)
 	printExplainField(w, "Scanner", report.Scanner, false, opts)
 	printExplainField(w, "Layer", report.Layer, false, opts)
 	if report.TargetView != "" {
 		printExplainField(w, "Target", report.TargetView, true, opts)
+	}
+	if report.MatchView != "" {
+		printExplainField(w, "Match view", report.MatchView, false, opts)
 	}
 	if report.PatternName != "" {
 		printExplainField(w, "Pattern", report.PatternName, false, opts)

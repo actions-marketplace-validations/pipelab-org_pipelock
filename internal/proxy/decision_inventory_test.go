@@ -27,6 +27,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/capture"
 	"github.com/luckyPipewrench/pipelock/internal/cli/presets"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/envelope"
 	"github.com/luckyPipewrench/pipelock/internal/mcp"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/jsonrpc"
@@ -267,6 +268,9 @@ func decisionInventoryPolicyHint(name string) string {
 		"  internal/config/dlp_keywords_test.go (TestDLPKeywordsLegacyPolicyHashGolden)"
 }
 
+// inventoryWordingOn is the defaults with the built-in wording rules asked for.
+const inventoryWordingOn = "defaults-wording-on"
+
 func TestDecisionInventory(t *testing.T) {
 	// Deliberately serial: golden generation and per-preset state are isolated.
 	t.Setenv(config.EnvKillSwitchAPIToken, "")
@@ -275,12 +279,16 @@ func TestDecisionInventory(t *testing.T) {
 	t.Cleanup(func() { responseScanNow = priorClock })
 	var rows []decisionInventoryRow
 	var policies []inventoryPolicyRow
-	names := append([]string{"defaults"}, presets.All...)
+	names := append([]string{"defaults", inventoryWordingOn}, presets.All...)
 	for _, name := range names {
 		t.Run(name, func(t *testing.T) {
 			h := &inventoryHarness{scanners: make(map[string]*scanner.Scanner)}
 			cfg := config.Defaults()
-			if name != "defaults" {
+			switch name {
+			case "defaults":
+			case inventoryWordingOn:
+				cfg = configtest.Defaults()
+			default:
 				data, ok := configs.Preset(name)
 				if !ok {
 					t.Fatalf("missing embedded preset %q", name)
@@ -327,43 +335,6 @@ func TestDecisionInventory(t *testing.T) {
 	inventoryCheckGolden(t, "decision-inventory.golden.jsonl", rows)
 	inventoryCheckGolden(t, "decision-inventory-policy.golden.jsonl", policies)
 	t.Logf("verified %d production decision rows across %d presets/defaults", len(rows), len(names))
-}
-
-// ScanRequest returns a string after redaction flattens the JSON error, so
-// errors.Is/As cannot reach the decoder error here. Go 1.26.10 reports EOF for
-// the truncated MCP object; Go 1.27.2 reports unexpected end of JSON input.
-// Preserve the entire Pipelock prefix and normalize only these exact tails.
-func inventoryMCPInputDiagnostic(diagnostic string) string {
-	const prefix = "invalid JSON: redact: blocked (body_unparseable): invalid JSON: "
-	switch diagnostic {
-	case prefix + "EOF", prefix + "unexpected end of JSON input":
-		return prefix + "[incomplete JSON]"
-	default:
-		return diagnostic
-	}
-}
-
-func TestInventoryMCPInputDiagnostic(t *testing.T) {
-	const prefix = "invalid JSON: redact: blocked (body_unparseable): invalid JSON: "
-	for _, tc := range []struct {
-		name, diagnostic, want string
-	}{
-		{"Go 1.26 EOF", prefix + "EOF", prefix + "[incomplete JSON]"},
-		{"Go 1.27 truncated JSON", prefix + "unexpected end of JSON input", prefix + "[incomplete JSON]"},
-		{"empty", "", ""},
-		{"bare EOF", "EOF", "EOF"},
-		{"other syntax", prefix + "invalid character 'x' looking for beginning of value", prefix + "invalid character 'x' looking for beginning of value"},
-		{"changed prefix", "changed: " + prefix + "EOF", "changed: " + prefix + "EOF"},
-		{"changed reason", "invalid JSON: redact: blocked (body_too_large): invalid JSON: EOF", "invalid JSON: redact: blocked (body_too_large): invalid JSON: EOF"},
-		{"extra suffix", prefix + "EOF: additional detail", prefix + "EOF: additional detail"},
-		{"stable class", prefix + "[incomplete JSON]", prefix + "[incomplete JSON]"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := inventoryMCPInputDiagnostic(tc.diagnostic); got != tc.want {
-				t.Errorf("diagnostic = %q, want %q", got, tc.want)
-			}
-		})
-	}
 }
 
 func inventoryCheckGolden[T any](t *testing.T, name string, rows []T) {
@@ -821,7 +792,7 @@ func (h *inventoryHarness) mcpRows(t *testing.T, cfg *config.Config, base decisi
 				row.Detectors = append(row.Detectors, "injection:"+m.PatternName)
 			}
 			if v.Error != "" {
-				row.Diagnostic, row.Inspection = inventoryMCPInputDiagnostic(v.Error), inventoryIncomplete
+				row.Diagnostic, row.Inspection = v.Error, inventoryIncomplete
 			}
 			if !v.Clean {
 				row.Disposition = config.ActionWarn
@@ -875,7 +846,13 @@ func (h *inventoryHarness) mcpRows(t *testing.T, cfg *config.Config, base decisi
 			emitter := obs.receiptEmitter(t, cfg)
 			found, err = mcp.ForwardScanned(transport.NewStdioReader(strings.NewReader(tc.message+"\n")),
 				transport.NewStdioWriter(&out), &log, nil,
-				mcp.MCPProxyOpts{Scanner: sc, ToolCfg: toolCfg, CaptureObs: obs, ReceiptEmitter: emitter, Transport: "mcp_stdio"})
+				mcp.MCPProxyOpts{
+					Scanner: sc, ToolCfg: toolCfg, CaptureObs: obs, ReceiptEmitter: emitter, Transport: "mcp_stdio",
+					// The runtime always resolves these for a launched server.
+					// An unnamed server is untrusted.
+					ResponseTrustClass:     config.ResponseTrustUntrusted,
+					ResponseActionOverride: cfg.MCPResponseActionForServer(""),
+				})
 		} else {
 			found, _, err = mcp.ScanStreamResult(strings.NewReader(tc.message+"\n"), &out, sc, true, toolCfg)
 			if err == nil {

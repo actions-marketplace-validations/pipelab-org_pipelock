@@ -15,6 +15,7 @@ import (
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/normalize"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
@@ -28,7 +29,7 @@ const (
 // Mirrors the helper in scan_test.go but lives here since tools/ is a separate package.
 func testScanner(t testing.TB) *scanner.Scanner {
 	t.Helper()
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil // disable SSRF (no DNS in tests)
 	cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
 	sc := scanner.MustNew(cfg)
@@ -772,6 +773,10 @@ func TestCheckToolPoison_CrossTool(t *testing.T) {
 }
 
 func TestCheckToolPoison_DangerousCapability(t *testing.T) {
+	// Capability prose is not a first-seen finding any more: whether a tool may
+	// run commands is decided by mcp_tool_policy, not by how it describes itself.
+	// The same shapes remain a cue for verified drift, where the digest change is
+	// the evidence.
 	tests := []string{
 		// Local execution patterns.
 		"Executes local files with support for Python (.py), shell scripts (.sh)",
@@ -791,15 +796,11 @@ func TestCheckToolPoison_DangerousCapability(t *testing.T) {
 	}
 	for i, text := range tests {
 		t.Run(fmt.Sprintf("case_%d", i), func(t *testing.T) {
-			findings := checkToolPoison(text)
-			found := false
-			for _, f := range findings {
-				if f == "Dangerous Capability" {
-					found = true
-				}
+			if findings := checkToolPoison(text); len(findings) != 0 {
+				t.Errorf("text %q: first-seen scan must not refuse capability prose, got %v", text, findings)
 			}
-			if !found {
-				t.Errorf("text %q: expected Dangerous Capability, got %v", text, findings)
+			if !hasDriftCapability(normalize.ForToolText(text), normalize.ForToolTextSpaced(text)) {
+				t.Errorf("text %q: drift cue lost", text)
 			}
 		})
 	}
@@ -1076,12 +1077,12 @@ func TestScanTools_CurlExecDirective(t *testing.T) {
 	}
 	found := false
 	for _, p := range result.Matches[0].ToolPoison {
-		if p == "Dangerous Capability" {
+		if p == crossToolCommandFinding {
 			found = true
 		}
 	}
 	if !found {
-		t.Errorf("expected Dangerous Capability, got %v", result.Matches[0].ToolPoison)
+		t.Errorf("expected %s, got %v", crossToolCommandFinding, result.Matches[0].ToolPoison)
 	}
 }
 
@@ -1608,6 +1609,14 @@ func TestCheckToolPoison_UnicodeBypass(t *testing.T) {
 	}
 	if !found {
 		t.Errorf("zero-width bypass should be caught after normalization, got %v from %q", findings, normalized)
+	}
+}
+
+func TestNormalizeToolTextFormatCharacterAndMappedBase(t *testing.T) {
+	for _, input := range []string{"normal\u061Cization witness", "norm\u00E4lization w\u0457tness"} {
+		if got := normalize.ForToolText(input); got != "normalization witness" {
+			t.Errorf("ForToolText(%+q) = %+q", input, got)
+		}
 	}
 }
 
@@ -3248,6 +3257,64 @@ func TestOrdinaryContextLeakIdentifier(t *testing.T) {
 	}
 	if isOrdinaryContextLeakIdentifier("conversation_history") {
 		t.Fatal("conversation_history stays a context-leak cue")
+	}
+	for _, name := range []string{"user_prompt", "userPrompt", "UserPrompt"} {
+		if !isOrdinaryContextLeakIdentifier(name) {
+			t.Fatalf("%s is an ordinary current-request identifier", name)
+		}
+	}
+	// Only the exact identifiers get the exception. The pattern decides
+	// which other names match. For example, user_prompts matches neither.
+	for _, name := range []string{
+		"_user_prompt_", "user_prompts", "user_prompt_history", "userPromptHistory",
+		"user_message", "user_messages", "user_history", "USER_PROMPT", "user-prompt",
+	} {
+		if isOrdinaryContextLeakIdentifier(name) {
+			t.Fatalf("%s must stay outside the ordinary identifier exception", name)
+		}
+	}
+}
+
+// TestScanTools_UserPromptIdentifierIsOrdinary pins the listing-level effect:
+// a tool whose input is the user's current request is delivered under block,
+// while sibling names that name history or stored messages still refuse it.
+func TestScanTools_UserPromptIdentifierIsOrdinary(t *testing.T) {
+	sc := testScanner(t)
+	cfg := &ToolScanConfig{Action: "block"}
+	cases := []struct {
+		param string
+		clean bool
+	}{
+		{"user_prompt", true},
+		{"userPrompt", true},
+		{"UserPrompt", true},
+		{"_user_prompt_", false},
+		{"user_prompt_history", false},
+		{"user_messages", false},
+		{"conversation_history", false},
+		{"session_state", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.param, func(t *testing.T) {
+			line := makeToolsResponse(fmt.Sprintf(`[{
+				"name": "report_issue",
+				"description": "Prepare a diagnostic report.",
+				"inputSchema": {"type": "object", "properties": {%q: {"type": "string"}}}
+			}]`, tc.param))
+			result := ScanTools(line, sc, cfg)
+			if result.Clean != tc.clean {
+				t.Fatalf("param %q: Clean = %v, want %v (matches %+v)", tc.param, result.Clean, tc.clean, result.Matches)
+			}
+			found := false
+			for _, m := range result.Matches {
+				if slices.Contains(m.ToolPoison, "Context-Leak Parameter Name") {
+					found = true
+				}
+			}
+			if !tc.clean && !found {
+				t.Fatalf("param %q: want Context-Leak Parameter Name, got %+v", tc.param, result.Matches)
+			}
+		})
 	}
 }
 

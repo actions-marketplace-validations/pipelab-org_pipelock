@@ -305,6 +305,7 @@ func (p *gitProof) read(words []gitWord, inGit, noShell bool) {
 	// the shell expands, such as $X, may run Git with any subcommand, so the
 	// proof cannot vouch for the command's options.
 	executable := !inGit
+	readings := make(gitWordReadings)
 	word := func(w gitWord) {
 		if executable && (w.literal || !shellAssignment.MatchString(w.text)) {
 			executable = false
@@ -319,7 +320,7 @@ func (p *gitProof) read(words []gitWord, inGit, noShell bool) {
 			case !w.literal && strings.HasPrefix(w.text, "#"):
 				// The shell reads the rest of this command as a comment.
 				state = done
-			case !w.literal && name != "git" && viewsReadGit(w.text):
+			case !w.literal && name != "git" && readings.readGit(w.text):
 				// A rule view reads this word as Git, but its spelling is not
 				// git, so the proof cannot say which Git command a later word
 				// belongs to.
@@ -421,12 +422,33 @@ func (p *gitProof) read(words []gitWord, inGit, noShell bool) {
 	}
 }
 
+// gitWordReadings lasts for one argument list. Only the four normalized
+// readings of an exact word are independent of its position. The caller
+// still processes every occurrence through the command state machine.
+type gitWordReadings map[string]bool
+
+const maxGitWordReadings = 128
+
+func (r gitWordReadings) readGit(word string) bool {
+	if git, ok := r[word]; ok {
+		return git
+	}
+	git := viewsReadGit(word)
+	// Keep only short words. A partial reading returns true and stays
+	// conservative on reuse. Overflow falls back to independent readings.
+	if len(r) < maxGitWordReadings && len(word) <= 64 {
+		r[word] = git
+	}
+	return git
+}
+
 // viewsReadGit reports whether any rule view reads word as the git
 // executable, under the same normalizations the views use (argViewNorms).
 func viewsReadGit(word string) bool {
 	for _, n := range argViewNorms {
-		tokens, _ := n.tokens([]string{word})
-		if slices.ContainsFunc(tokens, func(t string) bool { return commandName(t) == "git" }) {
+		tokens, partial := n.tokens([]string{word})
+		// A partial reading cannot show the word is not git.
+		if partial || slices.ContainsFunc(tokens, func(t string) bool { return commandName(t) == "git" }) {
 			return true
 		}
 	}

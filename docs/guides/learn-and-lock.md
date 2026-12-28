@@ -2,7 +2,7 @@
 
 Pipelock can watch an agent's real traffic, compile a behavioral envelope from what it observed, replay that envelope in shadow against captured traffic, and record operator-ratified signed contracts in a content-addressed active manifest. The contract binds the agent to what it actually did; lifecycle and shadow receipts emitted by the workflow are independently verifiable.
 
-> **v2.4 status:** v2.4 ships the full learn-and-lock arc: policy compiler, candidate signing, shadow replay, ratification, signed active-manifest workflow, **and live proxy enforcement of promoted contracts on every URL-bearing transport plus the MCP tool-call surface** (forward absolute-URI and CONNECT, reverse and redirect-refresh chains, intercept, `/fetch`, WebSocket handshake, MCP HTTP listener and stdio-to-HTTP bridge, MCP stdio subprocess wrap, and the `mcp_tool_call` rule kind via `runtime.EvaluateMCP`). Scanner block always wins over contract allow on every gated transport. See ["Live enforcement"](#live-enforcement) below for the transport matrix, scanner-floor invariant, mode gating, and kill-switch override.
+> **v2.4 status:** v2.4 ships the full learn-and-lock arc: policy compiler, candidate signing, shadow replay, ratification, signed active-manifest workflow, **and live proxy enforcement of promoted contracts on every URL-bearing transport plus the MCP tool-call surface** (forward absolute-URI and CONNECT, reverse and redirect-refresh chains, intercept, `/fetch`, WebSocket handshake, MCP HTTP listener and stdio-to-HTTP bridge, MCP stdio subprocess wrap, and the `mcp_tool_call` rule kind via `runtime.EvaluateMCP`). Scanner block always wins over contract allow on every gated transport. See ["Live enforcement"](#live-enforcement) below for the transport matrix, scanner-floor invariant, mode gating, and kill switch override.
 
 This is the v2.4 headline feature. It is **opt-in** and **default-off**. A new agent runs without a contract until you choose to compile, ratify, and promote one for it.
 
@@ -80,7 +80,11 @@ pipelock learn promote \
 
 Run `pipelock learn promote --help` for the full flag list and the rollback / authorisation flow.
 
-Promotion is a two-phase commit. The CLI emits a signed `contract_promote_intent` receipt, swaps the active manifest atomically (compare-and-swap on `prior_manifest_hash`, monotonic generation counter), validates the new manifest, and emits a signed `contract_promote_committed` receipt. Failure at any point keeps the previous manifest active.
+The CLI validates the candidate and syncs signed `contract_promote_intent` and `contract_promote_committed` receipts before publishing the active manifest. Publication uses a compare-and-swap on `prior_manifest_hash` and a monotonic generation counter. An accepted validation receipt can survive an interruption before publication. Check the active manifest to see which generation took effect.
+
+Provision the contract store before running `learn promote` or `learn rollback`. If you set `--receipt-out`, use an existing parent directory. Your deployment must make these directory entries durable before activation if the CLI lacks permission to sync their ancestors.
+
+If an interrupted write leaves an incomplete final record in `activation-receipts.jsonl`, preserve that file and retry the operation with `--receipt-out` pointing to a new file. Keep both logs with the activation history. The interrupted operation stops before publishing its new manifest.
 
 ## Storage layout
 
@@ -187,7 +191,7 @@ The v2.4 receipt schema defines an `EvidenceReceipt v2` envelope for contract-aw
 
 v2 envelopes are distinguished from legacy v1 by the top-level `record_type` field. v1 verifiers reject v2 with `unsupported version 2 (expected 1)`; the existing audit pipeline keeps working unchanged for non-contract-aware deployments.
 
-External verification for individual EvidenceReceipt v2 envelopes and v2 receipt chains is supported by the standalone Go `pipelock-verifier` today. Use `pipelock-verifier receipt --key <receipt-signing.pub> ...` for a single envelope, or `pipelock-verifier chain --key <receipt-signing.pub> ...` / `pipelock-verifier evidence ...` for a recorder JSONL chain. Without `--key`, v2 chain verification reports self-consistency only; provenance requires a pinned public key. `pipelock-verify-python` verifies individual v2 envelopes; v2 chain verification is not part of the Python verifier. See [`docs/guides/receipt-verification.md`](receipt-verification.md) for the full `pipelock-verifier` recipe covering v2 envelopes and chains.
+External verification for individual EvidenceReceipt v2 envelopes and v2 receipt chains is supported by the standalone Go `pipelock-verifier` today. Use `pipelock-verifier receipt --key <receipt-signing.pub> ...` for a single envelope, or `pipelock-verifier chain --key <receipt-signing.pub> ...` / `pipelock-verifier evidence ...` for a recorder JSONL chain. Without `--key`, v2 chain verification reports self-consistency only; provenance requires a pinned public key. `pipelock-verify` (from `pipelab-org/pipelock-verify-python`) verifies individual v2 envelopes and wrapped v2 receipt chains in flight-recorder files, without `--whole-recorder` end proof or group verification. See [`docs/guides/receipt-verification.md`](receipt-verification.md) for the full `pipelock-verifier` recipe covering v2 envelopes and chains.
 
 ## Signing keys
 
@@ -264,6 +268,11 @@ Two ergonomic notes the help text alone does not surface:
 - **`learn promote` reads from the contract store's `history/` directory.** `learn ratify` writes the ratified contract YAML to `--out`, but does not stage it inside the store. Before invoking `learn promote --contract <hash>`, copy the ratified file to `<contract-store>/history/sha256-<hash>.yaml`. A future v2.4.x ergonomic improvement will auto-stage it.
 - **Promote requires the activation key in the keystore AND the receipt-signing key in the roster.** `--activation-key <key-id>` looks up the key by ID in `--keystore`, signs the manifest, and signs the lifecycle receipts under the keystore's receipt-signing agent (`--receipt-key-agent`, defaults to `receipt-signing`). The runtime then verifies those receipts against the roster. If the receipt-signing key is not named in the roster, the receipts the operator just produced will not validate on load.
 
+Promote and rollback sync both lifecycle receipts before replacing the active
+manifest. After an interrupted command, use the active manifest to check which
+generation took effect. An accepted validation receipt can survive a crash
+before the manifest is published.
+
 ### Promoting in a Kubernetes deployment
 
 Pipelock's published image is `FROM scratch`: no shell, no `tar`, no `cp`, no `ls`. `kubectl exec`, `kubectl cp`, and `kubectl debug --target=<pipelock-container>` therefore cannot ship the active manifest into the pipelock pod's `pipelock-active-manifest` PVC directly. The operator pattern is a short-lived shuttle pod that mounts the same PVC:
@@ -302,8 +311,8 @@ Once an active manifest is promoted, the runtime gates every URL-bearing transpo
 
 **Decision sequence (every gated path):**
 
-1. **Kill switch.** Any active kill-switch source (config, API, Conductor remote kill, Conductor stale bundle, uncertain Conductor apply, SIGUSR1, or sentinel file) blocks the request before any other check.
-2. **Scanner verdict.** DLP / SSRF / injection / blocklist run as today. A scanner block returns 403 with the existing `X-Pipelock-Block-Reason` and skips contract evaluation. **Scanner block always wins over contract allow.**
+1. **Kill switch.** Any active kill switch source (config, API, Conductor remote kill, Conductor stale bundle, uncertain Conductor apply, SIGUSR1, or sentinel file) blocks the request before any other check.
+2. **Scanner verdict.** DLP, SSRF, and blocklist checks apply where the transport supports them. Wording checks require an active rule. **A scanner block still applies when the contract allows the request.**
 3. **No active contract.** If no manifest is active for the agent, the scanner verdict passes through unchanged.
 4. **Contract verdict.** With an active manifest, the runtime evaluates the request against the matching rule kind (`http_destination` for URL transports; `mcp_tool_call` for MCP). An allow rule passes the request; an unmatched destination is **default-deny**.
 5. **Mode gate.** Live mode emits the contract block. Shadow mode allows the request and emits a `would_have_blocked` shadow-delta record. Capture mode is silent (no block, no shadow record); capture is for the observation phase only.
@@ -325,7 +334,12 @@ Once an active manifest is promoted, the runtime gates every URL-bearing transpo
 
 **MCP upstream URL under an active contract:**
 
-The upstream rows above accept a local or private upstream without any extra setting only while no contract is active. Once a manifest is active for the agent, the configured upstream URL goes through the same scanner check as any other destination, and a scanner block wins over the contract. A scanner-blocked loopback or private upstream such as `http://127.0.0.1/mcp` is refused with block reason `parse_error` and the log line `contract upstream denied` in every contract mode, until `ssrf.ip_allowlist` covers its address (for example `127.0.0.0/8`) or, for an upstream given by hostname, `trusted_domains` names that host (an IP literal never matches `trusted_domains`). Cloud metadata addresses stay blocked either way.
+With an active manifest, the scanner checks the configured MCP upstream URL in every contract mode. A scanner refusal takes precedence over the contract.
+
+- If strict mode refuses the host, the proxy reports `domain_not_allowed`. Check the host against `api_allowlist`. Older proxies reported `parse_error` here.
+- If the host passes that check but the private-address check refuses it, the reason remains `parse_error`. Check `ssrf.ip_allowlist` for the address or `trusted_domains` for a hostname. An IP literal never matches `trusted_domains`.
+
+Without an active contract, configured local and private MCP upstreams need no extra setting. Cloud metadata addresses stay blocked in either case.
 
 If the scanner allows the URL, for example because `ssrf.ip_allowlist` covers a private upstream, contract-only denials apply only in live mode. Shadow and capture mode keep the scanner verdict, so that upstream passes there.
 
@@ -341,7 +355,7 @@ Every contract decision (allow OR block) emits an EvidenceReceipt v2 envelope wi
 
 **Active-manifest reload:**
 
-Pipelock watches the active-manifest store directory (fsnotify, 100ms debounce, with a 2 second cap under sustained writes) for every process that enforces a contract, so a manifest promoted while `pipelock run` or `pipelock mcp proxy` is running applies live without a restart. The watcher swaps the loader's active set in place; every gated transport reads the current set on each decision. When a `pipelock run` config reload builds a new contract loader, its watcher replaces the previous loader's watcher and the old one is stopped. The watcher reads the store once when it arms, so a promotion committed between loader construction and watcher start isn't missed. Loading is fail-closed on startup (an unreadable manifest stops the process rather than running with no contract). After startup a rejected or unreadable promotion (bad signature, generation downgrade, wrong environment, corrupt or unreadable `active.json`) is logged and the loader keeps the last accepted manifest, so enforcement never falls back to no contract. A watcher that can't start, or that stops later because the store directory was removed, is logged and the loader keeps serving its last accepted manifest. A missed promote (crash between `promote-intent` and `promote-committed`) is recovered on the next reload of a loader that already holds a manifest, by walking the accepted-history chain. A fresh start reads and validates `active.json` directly and doesn't run that walk. Changing `learn_lock` settings is still restart-only.
+Pipelock watches the active-manifest store directory (fsnotify, 100ms debounce, with a 2 second cap under sustained writes) for every process that enforces a contract, so a manifest promoted while `pipelock run` or `pipelock mcp proxy` is running applies live without a restart. The watcher swaps the loader's active set in place; every gated transport reads the current set on each decision. When a `pipelock run` config reload builds a new contract loader, its watcher replaces the previous loader's watcher and the old one is stopped. The watcher reads the store once when it arms, so a promotion committed between loader construction and watcher start isn't missed. Loading is fail-closed on startup (an unreadable manifest stops the process rather than running with no contract). After startup a rejected or unreadable promotion (bad signature, generation downgrade, wrong environment, corrupt or unreadable `active.json`) is logged and the loader keeps the last accepted manifest, so enforcement never falls back to no contract. A watcher that can't start, or that stops later because the store directory was removed, is logged and the loader keeps serving its last accepted manifest. A loader that missed a published generation walks the accepted-history chain on its next reload. A fresh start reads and validates `active.json` directly and doesn't run that walk. Changing `learn_lock` settings is still restart-only.
 
 ## Anti-patterns
 
@@ -355,4 +369,4 @@ Pipelock watches the active-manifest store directory (fsnotify, 100ms debounce, 
 - [`docs/configuration.md`](../configuration.md#learn-and-lock) — `learn` configuration reference.
 - [`docs/guides/receipt-transports.md`](receipt-transports.md) — verifying receipts externally.
 - [`docs/guides/federation.md`](federation.md) — cross-org envelope verification (independent of contracts).
-- [`pipelock-verify-python`](https://github.com/luckyPipewrench/pipelock-verify-python) — external Python verifier; verifies individual EvidenceReceipt v2 envelopes.
+- [`pipelock-verify-python`](https://github.com/pipelab-org/pipelock-verify-python) — external Python verifier; verifies ActionReceipt v1 and EvidenceReceipt v2 chains, individual v1 and v2 envelopes, and Receipt v3-core evidence without receipt groups or end proof.

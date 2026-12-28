@@ -23,10 +23,12 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/capture"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/emit"
 	"github.com/luckyPipewrench/pipelock/internal/killswitch"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
+	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
 
 type captureMetadataObserver struct {
@@ -236,7 +238,7 @@ func requireCaptureMetadata(t *testing.T, got capture.CaptureSummary, surface, s
 
 func waitCaptureRecord(t *testing.T, obs *captureMetadataObserver, surface, subsurface string) capture.CaptureSummary {
 	t.Helper()
-	deadline := time.After(2 * time.Second)
+	deadline := time.After(testwait.Deadline(2 * time.Second))
 	for {
 		select {
 		case got := <-obs.ch:
@@ -251,7 +253,7 @@ func waitCaptureRecord(t *testing.T, obs *captureMetadataObserver, surface, subs
 
 func waitReverseDLPRecord(t *testing.T, obs *reverseDLPRecordObserver, subsurface string) capture.DLPVerdictRecord {
 	t.Helper()
-	deadline := time.After(2 * time.Second)
+	deadline := time.After(testwait.Deadline(2 * time.Second))
 	for {
 		select {
 		case got := <-obs.ch:
@@ -266,7 +268,7 @@ func waitReverseDLPRecord(t *testing.T, obs *reverseDLPRecordObserver, subsurfac
 
 func waitReverseResponseRecord(t *testing.T, obs *reverseDLPRecordObserver, subsurface string) capture.ResponseVerdictRecord {
 	t.Helper()
-	deadline := time.After(2 * time.Second)
+	deadline := time.After(testwait.Deadline(2 * time.Second))
 	for {
 		select {
 		case got := <-obs.responseCh:
@@ -339,7 +341,7 @@ func newCaptureMetadataReverseProxy(
 }
 
 func captureMetadataConfig() *config.Config {
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
 	cfg.APIAllowlist = nil

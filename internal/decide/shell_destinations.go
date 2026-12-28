@@ -11,6 +11,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/destination"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
 
@@ -527,10 +528,15 @@ var scriptRunners = map[string]bool{
 }
 
 func shellDestinationURLs(command string) (urls []string, over bool) {
-	return shellDestinationURLsAt(command, nil, make(map[string]struct{}), 0)
+	var built expansionHosts
+	urls, over = shellDestinationURLsAt(command, nil, make(map[string]struct{}), &built, 0)
+	if over {
+		return nil, true
+	}
+	return append(urls, built.urls...), false
 }
 
-func shellDestinationURLsAt(command string, urls []string, seen map[string]struct{}, depth int) ([]string, bool) {
+func shellDestinationURLsAt(command string, urls []string, seen map[string]struct{}, built *expansionHosts, depth int) ([]string, bool) {
 	var over bool
 	words, ok := splitShellWords(command)
 	if !ok {
@@ -541,7 +547,7 @@ func shellDestinationURLsAt(command string, urls []string, seen map[string]struc
 		// Quote characters and backslashes are removed for a second look,
 		// so 169.254.'169'.254 still reads as the address the shell joins.
 		texts := []string{command, rawQuoteStripper.Replace(command)}
-		urls, over = appendSchemeURLs(urls, seen, texts)
+		urls, over = appendSchemeURLs(urls, seen, built, texts)
 		if over {
 			return nil, true
 		}
@@ -552,9 +558,9 @@ func shellDestinationURLsAt(command string, urls []string, seen map[string]struc
 		}
 		// The substitution reader follows here-documents and comments the
 		// word splitter does not, so a quote inside one does not hide them.
-		return reparseScripts(commandSubstitutions(command), urls, seen, depth)
+		return reparseScripts(commandSubstitutions(command), urls, seen, built, depth)
 	}
-	urls, over = appendSchemeURLs(urls, seen, words)
+	urls, over = appendSchemeURLs(urls, seen, built, words)
 	if over {
 		return nil, true
 	}
@@ -569,18 +575,18 @@ func shellDestinationURLsAt(command string, urls []string, seen map[string]struc
 	// Command substitutions run their body even inside double quotes
 	// ("$(curl ...)") or as an assignment value, where the body is part of
 	// one word. Backticks are never split from their first word at all.
-	return reparseScripts(append(nestedScripts(words), commandSubstitutions(command)...), urls, seen, depth)
+	return reparseScripts(append(nestedScripts(words), commandSubstitutions(command)...), urls, seen, built, depth)
 }
 
 // reparseScripts scans each nested script one level down. Past the depth
 // limit it denies rather than stops looking.
-func reparseScripts(scripts, urls []string, seen map[string]struct{}, depth int) ([]string, bool) {
+func reparseScripts(scripts, urls []string, seen map[string]struct{}, built *expansionHosts, depth int) ([]string, bool) {
 	var over bool
 	for _, script := range scripts {
 		if depth+1 >= maxNestedShellDepth {
 			return nil, true
 		}
-		if urls, over = shellDestinationURLsAt(script, urls, seen, depth+1); over {
+		if urls, over = shellDestinationURLsAt(script, urls, seen, built, depth+1); over {
 			return nil, true
 		}
 	}
@@ -968,12 +974,21 @@ func shortClusterHasC(word string) bool {
 	return strings.ContainsRune(word[1:], 'c')
 }
 
-func appendSchemeURLs(urls []string, seen map[string]struct{}, words []string) ([]string, bool) {
+func appendSchemeURLs(urls []string, seen map[string]struct{}, built *expansionHosts, words []string) ([]string, bool) {
 	for _, word := range words {
+		expansions := expansionReader{word: word, into: built}
 		for _, loc := range schemeURLRe.FindAllStringIndex(word, -1) {
 			match := word[loc[0]:loc[1]]
 			var over bool
-			urls, over = addDestination(urls, seen, strings.TrimRight(match, ".,);"))
+			match = strings.TrimRight(match, ".,);")
+			// The regex also stops at a space. Text after a "|" is read or
+			// refused, so hand the next field to the reader with the URL.
+			if strings.HasSuffix(match, "|") {
+				if next := strings.Fields(word[loc[0]+len(match):]); len(next) > 0 {
+					match += next[0]
+				}
+			}
+			urls, over = addDestination(urls, seen, match)
 			if over {
 				return nil, true
 			}
@@ -981,12 +996,32 @@ func appendSchemeURLs(urls []string, seen map[string]struct{}, words []string) (
 			// quoting kept inside the word, which can end the match inside
 			// the userinfo: 'http://a.example<x@169.254.169.254/' connects
 			// to 169.254.169.254. Scan the authority curl would read too.
+			// A backslash-n, backslash-r or backslash-t ends one reading of
+			// that host and is deleted in the other: JSON and source text
+			// turn the escape into a character some URL parsers strip, so
+			// "bloc\nked" is also "blocked".
 			full := word[loc[0]:]
 			if i := strings.IndexAny(full, " \t\n"); i >= 0 {
 				full = full[:i]
 			}
-			if h := authorityHost(full); h != "" && h != authorityHost(match) {
+			host := authorityHost(full)
+			h := scriptTextHost(host)
+			if h != "" && h != authorityHost(match) {
 				if urls, over = addDestination(urls, seen, "http://"+h); over {
+					return nil, true
+				}
+			}
+			for _, joined := range shellReadings(host) {
+				if !built.add(joined) {
+					break
+				}
+			}
+			expansions.read(loc[0], host)
+			if built.over {
+				return nil, true
+			}
+			if joined := hostJoiningEscapes(host); joined != "" && joined != h && joined != authorityHost(match) {
+				if urls, over = addDestination(urls, seen, "http://"+joined); over {
 					return nil, true
 				}
 			}
@@ -1070,7 +1105,11 @@ func appendCurlWgetHosts(urls []string, seen map[string]struct{}, words []string
 			// branches below add only hosts curl would connect to.
 			urlLike := wasAmbiguous && !isOptionWord(word) && (hasLeadingScheme(word) || strings.Contains(word, "@"))
 			if !urlLike && (!wasAmbiguous || !isOptionWord(word)) {
-				if wasAmbiguous && looksLikeHostOperand(word) && scanner.ParseIPLiteral(operandHost(word)) != nil && add(word) {
+				// A published metadata name is scanned even when it is not an
+				// ASCII host operand. Unicode dots and fullwidth letters are
+				// that name, and an unknown option must not hide them.
+				if wasAmbiguous && literalOrMetadataHost(operandHost(word)) &&
+					(looksLikeHostOperand(word) || destination.IsCloudMetadataHost(operandHost(word))) && add(word) {
 					return nil, true
 				}
 				continue
@@ -1125,6 +1164,9 @@ func appendCurlWgetHosts(urls []string, seen map[string]struct{}, words []string
 			continue
 		}
 		if !looksLikeHostOperand(word) {
+			if destination.IsCloudMetadataHost(operandHost(word)) && add(word) {
+				return nil, true
+			}
 			continue
 		}
 		if add(word) {
@@ -1139,7 +1181,7 @@ func appendCurlWgetHosts(urls []string, seen map[string]struct{}, words []string
 // "$" does not stay behind as a separator.
 var rawQuoteStripper = strings.NewReplacer("$'", "", "$\"", "", "'", "", "\"", "", "\\", "")
 
-// rawMetadataLiterals returns every cloud-metadata address literal in text,
+// rawMetadataLiterals returns every cloud-metadata address or name in text,
 // in any spelling ParseIPLiteral accepts, bracketed when IPv6. It is the
 // fallback when the command cannot be split into words.
 func rawMetadataLiterals(text string) []string {
@@ -1164,7 +1206,26 @@ func rawMetadataLiterals(text string) []string {
 			break
 		}
 	}
+	// A published metadata name counts the same as its address.
+	for _, name := range dottedNameRe.FindAllString(text, -1) {
+		if _, dup := seen[name]; !dup && destination.IsCloudMetadataHost(name) {
+			seen[name] = struct{}{}
+			out = append(out, name)
+		}
+	}
 	return out
+}
+
+// dottedNameRe matches a dotted host name inside other text. The separators
+// include the dots IDNA maps to "." (ideographic and fullwidth), and the
+// labels include Unicode letters, so a metadata name in another spelling is
+// still found. IsCloudMetadataHost decides; a longer name is not that host.
+var dottedNameRe = regexp.MustCompile(`[\p{L}\p{N}-]+(?:[.\x{3002}\x{FF0E}\x{FF61}][\p{L}\p{N}-]+)+[.\x{3002}\x{FF0E}\x{FF61}]?`)
+
+// literalOrMetadataHost reports whether host is an IP literal or a published
+// metadata name, so a word that could be an option's value is still scanned.
+func literalOrMetadataHost(host string) bool {
+	return scanner.ParseIPLiteral(host) != nil || destination.IsCloudMetadataHost(host)
 }
 
 // ipLiteralRune reports whether r can appear in an IP literal in any spelling
@@ -1327,7 +1388,7 @@ func bracketHost(host string) string {
 // without brackets or port, for the literal-IP check.
 func operandHost(word string) string {
 	host := word
-	if i := strings.IndexByte(host, '/'); i >= 0 {
+	if i := strings.IndexAny(host, "/?#"); i >= 0 {
 		host = host[:i]
 	}
 	if strings.HasPrefix(host, "[") {
@@ -1420,7 +1481,7 @@ func looksLikeHostOperand(word string) bool {
 		return false
 	}
 	host := word
-	if i := strings.IndexByte(word, '/'); i >= 0 {
+	if i := strings.IndexAny(word, "/?#"); i >= 0 {
 		host = word[:i]
 	}
 	if host == "" {
@@ -1561,7 +1622,7 @@ var (
 func shellURLCapEvidence() Evidence {
 	return Evidence{
 		Scanner:              scanner.DecideStructuralLabel,
-		Pattern:              fmt.Sprintf("shell command names more than %d URLs or nests scripts %d deep", maxShellDestinationURLs, maxNestedShellDepth),
+		Pattern:              fmt.Sprintf("shell command names more than %d URLs, nests scripts %d deep or joins too many hosts to check", maxShellDestinationURLs, maxNestedShellDepth),
 		Severity:             config.SeverityHigh,
 		Detail:               "refusing to scan a subset of shell destinations",
 		Action:               config.ActionBlock,

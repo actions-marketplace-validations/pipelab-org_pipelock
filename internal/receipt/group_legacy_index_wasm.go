@@ -25,9 +25,12 @@ type wasmIndexedRecorderFile struct {
 // indexRecorderFilesExcludingGroupsSpill keeps the same session grouping and
 // ordering as the native disk index. In the browser the input archive is
 // already limited to 4096 entries, so sorting this bounded slice is safe.
-func indexRecorderFilesExcludingGroupsSpill(dir string) (evidenceIndex, error) {
-	entries, truncated, err := recorder.ReadEvidenceLocationEntriesBounded(
-		recorder.EvidenceLocation{Root: dir, Dir: dir}, maxWASMReceiptInventoryEntries)
+func indexRecorderFilesExcludingGroupsSpill(dir string, excluded, groupSessions map[string]bool) (evidenceIndex, error) {
+	location := recorder.EvidenceLocation{Root: dir, Dir: dir, ExcludedNames: excluded}
+	if len(excluded) != 0 {
+		location = recorder.EvidenceLocation{Root: dir, Dir: dir, ExcludedNames: excluded, ReadMode: recorder.MixedReceiptProfiles}
+	}
+	entries, truncated, err := recorder.ReadEvidenceLocationEntriesBounded(location, maxWASMReceiptInventoryEntries)
 	if err != nil {
 		return nil, err
 	}
@@ -36,6 +39,9 @@ func indexRecorderFilesExcludingGroupsSpill(dir string) (evidenceIndex, error) {
 	}
 	files := make([]wasmIndexedRecorderFile, 0, len(entries))
 	for _, entry := range entries {
+		if excluded[entry.Name()] {
+			continue
+		}
 		session, seq, ok := evidencename.Parse(entry.Name())
 		if !ok {
 			continue
@@ -55,7 +61,11 @@ func indexRecorderFilesExcludingGroupsSpill(dir string) (evidenceIndex, error) {
 	current := ""
 	var shards []indexedRecorderShard
 	flush := func() {
-		if current != "" && len(shards) > 0 && !isGroupSessionShards(shards) {
+		if current != "" && len(shards) > 0 && isGroupSessionShards(shards) {
+			if groupSessions != nil {
+				groupSessions[current] = true
+			}
+		} else if current != "" && len(shards) > 0 {
 			paths := make([]string, 0, len(shards))
 			for _, shard := range shards {
 				paths = append(paths, shard.path)

@@ -1,6 +1,6 @@
 # `pipelock explain`
 
-`explain response` and `explain mcp-response` name wording-only evidence, mixed finding kinds, or an unattributed cause. These reports have no live session history. `pipelock session explain` and session inspection report the accumulated `finding_kinds` for a live session. Older hostile state without recorded causes stays hostile and reports that its cause was not recorded. Signed receipts omit finding-kind metadata.
+`explain response` and `explain mcp-response` describe the findings in the supplied response. Wording alone is a taint warning. The configured scanner action decides response delivery. `pipelock session explain` and session inspection show live session findings alongside the current taint level. Older hostile state without recorded causes stays hostile and reports that its cause was not recorded. Signed receipts omit finding-kind metadata.
 
 `pipelock explain <url>` runs a URL through the scanner pipeline using the loaded config and explains the verdict so that a block is **remediable**. For a blocked URL it prints the scanner/layer that produced the verdict, the matching pattern (for DLP and blocklist), which part of the URL was inspected, the destination host, the effective config path, and — most importantly — the **exact remediation knob that scanner consults**, plus any broader option and its tradeoff.
 
@@ -24,7 +24,8 @@ The remediation guidance is the point of the command: a hint must name a knob th
 | `core_dlp` | An immutable critical-credential pattern matched | None — core DLP is a safety floor and cannot be exempted by config. A genuine false positive must be fixed by tightening the pattern in a release. | — |
 | `entropy` (query entropy) | A high-entropy query key/value crossed the threshold | `fetch_proxy.monitoring.query_entropy_param_exclusions` for an exact HTTPS endpoint+parameter when host, path, and param are known; otherwise `fetch_proxy.monitoring.query_entropy_exclusions` is the broader host-wide fallback. **Separate gate from DLP** — exempting a DLP pattern does not lift an entropy block. | Raising `fetch_proxy.monitoring.entropy_threshold` lowers sensitivity for every destination. |
 | `entropy` (path entropy) | A high-entropy path segment crossed the threshold | `fetch_proxy.monitoring.path_entropy_exclusions` with `host` and `path_prefix`; omit `scheme` for HTTPS or add a separate `scheme: http` entry for HTTP. This lifts path entropy only; HTTP paths remain visible on the network. `query_entropy_exclusions` does **not** lift path entropy blocks. | `fetch_proxy.monitoring.subdomain_entropy_exclusions` lifts both path and subdomain entropy across the host. Raising `fetch_proxy.monitoring.entropy_threshold` lowers sensitivity for every destination. |
-| `subdomain_entropy` | A high-entropy DNS label was detected | `fetch_proxy.monitoring.subdomain_entropy_exclusions`. | Raising `fetch_proxy.monitoring.subdomain_entropy_threshold` globally. |
+| `entropy` (URL userinfo) | A username or password in the URL crossed the entropy threshold | Remove credentials from the URL. Use the destination's supported authorization method. Path exclusions do not apply. | `fetch_proxy.monitoring.entropy_threshold` affects other entropy checks too. |
+| `subdomain_entropy` | A high-entropy, hex, base32 or chunked DNS label was detected | `fetch_proxy.monitoring.subdomain_entropy_exclusions`. | For a high-entropy label score only, raising `fetch_proxy.monitoring.subdomain_entropy_threshold` globally; it does not lift hex, base32 or chunked label refusals. |
 | `blocklist` | The host is on the domain blocklist | Remove or narrow the entry in `fetch_proxy.monitoring.blocklist`. | — |
 | `allowlist` | Strict mode and the host is not allowlisted | Add the host to `api_allowlist`. | Switching `mode` from `strict` to `balanced` permits monitored browsing for all destinations. |
 | `ssrf` / `ssrf_metadata` | The host resolves (at runtime) to a private/metadata IP | `destination_grants` for an exact TCP host and port; broader alternatives are `trusted_domains` (hostname) and `ssrf.ip_allowlist` (IP range). Metadata and other protected addresses cannot be granted. This verdict depends on DNS resolution. | Disabling SSRF (`internal: []`) removes private-range protection for all destinations. |
@@ -52,10 +53,45 @@ floor blocks them before the audience check runs.
 
 ## `pipelock explain event`
 
+Run `pipelock explain event` with no ID to list the requests with the latest activity in the audit log, latest first. With `--blocked`, the order follows each request's latest block. Each entry has the result, a short reason and the ID. The list covers logged web requests and MCP events with a request ID. It doesn't identify which program sent a request. Some MCP tool calls have no request ID and won't appear. A missing entry doesn't show where a request went, so don't assume Pipelock checked it.
+
+```bash
+pipelock explain event                                        # recent requests
+pipelock explain event --blocked                              # recorded blocks, including replies
+pipelock explain event req-abc-123                            # explain one
+pipelock explain event req-abc-123 --save-receipt event.json  # save its signed record
+```
+
+Without `--config`, the command looks for `PIPELOCK_CONFIG`, then the user config, then `/etc/pipelock/pipelock.yaml` on Linux and macOS. On Unix, it rejects discovered config files that the group or other users can write to. On Windows, use a config location whose permissions allow only trusted users to change it. Pipelock doesn't check Windows access control lists.
+
+`pipelock status`, `pipelock doctor` and `pipelock logs` use the same search order when they need a config. If discovery or loading fails, the command reports the error. When you name the log with `--log` and omit both `--config` and `--save-receipt`, `explain event` can still read the log and tells you when it used only built-in redaction rules. `pipelock run` warns when it starts on built-in defaults while a saved config exists.
+
+### Save one event as proof
+
+The audit log isn't signed, so the report above is an explanation and not proof. `--save-receipt FILE` writes the signed record of that one decision to a new file, which can't end in `.jsonl`, and prints a `pipelock verify-receipt` command to check it offline. Give the other person the key separately from the file, because a key that travels with the file proves nothing about who signed it.
+
+Choose a new file on a filesystem that supports hard links. This lets Pipelock publish the complete receipt without overwriting an existing file.
+
+Nothing is saved when:
+
+- no signed record matches the event, or several decisions share its request ID
+- the event is a blocked MCP response, whose audit entry doesn't name the signed action
+- the signature doesn't match the recorder's public key
+- the signed verdict disagrees with the audit log
+- the output file already exists
+
+The recorder must contain a matching v1 action receipt. Evidence-only v2 or v3 records cannot be exported here. The record shows what this Pipelock decided. It says nothing about traffic that took another route.
+
+### Explain one event
+
 `pipelock explain event <id>` looks up a past decision in a Pipelock JSONL audit
 log and explains the operator-facing reason. It matches `request_id` first,
 then `event_id` and `id`, and it uses the configured DLP rules when redacting
 untrusted log content before printing it.
+
+The report opens with a short answer. It adds "It was refused before being sent to that destination" only for certain refusals made during request checks and nothing else under that ID was delivered or redirected. Other refusals leave that line out, because part of the exchange may already have happened.
+
+When the selected HTTP record shows a 4xx or 5xx status, the summary includes it. For intercepted requests, `SENT` means Pipelock observed an upstream write or response. Pipelock can still withhold the reply, so the timing record alone can't tell you who returned the error. The summary also shows a recorded cancellation. If the connection opening remains the reported event, the summary labels any error or cancellation from the first request inside that connection separately. A separate block under the same request ID takes priority and keeps its own reason.
 
 The report only describes the recorded outcome. A response finding logged with `warn` is reported as warned, and a rewritten response is reported as modified. An operator-approved response is reported as allowed with a note that the scan found a match.
 
@@ -74,7 +110,60 @@ pipelock explain event req-abc-123 \
 
 When `--log` is omitted, the command uses `logging.file` from the config when
 that config writes JSONL audit events to a file. The command is read-only: it
-does not contact the proxy and does not mutate the log.
+does not contact the proxy and does not mutate the log. The text and JSON reports count all malformed lines skipped throughout the log. An unreadable line could belong to the requested event.
+
+### Should I repeat an MCP tool call?
+
+If a tool saves a note and Pipelock withholds the reply, the note can still be there. Check the file before asking the tool to add the same entry again.
+
+| What the report says | What to do |
+| --- | --- |
+| Pipelock refused the request before forwarding it | Review the input or tool rule that stopped this attempt. |
+| Pipelock withheld the reply | Check the destination for the change. The tool may have acted. |
+| The reply timed out or the record leaves the outcome unknown | Check the destination's history. If you can't tell what happened, ask its operator before repeating the action. |
+
+The recent list and the individual report use the direction recorded in the audit log. An older entry may lack that detail. When an old MCP inspection hint recommends an unconditional retry, `explain event` displays current guidance and leaves the log intact.
+
+If the connection closes during a tool call or the reply can't reach the client, there may be no blocked event to look up. With a stdio client, check the proxy's standard error for `MCP tool outcome unknown`. That warning is best effort and doesn't apply to the HTTP listener.
+
+If standard error stalls while the stdio-to-HTTP bridge writes this warning, the bridge can skip later diagnostic messages until the write finishes. Check the destination even if you see no warning.
+
+### Why the MCP HTTP listener refused a request
+
+With blocked audit logging enabled, look for `MCP input refused` on the listener's standard error for recorded POST input refusals. Match its `request_id` to the blocked audit event. A client can reuse a JSON-RPC ID, so that ID can't identify the request.
+
+For example, `original=warn adaptive=warn->block baseline=none terminal=adaptive_enforcement inputs=policy:warn` means tool policy supplied a warning and adaptive enforcement raised it to a block. An existing block can show `original=block adaptive=unchanged` at the same session level.
+
+`inputs` lists the actions from content checks, tool policy, session binding and tool sequences that went into `original`. A `clean` original means none contributed an action. `not_checked` means the adaptive comparison didn't run. `baseline` shows any separate behavioral baseline action.
+
+`terminal` matches the blocked audit event. In audit mode that event can still name a content check or tool policy when the rule contributed only a warning. Read `adaptive` and `reason` to see whether that warning became a block.
+
+An effective `baseline=block` stops the request at any session level. The input path can't prompt for approval, so a legacy `baseline=ask` is refused when no other action outranks it. When the baseline stops the request, `reason="baseline_deviation"` means a completed check found a deviation. A failed check can carry the same audit label. Its explanation reads `reason="behavioral baseline (cause unknown)"`.
+
+An early refusal can leave the original action `unknown`. If the ID is `unknown`, don't associate the line with another event. The listener doesn't save this comparison in the audit event or signed receipt. `explain event` can't reconstruct it from a later session score.
+
+A receipt error alone doesn't tell you whether the request reached the upstream service. The listener can encounter an error while preparing a reply after the service has already received the request.
+
+### Requests with several events
+
+One request often writes several audit events under the same `request_id`, such as an anomaly, a block, and a transport record. The command reads every line with that id and does not stop at the first.
+
+- **Reported event.** The report describes the first blocking event in log order. A line is blocking when its event is `blocked`, its `action`, `verdict`, or `decision` (written by `taint_decision` lines) is `block`, or it is a `kill_switch_deny`, `airlock_deny`, `ws_blocked`, or `sni_mismatch` line with no other verdict. An explicit allow, warn, strip, or partial verdict is not treated as a block. When no event recorded a block, the report describes the first flagged event. Without one, when the log opens with a tunnel or TLS interception line, it describes the first intercepted request with upstream timing, which alone does not record a verdict. Otherwise it describes the first event in log order. If any outcomes are unknown, a note gives their count. Log order is the only ordering the audit log guarantees, because timestamps can tie or be missing.
+- **More than one block.** The first block is reported, and the report says how many events were blocked (`multiple_blocks`, `correlated_blocked`). Each listed block shows its own reason and remediation, since blocks can differ. The reason comes from the line's `reason` or `pattern` field. The remediation comes from its `remediation_hint`, or from the scanner's guidance when the line names a scanner. Other fields, such as the `deny_message` of a `kill_switch_deny` line, are not read, so a listed block can have no reason or remediation. Blocks past the listing cap are included in that count and in a note; their remediation is not shown.
+- **Related events.** When more than one event matches, the text report adds a "Related events" section listing each event's sequence, outcome, event type, scanner, and reason. The reported event is marked with `*`.
+- **Listing bound.** The first 50 matching events are listed in log order. After that, only blocking events are added, until the list holds 200 blocking events. The first block is always listed. A note gives the number of later blocks left off. `correlated_total` and `correlated_blocked` still count every match. `correlated_truncated` is set when the list omits any matching event.
+
+A request with a single matching event has no correlation fields. In `--json`, these fields are added only when more than one event matches. `correlated_blocked` is left out when the count is zero, and `correlated_truncated` and `multiple_blocks` are left out when false:
+
+| Field | Meaning |
+|---|---|
+| `correlated_events` | One entry per listed event: `sequence`, `time`, `event`, `outcome` (`unknown` when none was recorded), `scanner`, `reason`, `remediation_hint` (blocked events only), and `primary` on the reported event. |
+| `correlated_total` | Number of events with this `request_id`. |
+| `correlated_blocked` | Number of those events that were blocked. |
+| `correlated_truncated` | `true` when `correlated_events` omits some matching events. |
+| `multiple_blocks` | `true` when more than one matching event was blocked. |
+
+Lookups by `event_id`, `id`, `action_id`, or `defer_id` are unchanged and report a single event. A `request_id` match takes precedence over those fields.
 
 ## `pipelock explain mcp-response`
 
@@ -87,6 +176,8 @@ pipelock explain mcp-response \
   --a2a-origin https://agent.vendor.example/.well-known/agent-card.json \
   --json < response.json
 ```
+
+DLP findings can include a note with the scanner's view labels. For example, `whitespace` means the scanner found a match in the whitespace-joined view. The report lists pattern names and view labels without showing the matched bytes.
 
 Both A2A flags must be supplied together. Without them, the report covers generic MCP response scanning and explicitly says A2A policy was not evaluated. A one-shot explanation has no previous Agent Card baseline and cannot evaluate stateful card drift.
 
@@ -101,18 +192,18 @@ pipelock explain response --config /etc/pipelock/pipelock.yaml --json < saved-re
 
 Position, length and match SHA-256 index the named scanner view, not the raw stdin bytes, so slice that view rather than the saved file when you compare fingerprints. The report states the action the loaded config applies: under `response_scanning.action: warn` a match is reported as allowed with a note that runtime forwards the response and logs the finding. When `response_scanning.enabled` is `false`, a match on a core response pattern is reported as blocked whatever the action says, because runtime blocks it.
 
-Text output includes `Wording assessment: <status> (basic)`; JSON includes `assessment.checker` and `assessment.status`. Status is `off`, `not_assessed`, `benign`, `partial`, `finding` or `incomplete`. `partial` means only the built-in core patterns ran because response scanning is disabled. An allowed response can have wording detection off or a warning finding. A body without an inspectable wording view is not assessed. A scan failure reports incomplete and exits 2. These statuses describe the existing extracted wording views, not image pixels or a live stream.
+Text output includes `Wording assessment: <status> (basic)`; JSON includes `assessment.checker` and `assessment.status`. Status is `off`, `not_assessed`, `benign`, `partial`, `finding` or `incomplete`. `partial` means only the built-in core patterns ran because response scanning is disabled. An allowed response can have wording detection off or a warning finding. A body without an inspectable wording view is not assessed, unless wording detection is off. A scan failure reports incomplete and exits 2. These statuses describe the existing extracted wording views, not image pixels or a live stream.
 
 | Assessment status | Meaning |
 |---|---|
 | `off` | Wording detection is disabled. |
-| `not_assessed` | No wording view was evaluated, including empty input. |
-| `benign` | The configured wording checker completed without findings. |
-| `partial` | Only the built-in core patterns ran; this does not qualify for recovery. |
+| `not_assessed` | No wording view was evaluated, including empty input while wording detection is on. |
+| `benign` | The built-in wording check completed without findings. |
+| `partial` | Only the built-in core patterns ran. |
 | `finding` | Enforcing, warned, observed or suppressed wording findings were recorded. |
 | `incomplete` | Inspection failed. |
 
-Only an explicit `benign` assessment can qualify for adaptive clean-request recovery. Missing or unknown statuses never qualify. Delivery permission is separate from assessment.
+`benign`, `partial` and `off` mean inspection finished without a finding, so they can qualify for adaptive clean-request recovery. `finding`, `incomplete`, `not_assessed` and missing or unknown statuses never qualify. The other recovery conditions are in the [configuration reference](../configuration.md#adaptive-enforcement). Delivery permission is separate from assessment.
 
 
 This isn't a replay of a fetch HTML block. Fetch scans HTML after hidden-content extraction and readability and applies destination-scoped suppressions using the final response URL, so a saved HTML document can disagree with a live fetch verdict. Reconstruct the extracted text when diagnosing a fetch HTML block.
@@ -176,6 +267,8 @@ be a disclaimer rather than a disclosure.
 ## JSON report fields
 
 `--json` emits a stable report shape: `url`, `config_file`, `mode`, `version`, `allowed`, `scanner`, `layer`, `target_view` (`url_query` / `host` / `path` / `scheme` / `url`), `host`, `pattern_name` (for DLP/blocklist), `reason`, `score`, `dns_dependent`, `notes`, `warn_matches`, and a `remediation` object with `knob`, `broader`, and `immutable`.
+
+For URL DLP, `match_view` is the scanner's view label when a match span is available. For example, `dlp_normalized:query_subsequence` means the match came from joining selected query values. The field also appears on new URL DLP audit blocks and in `pipelock explain event` when present in the audit record. It carries neither the matched text nor its offsets.
 
 ## See also
 

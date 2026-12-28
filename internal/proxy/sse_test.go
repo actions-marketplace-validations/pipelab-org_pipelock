@@ -17,13 +17,15 @@ import (
 	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/mcp"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
+	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
 
 func ssetestScanner(t *testing.T) *scanner.Scanner {
 	t.Helper()
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
 	return scanner.MustNew(cfg)
@@ -267,6 +269,40 @@ func TestHijackResponseForSSE_ScansAndClosesUpstream(t *testing.T) {
 	}
 }
 
+type panickingReadCloser struct{ closed atomic.Bool }
+
+func (*panickingReadCloser) Read([]byte) (int, error) { panic("response content") }
+func (b *panickingReadCloser) Close() error           { b.closed.Store(true); return nil }
+
+// A failure inside one stream's scan must end that stream as an incomplete
+// scan, never as a clean end, and must not reach the rest of the process.
+func TestHijackResponseForSSE_ContainsScanFailure(t *testing.T) {
+	upstream := &panickingReadCloser{}
+	completed := make(chan error, 1)
+	body := HijackResponseForSSE(
+		t.Context(),
+		&http.Response{Header: http.Header{"Content-Type": []string{"text/event-stream"}}, Body: upstream},
+		ssetestScanner(t),
+		SSEDispatchOptions{GenericSSE: &config.GenericSSEScanning{Enabled: true, Action: config.ActionBlock, MaxEventBytes: 1024}},
+		func(err error) { completed <- err },
+	)
+	_, readErr := io.ReadAll(body)
+	if !IsSSEStreamScanError(readErr) || strings.Contains(readErr.Error(), "response content") {
+		t.Fatalf("client read ended with %v, want an incomplete scan without response content", readErr)
+	}
+	select {
+	case err := <-completed:
+		if !IsSSEStreamScanError(err) {
+			t.Fatalf("completion got %v, want an incomplete scan", err)
+		}
+	case <-time.After(testwait.Deadline(2 * time.Second)):
+		t.Fatal("the stream never completed")
+	}
+	if !upstream.closed.Load() {
+		t.Error("upstream body was left open")
+	}
+}
+
 // blockingReadCloser blocks Read until either the test releases it or
 // Close is called. Used to prove the ctx-cancel watcher in
 // HijackResponseForSSE actually unblocks an upstream that has gone
@@ -321,7 +357,7 @@ func TestHijackResponseForSSE_CtxCancelClosesUpstream(t *testing.T) {
 		t.Logf("goroutine result: %v", err)
 		// Good: the goroutine exited within the deadline. The pipe writer
 		// got closed too, so any read should now return.
-	case <-time.After(2 * time.Second):
+	case <-time.After(testwait.Deadline(2 * time.Second)):
 		t.Fatalf("ctx cancel did not unblock the scan goroutine within 2s")
 	}
 

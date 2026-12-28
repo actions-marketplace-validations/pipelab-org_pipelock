@@ -11,7 +11,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -20,18 +19,18 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/blockreason"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/envelope"
-	"github.com/luckyPipewrench/pipelock/internal/hitl"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
+	"github.com/luckyPipewrench/pipelock/internal/session"
 )
 
-func redirectPolicyTestProxy(t *testing.T, opts ...Option) (*Proxy, *config.Config, *scanner.Scanner) {
+func redirectPolicyTestProxy(t *testing.T) (*Proxy, *config.Config, *scanner.Scanner) {
 	t.Helper()
 	cfg := config.Defaults()
 	cfg.Internal = nil
 	cfg.SessionProfiling.Enabled = true
 	sc := scanner.MustNew(cfg)
-	p, err := New(cfg, audit.NewNop(), sc, metrics.New(), opts...)
+	p, err := New(cfg, audit.NewNop(), sc, metrics.New())
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -89,10 +88,10 @@ func TestCheckRedirect_TaintedProtectedActionBlocks(t *testing.T) {
 	// The recorder is snapshotted at admission, but its live state may change
 	// before a later redirect hop.
 	observeHTTPResponseTaint(rec, cfg, "https://untrusted.vendor.example/page", "text/html", "forward_response", false)
-	if decision := evaluateHTTPTaint(cfg, rec, originalReq.Method, originalReq.URL); decision.Result.Decision.String() != "allow" {
+	if decision := evaluateHTTPTaint(cfg, rec, originalReq.Method, originalReq.URL, requestHasBody(originalReq)); decision.Result.Decision.String() != "allow" {
 		t.Fatalf("precondition: action-scoped override did not admit original request: %+v", decision.Result)
 	}
-	if decision := evaluateHTTPTaint(cfg, rec, redirectReq.Method, redirectReq.URL); decision.Result.Decision.String() == "allow" {
+	if decision := evaluateHTTPTaint(cfg, rec, redirectReq.Method, redirectReq.URL, requestHasBody(redirectReq)); decision.Result.Decision.String() == "allow" {
 		t.Fatalf("precondition: taint policy unexpectedly allowed protected redirect: %+v", decision.Result)
 	}
 	err := p.client.CheckRedirect(redirectReq, []*http.Request{originalReq})
@@ -105,6 +104,9 @@ func TestCheckRedirect_TaintedProtectedActionBlocks(t *testing.T) {
 	}
 	if blockedErr.taint == nil || blockedErr.taint.Result.Decision.String() != "ask" {
 		t.Fatalf("redirect taint decision = %+v, want ask", blockedErr.taint)
+	}
+	if blockedErr.hint != session.TaintApprovalUnavailableHintFor(blockedErr.taint.ActionClass, session.TaintRemedyUnsupportedSurface) {
+		t.Fatalf("redirect hint=%q", blockedErr.hint)
 	}
 }
 
@@ -125,7 +127,9 @@ func TestCheckRedirect_ResolvesAirlockSessionAfterManagerReplacement(t *testing.
 	}
 
 	replacement := NewSessionManager(&cfg.SessionProfiling, &cfg.AdaptiveEnforcement, p.metrics)
-	replacement.UpdateConfig(&cfg.SessionProfiling, &cfg.AdaptiveEnforcement, &cfg.Airlock)
+	enabledAirlock := cfg.Airlock
+	enabledAirlock.Enabled = true
+	replacement.UpdateConfig(&cfg.SessionProfiling, &cfg.AdaptiveEnforcement, &enabledAirlock)
 	p.sessionMgrPtr.Store(replacement)
 	if found, _, _, _ := replacement.ForceSetAirlockTier(key, config.AirlockTierDrain); found {
 		t.Fatal("replacement precondition: fresh session unexpectedly existed")
@@ -142,14 +146,8 @@ func TestCheckRedirect_ResolvesAirlockSessionAfterManagerReplacement(t *testing.
 	}
 }
 
-func TestCheckRedirect_TaintedProtectedActionExplicitApprovalAllows(t *testing.T) {
-	approver := hitl.New(5,
-		hitl.WithTerminal(true),
-		hitl.WithInput(strings.NewReader("yes\n")),
-		hitl.WithOutput(io.Discard),
-	)
-	t.Cleanup(approver.Close)
-	p, cfg, sc := redirectPolicyTestProxy(t, WithApprover(approver))
+func TestCheckRedirect_TaintedProtectedActionPolicyAskFailsClosed(t *testing.T) {
+	p, cfg, sc := redirectPolicyTestProxy(t)
 	cfg.Taint.TrustOverrides = []config.TaintTrustOverride{{
 		Scope:       taintScopeAction,
 		ActionMatch: "publish:post:https://source.vendor.example/start",
@@ -158,37 +156,23 @@ func TestCheckRedirect_TaintedProtectedActionExplicitApprovalAllows(t *testing.T
 	observeHTTPResponseTaint(rec, cfg, "https://untrusted.vendor.example/page", "text/html", "forward_response", false)
 	redirectReq, originalReq := redirectPolicyRequests(t, cfg, sc)
 	redirectReq = redirectReq.WithContext(context.WithValue(redirectReq.Context(), ctxKeyRedirectSessionRecorder, rec))
-	if decision := evaluateHTTPTaint(cfg, rec, originalReq.Method, originalReq.URL); decision.Result.Decision.String() != "allow" {
+	if decision := evaluateHTTPTaint(cfg, rec, originalReq.Method, originalReq.URL, requestHasBody(originalReq)); decision.Result.Decision.String() != "allow" {
 		t.Fatalf("precondition: action-scoped override did not admit original request: %+v", decision.Result)
 	}
-	// Pin the arm under test. Without this the test passes whenever the
-	// redirect decision is allow, which proves nothing about the approver:
-	// a matrix change that stopped gating this redirect would leave the
-	// test green while the HITL branch went unexercised.
-	if decision := evaluateHTTPTaint(cfg, rec, redirectReq.Method, redirectReq.URL); decision.Result.Decision.String() != "ask" {
+	if decision := evaluateHTTPTaint(cfg, rec, redirectReq.Method, redirectReq.URL, requestHasBody(redirectReq)); decision.Result.Decision.String() != "ask" {
 		t.Fatalf("precondition: redirect decision = %q, want ask", decision.Result.Decision.String())
 	}
-	if err := p.client.CheckRedirect(redirectReq, []*http.Request{originalReq}); !errors.Is(err, http.ErrUseLastResponse) {
-		t.Fatalf("explicitly approved forward redirect = %v, want client-owned redirect", err)
+	err := p.client.CheckRedirect(redirectReq, []*http.Request{originalReq})
+	blockedErr, ok := blockedRequestErrorFrom(err)
+	if !ok || blockedErr.layer != "taint_policy" {
+		t.Fatalf("tainted redirect ask = %v, want deterministic taint_policy block", err)
 	}
 }
 
-// TestCheckRedirect_TaintedProtectedActionPolicyBlockIgnoresApprover pins the
-// separation between the PolicyBlock and PolicyAsk arms of the redirect taint
-// switch. PolicyBlock is terminal: a hostile-source session must never be
-// offered an approval prompt, because prompting would let an operator approve
-// away a decision the matrix already refused outright. Nothing else in this
-// file reaches PolicyBlock - the sibling "Blocks" test exercises
-// PolicyAsk-with-no-approver - so collapsing the two arms into one prompt
-// would leave every other redirect test green.
-func TestCheckRedirect_TaintedProtectedActionPolicyBlockIgnoresApprover(t *testing.T) {
-	approver := hitl.New(5,
-		hitl.WithTerminal(true),
-		hitl.WithInput(strings.NewReader("yes\n")),
-		hitl.WithOutput(io.Discard),
-	)
-	t.Cleanup(approver.Close)
-	p, cfg, sc := redirectPolicyTestProxy(t, WithApprover(approver))
+// TestCheckRedirect_TaintedProtectedActionPolicyBlockBlocks pins the terminal
+// PolicyBlock arm of the redirect taint switch.
+func TestCheckRedirect_TaintedProtectedActionPolicyBlockBlocks(t *testing.T) {
+	p, cfg, sc := redirectPolicyTestProxy(t)
 	cfg.Taint.TrustOverrides = []config.TaintTrustOverride{{
 		Scope:       taintScopeAction,
 		ActionMatch: "publish:post:https://source.vendor.example/start",
@@ -199,16 +183,16 @@ func TestCheckRedirect_TaintedProtectedActionPolicyBlockIgnoresApprover(t *testi
 	observeHTTPResponseTaint(rec, cfg, "https://untrusted.vendor.example/page", "text/html", "forward_response", true)
 	redirectReq, originalReq := redirectPolicyRequests(t, cfg, sc)
 	redirectReq = redirectReq.WithContext(context.WithValue(redirectReq.Context(), ctxKeyRedirectSessionRecorder, rec))
-	if decision := evaluateHTTPTaint(cfg, rec, originalReq.Method, originalReq.URL); decision.Result.Decision.String() != "allow" {
+	if decision := evaluateHTTPTaint(cfg, rec, originalReq.Method, originalReq.URL, requestHasBody(originalReq)); decision.Result.Decision.String() != "allow" {
 		t.Fatalf("precondition: action-scoped override did not admit original request: %+v", decision.Result)
 	}
-	if decision := evaluateHTTPTaint(cfg, rec, redirectReq.Method, redirectReq.URL); decision.Result.Decision.String() != "block" {
+	if decision := evaluateHTTPTaint(cfg, rec, redirectReq.Method, redirectReq.URL, requestHasBody(redirectReq)); decision.Result.Decision.String() != "block" {
 		t.Fatalf("precondition: redirect decision = %q, want block", decision.Result.Decision.String())
 	}
 	err := p.client.CheckRedirect(redirectReq, []*http.Request{originalReq})
 	blockedErr, ok := blockedRequestErrorFrom(err)
 	if !ok {
-		t.Fatal("approver allowed a redirect the taint matrix blocked outright")
+		t.Fatal("redirect that taint matrix blocked outright was allowed")
 	}
 	if blockedErr.layer != "taint_policy" {
 		t.Fatalf("block layer = %q, want taint_policy", blockedErr.layer)

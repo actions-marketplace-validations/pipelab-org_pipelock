@@ -8,12 +8,14 @@ import (
 	"go/parser"
 	"go/token"
 	"io/fs"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/blockreason"
+	"github.com/luckyPipewrench/pipelock/internal/testwalk"
 )
 
 // blockreasonImportPath is the canonical import path the matrix anchors on.
@@ -21,6 +23,41 @@ import (
 // stays correct under aliased imports and ignores unrelated locals named
 // `blockreason`.
 const blockreasonImportPath = "github.com/luckyPipewrench/pipelock/internal/blockreason"
+
+// The browser diagnostic drops unknown reasons to avoid recording arbitrary
+// header text. New codes should be recognizable there and in both references.
+func TestPublicReasonVocabulary(t *testing.T) {
+	t.Parallel()
+
+	root, err := repoRootFromHere()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Codes also appear in other tables and probes, so search only the part of
+	// each file that defines the vocabulary.
+	for _, tc := range []struct {
+		path, start, end, before, after string
+	}{
+		{"docs/specs/block-reason-header.md", "\n## Reason vocabulary", "\n## ", "\n| `", "` |"},
+		{"docs/guides/block-reason-header.md", "\n## Reason vocabulary", "\n## ", "\n| `", "` |"},
+		{"scripts/e2e/browser_repro/driver.mjs", "\nconst blockReasons=new Set([", "]);", "'", "'"},
+	} {
+		raw, err := fs.ReadFile(os.DirFS(root), tc.path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, rest, started := strings.Cut(string(raw), tc.start)
+		vocabulary, _, ended := strings.Cut(rest, tc.end)
+		if !started || !ended {
+			t.Fatalf("%s: reason vocabulary not found", tc.path)
+		}
+		for _, reason := range blockreason.AllReasons() {
+			if !strings.Contains(vocabulary, tc.before+string(reason)+tc.after) {
+				t.Errorf("%s does not list %s", tc.path, reason)
+			}
+		}
+	}
+}
 
 // TestProductionPathMatrix walks the in-tree Go source for every canonical
 // blockreason.Reason and asserts each one is referenced from at least one
@@ -104,13 +141,6 @@ var nonProductionEmitReasons = map[blockreason.Reason]string{
 	// alongside real blocks without forking into observed-vs-blocking.
 	blockreason.ContractObservedOnly: "shadow/capture mode annotation; never emitted on a block path",
 
-	// Timeout is reserved for fail-closed timeouts on scanner / HITL
-	// surfaces. Today the timeout paths return ParseError or do not
-	// surface a header at all (HITL has no HTTP response surface). The
-	// reason stays in the canonical allowlist so the spec doc can
-	// describe it once a transport wires the dedicated emit site.
-	blockreason.Timeout: "vocabulary placeholder; timeout block paths today return ParseError or have no HTTP surface",
-
 	// ToolPolicyDeny and SessionBinding are MCP-layer reasons. The MCP
 	// proxy emits its block as a JSON-RPC error in the response stream,
 	// not as an HTTP response - same shape as ToolPoisoning and
@@ -128,8 +158,12 @@ func constNameForReason(r blockreason.Reason) string {
 	switch r {
 	case blockreason.SchemeBlocked:
 		return "SchemeBlocked"
+	case blockreason.DomainNotAllowed:
+		return "DomainNotAllowed"
 	case blockreason.DomainBlocklist:
 		return "DomainBlocklist"
+	case blockreason.ConnectPortNotAllowed:
+		return "ConnectPortNotAllowed"
 	case blockreason.SSRFPrivateIP:
 		return "SSRFPrivateIP"
 	case blockreason.SSRFMetadata:
@@ -156,6 +190,8 @@ func constNameForReason(r blockreason.Reason) string {
 		return "ResponseIncomplete"
 	case blockreason.DLPMatch:
 		return "DLPMatch"
+	case blockreason.RequestBodyInspectionLimit:
+		return "RequestBodyInspectionLimit"
 	case blockreason.PromptInjection:
 		return "PromptInjection"
 	case blockreason.RedactionFailure:
@@ -180,6 +216,8 @@ func constNameForReason(r blockreason.Reason) string {
 		return "OutboundEnvelopeFailed"
 	case blockreason.ReceiptEmissionFailed:
 		return "ReceiptEmissionFailed"
+	case blockreason.ResponseReceiptFailed:
+		return "ResponseReceiptFailed"
 	case blockreason.RedirectScanDenied:
 		return "RedirectScanDenied"
 	case blockreason.AuthorityMismatch:
@@ -233,34 +271,25 @@ func collectBlockReasonReferences(root string) (map[string][]string, error) {
 	hits := make(map[string][]string)
 	fset := token.NewFileSet()
 
-	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
+	err := testwalk.WalkGoFiles(root, testwalk.Options{
+		SkipDir: func(rel string) bool {
+			// Skip the blockreason package itself; the constants are defined
+			// there and self-reference would mask missing production callers.
+			return rel == "internal/blockreason"
+		},
+	}, func(goFile testwalk.GoFile) error {
+		src, readErr := goFile.Read()
+		if readErr != nil {
+			return readErr
 		}
-		if d.IsDir() {
-			name := d.Name()
-			if name == "vendor" || name == ".git" || name == "node_modules" || strings.HasPrefix(name, ".") {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
-			return nil
-		}
-		// Skip the blockreason package itself; the constants are defined
-		// there and self-reference would mask missing production callers.
-		if strings.Contains(filepath.ToSlash(path), "/internal/blockreason/") {
-			return nil
-		}
-
-		f, parseErr := parser.ParseFile(fset, path, nil, parser.SkipObjectResolution)
+		f, parseErr := parser.ParseFile(fset, goFile.Path, src, parser.SkipObjectResolution)
 		if parseErr != nil {
-			// Tolerate parse errors (e.g. test fixtures that include
+			// Tolerate parse errors (e.g. fixtures that include
 			// intentionally invalid Go) so the matrix never bricks the
-			// suite on unrelated breakage. The fmt-imported file would
-			// just be skipped.
+			// suite on unrelated breakage.
 			return nil
 		}
+		path := goFile.Path
 		// Build the per-file alias set keyed on the import PATH, not the
 		// identifier name. This is the bug class CodeRabbit flagged: a
 		// looser `pkg.Name == "blockreason"` selector match would (a)

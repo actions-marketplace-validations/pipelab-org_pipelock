@@ -33,18 +33,19 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/blockreason"
 	"github.com/luckyPipewrench/pipelock/internal/certgen"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/contract"
 	"github.com/luckyPipewrench/pipelock/internal/contract/proxydecision"
 	contractruntime "github.com/luckyPipewrench/pipelock/internal/contract/runtime"
 	"github.com/luckyPipewrench/pipelock/internal/contract/runtime/contractruntimetest"
 	"github.com/luckyPipewrench/pipelock/internal/edition"
 	"github.com/luckyPipewrench/pipelock/internal/envelope"
-	"github.com/luckyPipewrench/pipelock/internal/hitl"
 	"github.com/luckyPipewrench/pipelock/internal/killswitch"
 	"github.com/luckyPipewrench/pipelock/internal/mcp"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
+	"github.com/luckyPipewrench/pipelock/internal/session"
 	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
 
@@ -147,7 +148,7 @@ func setupForwardProxyWithInstance(t *testing.T, cfgMod func(*config.Config)) (s
 func setupForwardProxyWithLogger(t *testing.T, logger *audit.Logger, cfgMod func(*config.Config)) (string, *Proxy, func()) {
 	t.Helper()
 
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
 	cfg.APIAllowlist = nil
@@ -183,36 +184,16 @@ func setupForwardProxyWithLogger(t *testing.T, logger *audit.Logger, cfgMod func
 		t.Fatalf("listen: %v", err)
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
-
-	go func() {
-		mux := http.NewServeMux()
-		mux.HandleFunc("/fetch", p.handleFetch)
-		mux.HandleFunc("/health", p.handleHealth)
-
-		handler := p.buildHandler(mux)
-
-		srv := &http.Server{
-			Handler:           handler,
-			ReadHeaderTimeout: 5 * time.Second,
-			BaseContext: func(_ net.Listener) context.Context {
-				return ctx
-			},
-		}
-
-		go func() {
-			<-ctx.Done()
-			shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 2*time.Second)
-			defer shutdownCancel()
-			_ = srv.Shutdown(shutdownCtx)
-		}()
-
-		_ = srv.Serve(ln)
-	}()
+	mux := http.NewServeMux()
+	mux.HandleFunc("/fetch", p.handleFetch)
+	mux.HandleFunc("/health", p.handleHealth)
+	// Handlers append the terminal outcome after the client has the response.
+	// Receipt readers stop this server before they close the recorder.
+	stop := startTestProxyServer(t, ln, p.buildHandler(mux))
 
 	proxyAddr := ln.Addr().String()
 	return proxyAddr, p, func() {
-		cancel()
+		stop()
 		p.Close() // closes scanner, registry, session manager
 	}
 }
@@ -257,6 +238,11 @@ func installForwardTestDialer(p *Proxy, upstreamAddr string) {
 	}
 }
 
+// proxyClientHangGuard ends a request that hangs and is no limit on a slow one:
+// a proxy's first scan builds its tables, which can take seconds with the race
+// detector on a busy runner.
+const proxyClientHangGuard = 30 * time.Second
+
 func forwardHTTPClient(t *testing.T, proxyAddr string) *http.Client {
 	t.Helper()
 	proxyURL, err := url.Parse("http://" + proxyAddr)
@@ -265,7 +251,7 @@ func forwardHTTPClient(t *testing.T, proxyAddr string) *http.Client {
 	}
 	return &http.Client{
 		Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)},
-		Timeout:   5 * time.Second,
+		Timeout:   proxyClientHangGuard,
 	}
 }
 
@@ -1089,6 +1075,13 @@ func TestA2ABodyBlockReason(t *testing.T) {
 		want   blockreason.Reason
 	}{
 		{
+			name: "url allowlist",
+			result: mcp.A2AScanResult{
+				URLFindings: []scanner.Result{{Scanner: scanner.ScannerAllowlist}},
+			},
+			want: blockreason.DomainNotAllowed,
+		},
+		{
 			name: "url ssrf",
 			result: mcp.A2AScanResult{
 				URLFindings: []scanner.Result{{Scanner: scanner.ScannerSSRF}},
@@ -1317,7 +1310,7 @@ func listenHold(t *testing.T) net.Listener {
 // doGet issues a GET request via the given client with a proper context.
 func doGet(t *testing.T, client *http.Client, targetURL string) *http.Response {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testwait.Deadline(5*time.Second))
 	t.Cleanup(cancel)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
 	if err != nil {
@@ -1332,7 +1325,7 @@ func doGet(t *testing.T, client *http.Client, targetURL string) *http.Response {
 
 func doPost(t *testing.T, client *http.Client, targetURL string, body string) *http.Response {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testwait.Deadline(5*time.Second))
 	t.Cleanup(cancel)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, strings.NewReader(body))
 	if err != nil {
@@ -1345,7 +1338,7 @@ func doPost(t *testing.T, client *http.Client, targetURL string, body string) *h
 	return resp
 }
 
-func forwardTaintAskPost(t *testing.T, approver *hitl.Approver) (int, string, int32) {
+func forwardTaintAskPost(t *testing.T) (int, string, int32) {
 	t.Helper()
 	var hits atomic.Int32
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -1357,11 +1350,10 @@ func forwardTaintAskPost(t *testing.T, approver *hitl.Approver) (int, string, in
 	proxyAddr, p, cleanup := setupForwardProxyWithInstance(t, func(cfg *config.Config) {
 		cfg.ResponseScanning.Enabled = false
 		cfg.SessionProfiling.Enabled = true
+		// Strict keeps the untrusted-exposure publish hold this test exercises.
+		cfg.Taint.Policy = config.ModeStrict
 	})
 	defer cleanup()
-	if approver != nil {
-		p.approver = approver
-	}
 	installForwardTestDialer(p, upstream.Listener.Addr().String())
 
 	sm := p.sessionMgrPtr.Load()
@@ -1378,6 +1370,12 @@ func forwardTaintAskPost(t *testing.T, approver *hitl.Approver) (int, string, in
 	if err != nil {
 		t.Fatalf("read POST response: %v", err)
 	}
+	if postResp.StatusCode == http.StatusForbidden {
+		hint := postResp.Header.Get("X-Pipelock-Hint")
+		if hint != session.TaintApprovalUnavailableHintFor(session.ActionClassPublish, session.TaintRemedyConfigScope) || !strings.Contains(string(got), hint) {
+			t.Fatalf("hint=%q body=%q", hint, got)
+		}
+	}
 	return postResp.StatusCode, string(got), hits.Load()
 }
 
@@ -1388,56 +1386,20 @@ func proxyClient(proxyAddr string) *http.Client {
 		Transport: &http.Transport{
 			Proxy: http.ProxyURL(proxyURL),
 		},
-		Timeout: 5 * time.Second,
+		Timeout: proxyClientHangGuard,
 	}
 }
 
-func TestForwardProxy_TaintAskNoApproverBlocksWithReason(t *testing.T) {
-	status, body, hits := forwardTaintAskPost(t, nil)
+func TestForwardProxy_TaintAskBlocksDeterministicallyWithReason(t *testing.T) {
+	status, body, hits := forwardTaintAskPost(t)
 	if status != http.StatusForbidden {
 		t.Fatalf("status = %d, want 403; body=%s", status, body)
 	}
 	if hits != 0 {
 		t.Fatalf("upstream hits = %d, want blocked before egress", hits)
 	}
-	if !strings.Contains(body, "external_publish_after_untrusted_external_exposure (no HITL approver)") {
-		t.Fatalf("body missing no-approver taint reason:\n%s", body)
-	}
-}
-
-func TestForwardProxy_TaintAskNonTerminalApproverBlocksWithReason(t *testing.T) {
-	approver := hitl.New(1, hitl.WithTerminal(false))
-	t.Cleanup(approver.Close)
-
-	status, body, hits := forwardTaintAskPost(t, approver)
-	if status != http.StatusForbidden {
-		t.Fatalf("status = %d, want 403; body=%s", status, body)
-	}
-	if hits != 0 {
-		t.Fatalf("upstream hits = %d, want blocked before egress", hits)
-	}
-	if !strings.Contains(body, "external_publish_after_untrusted_external_exposure (HITL stdin is not a terminal)") {
-		t.Fatalf("body missing non-terminal taint reason:\n%s", body)
-	}
-}
-
-func TestForwardProxy_TaintAskTerminalApproverAllows(t *testing.T) {
-	approver := hitl.New(1,
-		hitl.WithInput(strings.NewReader("y\n")),
-		hitl.WithOutput(io.Discard),
-		hitl.WithTerminal(true),
-	)
-	t.Cleanup(approver.Close)
-
-	status, body, hits := forwardTaintAskPost(t, approver)
-	if status != http.StatusOK {
-		t.Fatalf("status = %d, want 200; body=%s", status, body)
-	}
-	if hits != 1 {
-		t.Fatalf("upstream hits = %d, want approved POST", hits)
-	}
-	if body != "ok" {
-		t.Fatalf("body = %q, want ok", body)
+	if !strings.Contains(body, "external_publish_after_untrusted_external_exposure (interactive approval retired)") {
+		t.Fatalf("body missing retired interactive approval taint reason:\n%s", body)
 	}
 }
 
@@ -1540,6 +1502,45 @@ func TestForwardProxy_RequireReceiptsV2FailureBlocksBeforeEgress(t *testing.T) {
 	receipts := rph.findReceipts(t)
 	requireReceiptEmissionFailedLayer(t, receipts)
 	assertMetricsContain(t, p.metrics, `pipelock_required_receipt_blocks_total{reason="emit_error",transport="forward"} 1`)
+}
+
+func TestForwardProxy_RequiredCorrectiveReceiptFailureRefusesEgress(t *testing.T) {
+	var hits atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(upstream.Close)
+
+	proxyAddr, p, cleanup := setupForwardProxyWithInstance(t, func(cfg *config.Config) {
+		cfg.FlightRecorder.RequireReceipts = true
+		cfg.ResponseScanning.Enabled = false
+	})
+	t.Cleanup(cleanup)
+	rph := newReceiptProxyHelperWithMetrics(t, p.metrics)
+	var syncs atomic.Int32
+	rph.rec.SetSyncForTest(func(*os.File) error {
+		if syncs.Add(1) == 2 {
+			return io.ErrClosedPipe
+		}
+		return nil
+	})
+	p.receiptEmitterPtr.Store(rph.emitter)
+	p.v2EmitterPtr.Store(proxydecision.NewEmitter(proxydecision.EmitterConfig{
+		Recorder:  failingProxyV2Recorder{},
+		Signer:    proxydecision.NewKeyedSigner(rph.priv),
+		Principal: "local",
+		Actor:     "pipelock",
+	}))
+
+	resp := doGet(t, forwardHTTPClient(t, proxyAddr), upstream.URL)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden || hits.Load() != 0 || syncs.Load() != 2 {
+		t.Fatalf("status=%d upstream hits=%d sync attempts=%d, want 403, 0, 2", resp.StatusCode, hits.Load(), syncs.Load())
+	}
+	assertMetricsContain(t, p.metrics, `pipelock_receipt_emit_failures_total{reason="sync"} 1`)
+	assertMetricsContain(t, p.metrics, `pipelock_receipt_emit_failures_total{reason="record"} 1`)
+	assertMetricsContain(t, p.metrics, `pipelock_required_receipt_blocks_total{reason="durability",transport="forward"} 1`)
 }
 
 func TestForwardProxy_RequireReceiptsUnavailableEmitterBlocksAndRecordsMetrics(t *testing.T) {
@@ -1940,7 +1941,6 @@ func TestForwardProxy_RequireReceiptsSuccessEmitsIntentOutcomePair(t *testing.T)
 		t.Fatalf("%s is empty", blockreason.HeaderRecordedReceipt)
 	}
 
-	waitForTransportOutcomeReceipt(t, rph.dir, TransportForward)
 	receipts := rph.findReceipts(t)
 	if len(receipts) != 2 {
 		t.Fatalf("receipt count = %d, want intent/outcome pair", len(receipts))
@@ -2055,7 +2055,6 @@ func TestForwardProxy_RequireReceiptsCompressedBlockOutcomeStatus(t *testing.T) 
 		t.Fatalf("status = %d, want 403", resp.StatusCode)
 	}
 
-	waitForTransportOutcomeReceipt(t, rph.dir, TransportForward)
 	receipts := rph.findReceipts(t)
 	var intent, outcome receipt.Receipt
 	for _, rcpt := range receipts {
@@ -2112,7 +2111,6 @@ func TestForwardProxy_RequireReceiptsA2ASSEWarnOutcomeStatus(t *testing.T) {
 		t.Fatalf("status = %d, want 200", resp.StatusCode)
 	}
 
-	waitForTransportOutcomeReceipt(t, rph.dir, TransportForward)
 	receipts := rph.findReceipts(t)
 	var intent, outcome receipt.Receipt
 	for _, rcpt := range receipts {
@@ -2181,22 +2179,14 @@ func TestForwardProxy_RequireReceiptsOutcomeEmitFailureDoesNotFailRequest(t *tes
 	if receipts[0].ActionRecord.DecisionPhase != receipt.DecisionPhaseIntent {
 		t.Fatalf("receipt phase = %q, want %q", receipts[0].ActionRecord.DecisionPhase, receipt.DecisionPhaseIntent)
 	}
-	// The response reaches the client before the outcome receipt is attempted,
-	// so the failure is logged after the body is read. Wait for it.
+	// The response reaches the client before the outcome receipt is attempted.
+	// Stop the handler before reading the audit line it writes on the way out.
+	drainProxyReceiptProducers(t)
 	wantAudit := []string{"event=receipt_channel_broken", "audit_gap=true", "phase=outcome", "layer=outcome"}
-	var auditLog []byte
-	testwait.For(t, waitForReceiptTimeout, func() bool {
-		auditLog, err = os.ReadFile(filepath.Clean(auditPath))
-		if err != nil {
-			return false
-		}
-		for _, want := range wantAudit {
-			if !strings.Contains(string(auditLog), want) {
-				return false
-			}
-		}
-		return true
-	}, "outcome receipt failure in audit log %s", auditPath)
+	auditLog, err := os.ReadFile(filepath.Clean(auditPath))
+	if err != nil {
+		t.Fatalf("read audit log: %v", err)
+	}
 	for _, want := range wantAudit {
 		if !strings.Contains(string(auditLog), want) {
 			t.Fatalf("audit log %q missing %q", string(auditLog), want)
@@ -3066,7 +3056,7 @@ func TestForwardHTTPBlocksNonAllowlistedGitPush(t *testing.T) {
 	}
 	client := &http.Client{
 		Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)},
-		Timeout:   2 * time.Second,
+		Timeout:   proxyClientHangGuard,
 	}
 	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, "http://github.com/acme/public.git/git-receive-pack", strings.NewReader("0000"))
 	if err != nil {
@@ -3160,6 +3150,7 @@ func TestForwardHTTPGitPushRedirectAllowlist(t *testing.T) {
 			defer backend.Close()
 
 			proxyAddr, p, cleanup := setupForwardProxyWithInstance(t, func(cfg *config.Config) {
+				cfg.Taint.Enabled = false
 				cfg.GitProtection.Enabled = true
 				cfg.GitProtection.AllowedPushRepos = []string{"git.vendor.example/acme/private"}
 			})
@@ -3178,7 +3169,7 @@ func TestForwardHTTPGitPushRedirectAllowlist(t *testing.T) {
 			if err != nil {
 				t.Fatalf("parse proxy URL: %v", err)
 			}
-			client := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)}, Timeout: 2 * time.Second}
+			client := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)}, Timeout: proxyClientHangGuard}
 			req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, "http://git.vendor.example"+tt.requestPath, strings.NewReader("0000"))
 			if err != nil {
 				t.Fatalf("new request: %v", err)
@@ -5022,6 +5013,27 @@ func TestConnectCEEEntropyNotFed(t *testing.T) {
 func setupForwardProxyWithTLS(t *testing.T, cfgMod func(*config.Config), upstreamRootCAs *x509.CertPool) (string, *x509.CertPool, func()) {
 	t.Helper()
 
+	return setupForwardProxyWithTLSLogger(t, nil, cfgMod, upstreamRootCAs)
+}
+
+// setupForwardProxyWithTLSLogger is setupForwardProxyWithTLS with a caller
+// supplied audit logger, so a test can assert what the intercept path audited.
+// A nil logger keeps the no-op default.
+func setupForwardProxyWithTLSLogger(t *testing.T, logger *audit.Logger, cfgMod func(*config.Config), upstreamRootCAs *x509.CertPool) (string, *x509.CertPool, func()) {
+	t.Helper()
+	return setupForwardProxyWithTLSLoggerWrapped(t, logger, cfgMod, upstreamRootCAs, nil)
+}
+
+// setupForwardProxyWithTLSLoggerWrapped is setupForwardProxyWithTLSLogger with
+// an optional wrapper around the proxy handler, for tests that must observe
+// when a hijacked CONNECT handler returns.
+func setupForwardProxyWithTLSLoggerWrapped(t *testing.T, logger *audit.Logger, cfgMod func(*config.Config), upstreamRootCAs *x509.CertPool, wrap func(http.Handler) http.Handler) (string, *x509.CertPool, func()) {
+	return setupForwardProxyWithTLSLoggerInstance(t, logger, cfgMod, upstreamRootCAs, wrap, nil)
+}
+
+func setupForwardProxyWithTLSLoggerInstance(t *testing.T, logger *audit.Logger, cfgMod func(*config.Config), upstreamRootCAs *x509.CertPool, wrap func(http.Handler) http.Handler, configure func(*Proxy)) (string, *x509.CertPool, func()) {
+	t.Helper()
+
 	// Generate a CA for TLS interception.
 	tmpDir := t.TempDir()
 	certPath := filepath.Join(tmpDir, "ca.pem")
@@ -5036,7 +5048,7 @@ func setupForwardProxyWithTLS(t *testing.T, cfgMod func(*config.Config), upstrea
 	pool := x509.NewCertPool()
 	pool.AddCert(ca)
 
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
 	cfg.APIAllowlist = nil
@@ -5056,12 +5068,17 @@ func setupForwardProxyWithTLS(t *testing.T, cfgMod func(*config.Config), upstrea
 	cfg.ApplyDefaults()
 	cfg.Internal = savedInternal
 
-	logger := audit.NewNop()
+	if logger == nil {
+		logger = audit.NewNop()
+	}
 	sc := scanner.MustNew(cfg)
 	m := metrics.New()
 	p, pErr := New(cfg, logger, sc, m)
 	if pErr != nil {
 		t.Fatalf("proxy.New: %v", pErr)
+	}
+	if configure != nil {
+		configure(p)
 	}
 	if err := p.LoadCertCache(cfg); err != nil {
 		t.Fatalf("LoadCertCache: %v", err)
@@ -5078,36 +5095,18 @@ func setupForwardProxyWithTLS(t *testing.T, cfgMod func(*config.Config), upstrea
 		t.Fatalf("listen: %v", listenErr)
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
-
-	go func() {
-		mux := http.NewServeMux()
-		mux.HandleFunc("/fetch", p.handleFetch)
-		mux.HandleFunc("/health", p.handleHealth)
-
-		handler := p.buildHandler(mux)
-
-		srv := &http.Server{
-			Handler:           handler,
-			ReadHeaderTimeout: 5 * time.Second,
-			BaseContext: func(_ net.Listener) context.Context {
-				return ctx
-			},
-		}
-
-		go func() {
-			<-ctx.Done()
-			shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 2*time.Second)
-			defer shutdownCancel()
-			_ = srv.Shutdown(shutdownCtx)
-		}()
-
-		_ = srv.Serve(ln)
-	}()
+	mux := http.NewServeMux()
+	mux.HandleFunc("/fetch", p.handleFetch)
+	mux.HandleFunc("/health", p.handleHealth)
+	handler := p.buildHandler(mux)
+	if wrap != nil {
+		handler = wrap(handler)
+	}
+	stop := startTestProxyServer(t, ln, handler)
 
 	proxyAddr := ln.Addr().String()
 	return proxyAddr, pool, func() {
-		cancel()
+		stop()
 		p.Close()
 	}
 }
@@ -5126,6 +5125,28 @@ func newIPv4TLSServer(t *testing.T, handler http.Handler) *httptest.Server {
 	return srv
 }
 
+func newIPv4TLSServerForHost(t *testing.T, handler http.Handler, host string) (*httptest.Server, *x509.Certificate) {
+	t.Helper()
+	ca, caKey, _, err := certgen.GenerateCA("Test upstream", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaf, err := certgen.GenerateLeaf(ca, caKey, host, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lc := net.ListenConfig{}
+	ln, err := lc.Listen(context.Background(), "tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Skipf("cannot listen on IPv4 loopback: %v", err)
+	}
+	srv := httptest.NewUnstartedServer(handler)
+	srv.Listener = ln
+	srv.TLS = &tls.Config{Certificates: []tls.Certificate{*leaf}}
+	srv.StartTLS()
+	return srv, ca
+}
+
 // TestConnectTLSInterceptIntegration exercises the full CONNECT → hijack →
 // SNI verification → interceptTunnel → response scanning path through the
 // actual proxy. This is the production code path (forward.go:272-296).
@@ -5141,7 +5162,10 @@ func TestConnectTLSInterceptIntegration(t *testing.T) {
 	backendPool := x509.NewCertPool()
 	backendPool.AddCert(backend.Certificate())
 
-	proxyAddr, pool, cleanup := setupForwardProxyWithTLS(t, nil, backendPool)
+	var proxy *Proxy
+	proxyAddr, pool, cleanup := setupForwardProxyWithTLSLoggerInstance(
+		t, nil, airlockDrainProxyConfig, backendPool, nil, func(p *Proxy) { proxy = p },
+	)
 	defer cleanup()
 
 	// CONNECT to the backend through the proxy.
@@ -5186,6 +5210,27 @@ func TestConnectTLSInterceptIntegration(t *testing.T) {
 	}
 	if !strings.Contains(string(body), "clean response from backend") {
 		t.Errorf("unexpected body: %s", body)
+	}
+	sess := proxy.sessionMgrPtr.Load().SessionByKey(testLoopbackIP)
+	if sess == nil {
+		t.Fatal("intercepted CONNECT did not establish a session")
+	}
+	if got := len(sess.ScopedSnapshots()); got != 0 {
+		t.Errorf("intercepted CONNECT and inner admission consumed %d lanes", got)
+	}
+	if changed, _, _ := sess.escalateAirlockForScope(adaptiveScopeForHost(host), config.AirlockTierDrain, "test"); !changed {
+		t.Fatal("intercepted destination did not enter drain")
+	}
+	if err := tlsConn.SetReadDeadline(time.Now().Add(testwait.Deadline(5 * time.Second))); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tlsConn.Read(make([]byte, 1)); err == nil {
+		t.Fatal("intercepted tunnel remained active after destination drain")
+	} else {
+		var timeout net.Error
+		if errors.As(err, &timeout) && timeout.Timeout() {
+			t.Fatal("intercepted tunnel was not cancelled by destination drain")
+		}
 	}
 }
 
@@ -5247,6 +5292,327 @@ func TestConnectTLSInterceptInjectionBlocked(t *testing.T) {
 
 	if innerResp.StatusCode != http.StatusForbidden {
 		t.Fatalf("expected 403 (injection blocked), got %d", innerResp.StatusCode)
+	}
+}
+
+func dialTLSRateLimitTunnel(t *testing.T, proxyAddr, target, serverName string, roots *x509.CertPool, proto int, offerHTTP1ALPN bool) (*tls.Conn, *bufio.Reader, *http.ClientConn) {
+	t.Helper()
+	conn := dialProxy(t, proxyAddr)
+	t.Cleanup(func() { _ = conn.Close() })
+	if _, err := fmt.Fprintf(conn, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n", target, target); err != nil {
+		t.Fatal(err)
+	}
+	reader := bufio.NewReader(conn)
+	connectResponse, err := http.ReadResponse(reader, nil)
+	if err != nil {
+		t.Fatalf("CONNECT response: %v", err)
+	}
+	_ = connectResponse.Body.Close()
+	if connectResponse.StatusCode != http.StatusOK {
+		t.Fatalf("CONNECT status = %d, want 200", connectResponse.StatusCode)
+	}
+	protocol := "http/1.1"
+	if proto == 2 {
+		protocol = "h2"
+	}
+	var nextProtos []string
+	if proto == 2 {
+		nextProtos = []string{protocol}
+	} else if offerHTTP1ALPN {
+		nextProtos = []string{protocol}
+	}
+	tlsConn := tls.Client(readerConn{Reader: reader, Conn: conn}, &tls.Config{
+		RootCAs: roots, ServerName: serverName, MinVersion: tls.VersionTLS12, NextProtos: nextProtos,
+	})
+	t.Cleanup(func() { _ = tlsConn.Close() })
+	if err := tlsConn.HandshakeContext(t.Context()); err != nil {
+		t.Fatalf("TLS handshake: %v", err)
+	}
+	if got := tlsConn.ConnectionState().NegotiatedProtocol; proto == 2 && got != protocol {
+		t.Fatalf("negotiated protocol = %q, want %q", got, protocol)
+	}
+	if proto == 1 {
+		return tlsConn, bufio.NewReader(tlsConn), nil
+	}
+	var protocols http.Protocols
+	protocols.SetHTTP1(true)
+	protocols.SetHTTP2(true)
+	h2Transport := &http.Transport{
+		Protocols: &protocols,
+		DialTLSContext: func(context.Context, string, string) (net.Conn, error) {
+			return tlsConn, nil
+		},
+	}
+	clientConn, err := h2Transport.NewClientConn(t.Context(), "https", target)
+	if err != nil {
+		t.Fatalf("create HTTP/2 client connection: %v", err)
+	}
+	t.Cleanup(func() { _ = clientConn.Close() })
+	return tlsConn, bufio.NewReader(tlsConn), clientConn
+}
+
+func doRateLimitTunnelRequest(t *testing.T, tlsConn *tls.Conn, reader *bufio.Reader, h2 *http.ClientConn, target, path string) (*http.Response, error) {
+	t.Helper()
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://"+target+path, nil)
+	if err != nil {
+		return nil, err
+	}
+	if h2 == nil {
+		req.Header.Set("Connection", "keep-alive")
+	}
+	if h2 != nil {
+		return h2.RoundTrip(req)
+	}
+	if err := req.Write(tlsConn); err != nil {
+		return nil, err
+	}
+	return http.ReadResponse(reader, req)
+}
+
+func httpClientOnEstablishedTLSConnection(conn net.Conn) *http.Client {
+	used := false
+	transport := &http.Transport{DialTLSContext: func(context.Context, string, string) (net.Conn, error) {
+		if used {
+			return nil, errors.New("test TLS tunnel already assigned")
+		}
+		used = true
+		return conn, nil
+	}}
+	return &http.Client{Transport: transport}
+}
+
+func TestConnectTLSInterceptRateLimit(t *testing.T) {
+	for _, testCase := range []struct {
+		name           string
+		proto          int
+		offerHTTP1ALPN bool
+	}{
+		{name: "http1_no_alpn", proto: 1},
+		{name: "http1_alpn", proto: 1, offerHTTP1ALPN: true},
+		{name: "http2", proto: 2},
+	} {
+		for _, limit := range []int{1, 2} {
+			for _, enforce := range []bool{true, false} {
+				t.Run(fmt.Sprintf("%s/limit_%d/enforce_%t", testCase.name, limit, enforce), func(t *testing.T) {
+					var arrivals atomic.Int32
+					backend, upstreamCA := newIPv4TLSServerForHost(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+						arrivals.Add(1)
+						w.Header().Set("Content-Type", "text/plain")
+						_, _ = io.WriteString(w, "rate fixture response")
+					}), "localhost")
+					defer backend.Close()
+					backendPool := x509.NewCertPool()
+					backendPool.AddCert(upstreamCA)
+					proxyAddr, roots, cleanup := setupForwardProxyWithTLS(t, func(cfg *config.Config) {
+						cfg.Enforce = &enforce
+						cfg.FetchProxy.Monitoring.MaxReqPerMinute = config.RequestLimit(limit)
+					}, backendPool)
+					defer cleanup()
+					_, port, err := net.SplitHostPort(backend.Listener.Addr().String())
+					if err != nil {
+						t.Fatal(err)
+					}
+					target := net.JoinHostPort("localhost", port)
+					host := "localhost"
+					tlsConn, reader, h2 := dialTLSRateLimitTunnel(t, proxyAddr, target, host, roots, testCase.proto, testCase.offerHTTP1ALPN)
+					var h1Client *http.Client
+					if testCase.proto == 1 {
+						h1Client = httpClientOnEstablishedTLSConnection(tlsConn)
+						t.Cleanup(h1Client.CloseIdleConnections)
+					}
+					doInner := func(path string) (*http.Response, error) {
+						if h1Client != nil {
+							req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://"+target+path, nil)
+							if err != nil {
+								return nil, err
+							}
+							req.Header.Set("Accept-Encoding", "identity")
+							return h1Client.Do(req)
+						}
+						return doRateLimitTunnelRequest(t, tlsConn, reader, h2, target, path)
+					}
+					resp, err := doInner("/page")
+					if err != nil {
+						t.Fatal(err)
+					}
+					if _, err := io.Copy(io.Discard, resp.Body); err != nil {
+						t.Fatal(err)
+					}
+					_ = resp.Body.Close()
+					if resp.StatusCode != http.StatusOK || arrivals.Load() != 1 {
+						t.Fatalf("first inner request: status=%d arrivals=%d, want status=200 arrivals=1", resp.StatusCode, arrivals.Load())
+					}
+					second, err := doInner("/second")
+					if err != nil {
+						t.Fatalf("second request after arrivals=%d: %v", arrivals.Load(), err)
+					}
+					if _, err := io.Copy(io.Discard, second.Body); err != nil {
+						t.Fatal(err)
+					}
+					_ = second.Body.Close()
+					wantSecondStatus, wantArrivals := http.StatusOK, int32(2)
+					if limit == 1 && enforce {
+						wantSecondStatus, wantArrivals = http.StatusTooManyRequests, 1
+						if got := second.Header.Get("X-Pipelock-Block-Reason"); got != "rate_limit" {
+							t.Errorf("second request block reason = %q, want rate_limit", got)
+						}
+					}
+					t.Logf("CONNECT plus %s GETs: limit=%d statuses=%d,%d arrivals=%d", testCase.name, limit, resp.StatusCode, second.StatusCode, arrivals.Load())
+					if second.StatusCode != wantSecondStatus || arrivals.Load() != wantArrivals {
+						t.Fatalf("second status=%d arrivals=%d, want status=%d arrivals=%d", second.StatusCode, arrivals.Load(), wantSecondStatus, wantArrivals)
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestConnectTLSInterceptWebSocketUpgradeUsesInnerRequestAccounting(t *testing.T) {
+	for _, limit := range []int{1, 2} {
+		t.Run(fmt.Sprintf("limit_%d", limit), func(t *testing.T) {
+			var arrivals atomic.Int32
+			var upgradeArrivals atomic.Int32
+			backend, upstreamCA := newIPv4TLSServerForHost(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				arrivals.Add(1)
+				if r.URL.Path == "/socket" {
+					upgradeArrivals.Add(1)
+				}
+				w.WriteHeader(http.StatusNoContent)
+			}), "localhost")
+			defer backend.Close()
+			backendPool := x509.NewCertPool()
+			backendPool.AddCert(upstreamCA)
+			proxyAddr, roots, cleanup := setupForwardProxyWithTLS(t, func(cfg *config.Config) {
+				enforce := true
+				cfg.Enforce = &enforce
+				cfg.FetchProxy.Monitoring.MaxReqPerMinute = config.RequestLimit(limit)
+			}, backendPool)
+			defer cleanup()
+
+			_, port, err := net.SplitHostPort(backend.Listener.Addr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			target := net.JoinHostPort("localhost", port)
+			tlsConn, reader, _ := dialTLSRateLimitTunnel(t, proxyAddr, target, "localhost", roots, 1, false)
+			pageReq, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://"+target+"/page", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			pageReq.Header.Set("Connection", "keep-alive")
+			if err := pageReq.Write(tlsConn); err != nil {
+				t.Fatalf("write first inner request: %v", err)
+			}
+			pageResp, err := http.ReadResponse(reader, pageReq)
+			if err != nil {
+				t.Fatalf("first inner response: %v", err)
+			}
+			_, _ = io.Copy(io.Discard, pageResp.Body)
+			_ = pageResp.Body.Close()
+			if pageResp.StatusCode != http.StatusNoContent || arrivals.Load() != 1 {
+				t.Fatalf("first inner request: status=%d arrivals=%d, want 204 and one arrival", pageResp.StatusCode, arrivals.Load())
+			}
+
+			upgradeReq, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://"+target+"/socket", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			upgradeReq.Header.Set("Connection", "Upgrade")
+			upgradeReq.Header.Set("Upgrade", "websocket")
+			upgradeReq.Header.Set("Sec-WebSocket-Version", "13")
+			upgradeReq.Header.Set("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+			if err := upgradeReq.Write(tlsConn); err != nil {
+				t.Fatalf("write WebSocket upgrade request: %v", err)
+			}
+			upgradeResp, err := http.ReadResponse(reader, upgradeReq)
+			if err != nil {
+				t.Fatalf("WebSocket upgrade response: %v", err)
+			}
+			_, _ = io.Copy(io.Discard, upgradeResp.Body)
+			_ = upgradeResp.Body.Close()
+
+			wantStatus, wantArrivals := http.StatusNoContent, int32(2)
+			if limit == 1 {
+				wantStatus, wantArrivals = http.StatusTooManyRequests, 1
+				if got := upgradeResp.Header.Get("X-Pipelock-Block-Reason"); got != "rate_limit" {
+					t.Errorf("upgrade block reason = %q, want rate_limit", got)
+				}
+			}
+			wantUpgradeArrivals := int32(1)
+			if limit == 1 {
+				wantUpgradeArrivals = 0
+			}
+			if upgradeResp.StatusCode != wantStatus || arrivals.Load() != wantArrivals || upgradeArrivals.Load() != wantUpgradeArrivals {
+				t.Fatalf("upgrade status=%d arrivals=%d websocket arrivals=%d, want status=%d arrivals=%d websocket arrivals=%d", upgradeResp.StatusCode, arrivals.Load(), upgradeArrivals.Load(), wantStatus, wantArrivals, wantUpgradeArrivals)
+			}
+		})
+	}
+}
+
+func TestConnectTLSInterceptConcurrentHTTP2UsesReservationOnce(t *testing.T) {
+	var arrivals atomic.Int32
+	backend := newIPv4TLSServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		arrivals.Add(1)
+		w.Header().Set("Content-Type", "text/plain")
+		_, _ = io.WriteString(w, "ordinary page")
+	}))
+	defer backend.Close()
+	backendPool := x509.NewCertPool()
+	backendPool.AddCert(backend.Certificate())
+	proxyAddr, roots, cleanup := setupForwardProxyWithTLS(t, func(cfg *config.Config) {
+		enforce := true
+		cfg.Enforce = &enforce
+		cfg.FetchProxy.Monitoring.MaxReqPerMinute = 1
+	}, backendPool)
+	defer cleanup()
+	target := backend.Listener.Addr().String()
+	host, _, err := net.SplitHostPort(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tlsConn, _, clientConn := dialTLSRateLimitTunnel(t, proxyAddr, target, host, roots, 2, false)
+	defer func() { _ = tlsConn.Close() }()
+
+	statuses := make(chan int, 2)
+	errCh := make(chan error, 2)
+	var wg sync.WaitGroup
+	for range 2 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			resp, err := doRateLimitTunnelRequest(t, tlsConn, nil, clientConn, target, "/page")
+			if err != nil {
+				errCh <- err
+				return
+			}
+			_, copyErr := io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+			if copyErr != nil {
+				errCh <- copyErr
+				return
+			}
+			statuses <- resp.StatusCode
+		}()
+	}
+	wg.Wait()
+	close(statuses)
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+	var allowed, rateLimited int
+	for status := range statuses {
+		switch status {
+		case http.StatusOK:
+			allowed++
+		case http.StatusTooManyRequests:
+			rateLimited++
+		default:
+			t.Errorf("unexpected HTTP/2 response status %d", status)
+		}
+	}
+	if allowed != 1 || rateLimited != 1 || arrivals.Load() != 1 {
+		t.Fatalf("allowed=%d rateLimited=%d upstream arrivals=%d, want 1, 1, 1", allowed, rateLimited, arrivals.Load())
 	}
 }
 
@@ -6032,6 +6398,7 @@ func TestForwardHTTP_AdaptiveWarningsStayObservational(t *testing.T) {
 			return url.Parse("http://" + proxyAddr)
 		},
 	}
+	defer transport.CloseIdleConnections()
 	client := &http.Client{Transport: transport}
 
 	for i := range 25 {
@@ -6047,6 +6414,7 @@ func TestForwardHTTP_AdaptiveWarningsStayObservational(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		_, _ = io.Copy(io.Discard, resp.Body)
 		_ = resp.Body.Close()
 		if resp.StatusCode != http.StatusOK {
 			t.Fatalf("warning %d: expected 200, got %d", i, resp.StatusCode)
@@ -6060,7 +6428,8 @@ func TestForwardHTTP_AdaptiveWarningsStayObservational(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = resp.Body.Close() }()
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("clean request after warnings: expected 200, got %d", resp.StatusCode)
 	}
@@ -6258,6 +6627,7 @@ func TestSSRFSafeDialContext_TrustedDomainCannotBypassNonOverridableSSRF(t *test
 	}{
 		{"ipv4 metadata", "169.254.169.254", blockreason.SSRFMetadata},
 		{"azure metadata", "168.63.129.16", blockreason.SSRFMetadata},
+		{"oracle classic metadata", "192.0.0.192", blockreason.SSRFMetadata},
 		{"ipv4 link-local", "169.254.1.10", blockreason.SSRFPrivateIP},
 		{"ipv6 metadata uppercase", "FD00:EC2:0:0:0:0:0:254", blockreason.SSRFMetadata},
 		{"ipv6 link-local", "fe80::1", blockreason.SSRFPrivateIP},
@@ -6310,6 +6680,7 @@ func TestSSRFSafeDialContext_IPAllowlistCannotBypassNonOverridableDirectIP(t *te
 	}{
 		{"ipv4 metadata", "169.254.169.254:80", "169.254.169.254/32", blockreason.SSRFMetadata},
 		{"azure metadata", "168.63.129.16:80", "168.63.129.16/32", blockreason.SSRFMetadata},
+		{"oracle classic metadata", "192.0.0.192:80", "192.0.0.192/32", blockreason.SSRFMetadata},
 		{"ipv4 mapped metadata", "[::ffff:a9fe:a9fe]:80", "::ffff:169.254.169.254/128", blockreason.SSRFMetadata},
 		{"ipv4 link-local", "169.254.1.10:80", "169.254.0.0/16", blockreason.SSRFPrivateIP},
 		{"ipv4 multicast", "224.0.0.1:80", "224.0.0.0/4", blockreason.SSRFPrivateIP},

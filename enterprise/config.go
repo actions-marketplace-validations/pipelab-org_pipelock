@@ -13,7 +13,6 @@ import (
 	"fmt"
 	"net"
 	"os"
-	"regexp"
 	"slices"
 	"time"
 
@@ -155,17 +154,8 @@ func ValidateAgents(cfg *config.Config) error {
 		// Validate DLP patterns in agent profile.
 		if profile.DLP != nil {
 			for _, p := range profile.DLP.Patterns {
-				if err := p.ValidateKeywords(); err != nil {
+				if err := p.Validate(); err != nil {
 					return fmt.Errorf("agent %q: %w", name, err)
-				}
-				if p.Name == "" {
-					return fmt.Errorf("agent %q: DLP pattern missing name", name)
-				}
-				if p.Regex == "" {
-					return fmt.Errorf("agent %q: DLP pattern %q missing regex", name, p.Name)
-				}
-				if _, err := regexp.Compile(p.Regex); err != nil {
-					return fmt.Errorf("agent %q: DLP pattern %q has invalid regex: %w", name, p.Name, err)
 				}
 			}
 		}
@@ -209,6 +199,8 @@ func ValidateAgents(cfg *config.Config) error {
 			if profile.RateLimit.MaxDataPerMinute < 0 {
 				return fmt.Errorf("agent %q: rate_limit.max_data_per_minute must be >= 0", name)
 			}
+		} else if profile.Mode == config.ModeStrict && cfg.FetchProxy.Monitoring.MaxReqPerMinute == config.NoRequestLimit {
+			return fmt.Errorf("agent %q: strict mode needs a request limit: set rate_limit.max_requests_per_minute, because the base setting is unlimited", name)
 		}
 
 		// Validate trusted_domains in agent profile (same rules as top-level).
@@ -271,10 +263,10 @@ func EnforceLicenseGate(c *config.Config) {
 	}
 
 	if c.LicenseKey == "" {
-		_, _ = fmt.Fprintf(os.Stderr, "WARNING: agents: section requires a license key. "+
-			"Multi-agent profiles disabled. Single-agent protection is active.\n"+
-			"Get a license key at https://pipelab.org/pricing\n")
 		stripNamedAgents(c, "no license key is configured")
+		if notice := missingAgentsLicenseNotice(c); notice != "" {
+			_, _ = fmt.Fprint(os.Stderr, notice)
+		}
 		return
 	}
 
@@ -291,13 +283,13 @@ func EnforceLicenseGate(c *config.Config) {
 	crl, crlLoaded, err := loadLicenseCRL(c, pubKey)
 	if err != nil {
 		_, _ = fmt.Fprintf(os.Stderr, "WARNING: license CRL validation failed: %v\n"+
-			"Multi-agent profiles disabled. Single-agent protection is active.\n", err)
+			"Multi-agent profiles disabled.\n", err)
 		stripNamedAgents(c, fmt.Sprintf("license CRL validation failed: %v", err))
 		return
 	}
 	if c.LicenseIntermediateLoadError != "" {
 		_, _ = fmt.Fprintf(os.Stderr, "WARNING: license intermediate validation failed: %s\n"+
-			"Multi-agent profiles disabled. Single-agent protection is active.\n", c.LicenseIntermediateLoadError)
+			"Multi-agent profiles disabled.\n", c.LicenseIntermediateLoadError)
 		stripNamedAgents(c, "license intermediate validation failed: "+c.LicenseIntermediateLoadError)
 		return
 	}
@@ -316,7 +308,7 @@ func EnforceLicenseGate(c *config.Config) {
 	})
 	if err != nil {
 		_, _ = fmt.Fprintf(os.Stderr, "WARNING: license verification failed: %v\n"+
-			"Multi-agent profiles disabled. Single-agent protection is active.\n", err)
+			"Multi-agent profiles disabled.\n", err)
 		if crlLoaded && errors.Is(err, license.ErrLicenseRevoked) {
 			c.LicenseRevoked = true
 			if revoked, ok := crl.RevocationFor(lic.ID); ok {
@@ -376,6 +368,19 @@ func loadLicenseCRL(c *config.Config, pubKey ed25519.PublicKey) (*license.CRL, b
 	return &crl, true, nil
 }
 
+// The loader validates the config after the license gate. If a required
+// listener is missing, that refusal already names its route, owner and
+// license requirement. Never announce active protection before startup.
+func missingAgentsLicenseNotice(c *config.Config) string {
+	// Check only whether the remaining profiles declare the route. The
+	// actual shared port is checked by the loader during validation.
+	if config.ValidateContainmentAgentListener(c.Containment.AgentListener, c.Agents, 0) != nil {
+		return ""
+	}
+	return "WARNING: agents: section requires a license key. Multi-agent profiles disabled.\n" +
+		"Get a license key at https://pipelab.org/pricing\n"
+}
+
 // stripNamedAgents removes all agent profiles except _default.
 // The _default profile provides single-agent protection (free tier)
 // and must survive license gate rejection. It records each removed
@@ -433,6 +438,10 @@ func MergeAgentProfile(base *config.Config, profile *config.AgentProfile) (*conf
 	if profile == nil {
 		profile = &config.AgentProfile{}
 	}
+	// The YAML round-trip drops per-pattern runtime provenance such as Bundle
+	// and BuiltInCreditCard. Start from the base patterns themselves so each
+	// keeps the provenance the loader derived for it.
+	merged.DLP.Patterns = config.CloneDLPPatterns(base.DLP.Patterns)
 
 	if profile.Mode != "" {
 		merged.Mode = profile.Mode
@@ -449,11 +458,16 @@ func MergeAgentProfile(base *config.Config, profile *config.AgentProfile) (*conf
 	if profile.RateLimit != nil {
 		// Wholesale replacement: setting rate_limit on an agent replaces
 		// both fields, so explicit zero means "unlimited" (no inherited limit).
-		merged.FetchProxy.Monitoring.MaxReqPerMinute = profile.RateLimit.MaxRequestsPerMinute
+		merged.FetchProxy.Monitoring.MaxReqPerMinute = config.RequestLimit(profile.RateLimit.MaxRequestsPerMinute)
 		merged.FetchProxy.Monitoring.MaxDataPerMinute = profile.RateLimit.MaxDataPerMinute
 	}
 	if profile.DLP != nil {
 		includeDefaults := profile.DLP.IncludeDefaults == nil || *profile.DLP.IncludeDefaults
+		// Profile patterns earn built-in card provenance only as exact shipped
+		// copies, and only when both the profile and the base keep defaults.
+		profilePatterns := config.CloneDLPPatterns(profile.DLP.Patterns)
+		profileDefaults := includeDefaults && (merged.DLP.IncludeDefaults == nil || *merged.DLP.IncludeDefaults)
+		config.RestoreBuiltInCreditCard(&profileDefaults, profilePatterns)
 		if includeDefaults {
 			// Build a set of agent pattern names for dedup.
 			agentNames := make(map[string]struct{}, len(profile.DLP.Patterns))
@@ -467,9 +481,9 @@ func MergeAgentProfile(base *config.Config, profile *config.AgentProfile) (*conf
 					filtered = append(filtered, p)
 				}
 			}
-			merged.DLP.Patterns = append(filtered, profile.DLP.Patterns...)
+			merged.DLP.Patterns = append(filtered, profilePatterns...)
 		} else {
-			merged.DLP.Patterns = profile.DLP.Patterns
+			merged.DLP.Patterns = profilePatterns
 		}
 	}
 	if profile.SessionProfiling != nil {
@@ -481,6 +495,9 @@ func MergeAgentProfile(base *config.Config, profile *config.AgentProfile) (*conf
 		merged.SessionProfiling.AnomalyAction = profile.SessionProfiling.AnomalyAction
 	}
 	if profile.MCPToolPolicy != nil {
+		if err := profile.MCPToolPolicy.ValidateNoCallerSelectors("agent profile mcp_tool_policy"); err != nil {
+			return nil, err
+		}
 		// Wholesale replacement: setting mcp_tool_policy on an agent
 		// replaces the entire base section, consistent with rate_limit
 		// and session_profiling behavior.
@@ -517,10 +534,11 @@ func MergeAgentProfile(base *config.Config, profile *config.AgentProfile) (*conf
 		}
 	}
 
-	// deepCopyConfig uses a YAML round-trip, which necessarily strips the
-	// yaml-excluded audience metadata even when this profile does not override
-	// DLP at all. Restore exact shipped pattern identities after every profile
-	// merge; custom same-name patterns remain ineligible.
+	// Profile patterns arrive without yaml-excluded audience metadata. Restore
+	// exact shipped pattern identities after every profile merge; custom
+	// same-name patterns remain ineligible. Built-in card provenance was set
+	// per origin above and is not re-derived here, so a bundle rule or a
+	// profile that opts out of defaults cannot gain it.
 	merged.DLP.Patterns = config.CloneDLPPatterns(merged.DLP.Patterns)
 	config.RestoreBuiltInCredentialAudienceHosts(merged.DLP.Patterns)
 
@@ -530,8 +548,8 @@ func MergeAgentProfile(base *config.Config, profile *config.AgentProfile) (*conf
 // ValidateMergedAgent validates a merged agent config.
 func ValidateMergedAgent(name string, cfg *config.Config) error {
 	for _, p := range cfg.DLP.Patterns {
-		if err := p.ValidateKeywords(); err != nil {
-			return fmt.Errorf("agent %q: %w", name, err)
+		if err := p.Validate(); err != nil {
+			return fmt.Errorf("agent %q scanner: %w", name, err)
 		}
 	}
 	// Validate trusted_domains inherited or overridden by the agent profile.
@@ -541,39 +559,17 @@ func ValidateMergedAgent(name string, cfg *config.Config) error {
 	if cfg.Mode == config.ModeStrict && len(cfg.APIAllowlist) == 0 {
 		return fmt.Errorf("agent %q: strict mode requires at least one domain in api_allowlist", name)
 	}
+	if err := cfg.ValidateRequestLimit(); err != nil {
+		return fmt.Errorf("agent %q: %w", name, err)
+	}
 	if cfg.SessionProfiling.Enabled && cfg.SessionProfiling.AnomalyAction != "" {
 		validActions := map[string]bool{config.ActionBlock: true, config.ActionWarn: true}
 		if !validActions[cfg.SessionProfiling.AnomalyAction] {
 			return fmt.Errorf("agent %q: session_profiling.anomaly_action must be %q or %q, got %q", name, config.ActionBlock, config.ActionWarn, cfg.SessionProfiling.AnomalyAction)
 		}
 	}
-	if cfg.MCPToolPolicy.Enabled && cfg.MCPToolPolicy.Action != "" {
-		validActions := map[string]bool{config.ActionBlock: true, config.ActionWarn: true, config.ActionRedirect: true}
-		if !validActions[cfg.MCPToolPolicy.Action] {
-			return fmt.Errorf("agent %q: mcp_tool_policy.action must be %q, %q, or %q, got %q", name, config.ActionBlock, config.ActionWarn, config.ActionRedirect, cfg.MCPToolPolicy.Action)
-		}
-	}
-	// Validate redirect profiles and rule references in agent policy.
-	if cfg.MCPToolPolicy.Enabled {
-		for pname, profile := range cfg.MCPToolPolicy.RedirectProfiles {
-			if len(profile.Exec) == 0 || profile.Exec[0] == "" {
-				return fmt.Errorf("agent %q: redirect_profile %q has empty exec", name, pname)
-			}
-		}
-		for _, r := range cfg.MCPToolPolicy.Rules {
-			effectiveAction := r.Action
-			if effectiveAction == "" {
-				effectiveAction = cfg.MCPToolPolicy.Action
-			}
-			if effectiveAction == config.ActionRedirect {
-				if r.RedirectProfile == "" {
-					return fmt.Errorf("agent %q: mcp_tool_policy rule %q has action=redirect but no redirect_profile", name, r.Name)
-				}
-				if _, ok := cfg.MCPToolPolicy.RedirectProfiles[r.RedirectProfile]; !ok {
-					return fmt.Errorf("agent %q: mcp_tool_policy rule %q references unknown redirect_profile %q", name, r.Name, r.RedirectProfile)
-				}
-			}
-		}
+	if err := cfg.MCPToolPolicy.Validate(cfg.Defer.Enabled); err != nil {
+		return fmt.Errorf("agent %q: %w", name, err)
 	}
 	return nil
 }
@@ -594,8 +590,17 @@ func deepCopyConfig(cfg *config.Config) (*config.Config, error) {
 	}
 	out.LicenseIntermediateCert = licenseIntermediateCert
 	out.LicenseIntermediateLoadError = licenseIntermediateLoadError
+	// The internal YAML copy does not run the config loader to recover
+	// action-only built-in policy intent from the omitted enabled field.
+	out.MCPToolPolicy.BuiltInRules = cfg.MCPToolPolicy.BuiltInRules
+	for name, profile := range cfg.Agents {
+		if profile.MCPToolPolicy != nil {
+			out.Agents[name].MCPToolPolicy.BuiltInRules = profile.MCPToolPolicy.BuiltInRules
+		}
+	}
 	out.CopyMCPCompatibilityWarningsFrom(cfg)
 	out.CopyScannerExceptionDiagnosticsFrom(cfg)
+	out.CopyLanguageRuleStateFrom(cfg)
 	// LicenseAgentsFeature is a runtime-derived bit (yaml:"-"), so the
 	// marshal/unmarshal round-trip above drops it. It must be preserved or the
 	// per-agent scanner built from the merged config would treat a licensed

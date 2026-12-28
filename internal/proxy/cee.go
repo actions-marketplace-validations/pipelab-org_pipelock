@@ -25,6 +25,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/capture"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/decide"
+	"github.com/luckyPipewrench/pipelock/internal/egressobserve"
 	"github.com/luckyPipewrench/pipelock/internal/envelope"
 	"github.com/luckyPipewrench/pipelock/internal/extract"
 	"github.com/luckyPipewrench/pipelock/internal/identitykey"
@@ -63,17 +64,16 @@ func CeeSessionKey(agent, clientIP string) string {
 // The client IP (RemoteAddr, with forwarded-header spoofing stripped on
 // egress) is the only trustworthy anchor. The agent name is trustworthy ONLY
 // when it is NOT attacker-variable:
-//   - ActorAuthBound: identity injected by infrastructure via a spoof-proof
-//     per-listener context override; the caller cannot change it.
+//   - ActorAuthBound: a listener or source address fixes the policy label.
+//     All callers on that route can share the label.
 //   - ActorAuthConfigDefault: a single fixed value from config; constant per
 //     deployment, so it cannot be used to partition.
 //
 // ActorAuthMatched and ActorAuthSelfDeclared both originate from the request
 // header/query (matched merely means the supplied name equals a configured
 // profile, but it is still attacker-supplied), so they are folded to the empty
-// agent and the bucket key collapses to the client IP. Operators who need
-// spoof-proof per-agent CEE separation use per-listener binding
-// (ActorAuthBound), not header-based identity.
+// agent and the bucket key collapses to the client IP. Separating callers
+// by listener requires controlling which ports each caller can reach.
 func ceeKeyAgent(agent string, auth envelope.ActorAuth) string {
 	return identitykey.CEESafeAgent(agent, auth)
 }
@@ -915,6 +915,7 @@ func ceeAdmit(ctx context.Context, opts ceeAdmitOptions) ceeResult {
 	// reassembly is disabled or unavailable would forward an uninspected
 	// request: a fail-open in the one direction this stream exists to close.
 	if pathPayload != nil && pathPayload.depthExceeded {
+		m.BeginEgressCheck().Finish(metrics.EgressUnverified)
 		m.RecordCrossRequestPathDepthExceeded()
 		detail := fmt.Sprintf("URL path exceeds CEE depth cap (%d segments); request cannot be safely inspected",
 			scanner.MaxPathPositions)
@@ -974,8 +975,13 @@ func ceeAdmit(ctx context.Context, opts ceeAdmitOptions) ceeResult {
 			}
 			bodyAppends = append(bodyAppends, appendItem)
 		}
+		var batchCheck metrics.EgressCheck
+		if len(bodyAppends) > 0 {
+			batchCheck = m.BeginEgressCheck()
+		}
 		appendResult, bodyMatches := fb.AppendAndScanOwnedBatch(ctx, identity, bodyAppends, sc)
-		if appendResult != (scanner.FragmentAppendResult{}) {
+		batchCheck.Finish(egressobserve.Fragments(appendResult, bodyMatches, len(bodyAppends), sc == nil))
+		if appendResult.Refused() {
 			return *ceeFragmentEvaluate(ctx, appendResult, nil, sctx)
 		}
 		for _, matches := range bodyMatches {
@@ -1060,7 +1066,9 @@ func ceeFragmentScanInGroup(ctx context.Context, bufferKey, group string, data [
 	}
 	stream := sctx.Identity.Stream(strings.TrimPrefix(bufferKey, sctx.SessionKey))
 	budget := sctx.Identity.Stream(strings.TrimPrefix(group, sctx.SessionKey))
+	fragmentCheck := sctx.Metrics.BeginEgressCheck()
 	appendResult, matches := fb.AppendAndScanOwnedInGroup(ctx, sctx.Identity, budget, stream, data, sctx.Scanner)
+	fragmentCheck.Finish(egressobserve.Fragments(appendResult, [][]scanner.DLPMatch{matches}, 1, sctx.Scanner == nil))
 	return ceeFragmentEvaluate(ctx, appendResult, matches, sctx)
 }
 
@@ -1075,7 +1083,9 @@ func ceeFragmentScanSegments(ctx context.Context, bufferKey string, payload *cee
 	// Over-depth paths are denied earlier in ceeAdmit, before the
 	// fragment-reassembly gate, so they never reach this point.
 	stream := sctx.Identity.Stream(strings.TrimPrefix(bufferKey, sctx.SessionKey))
+	fragmentCheck := sctx.Metrics.BeginEgressCheck()
 	appendResult, matches := fb.AppendAndScanPathSegmentsOwned(ctx, sctx.Identity, stream, payload.segments, sctx.Scanner)
+	fragmentCheck.Finish(egressobserve.Fragments(appendResult, [][]scanner.DLPMatch{matches}, 1, sctx.Scanner == nil))
 	return ceeFragmentEvaluate(ctx, appendResult, matches, sctx)
 }
 
@@ -1156,16 +1166,23 @@ func ceeFragmentEvaluate(ctx context.Context, appendResult scanner.FragmentAppen
 		}
 	}
 	detail := fmt.Sprintf("fragment reassembly DLP match: %s", primary.PatternName)
+	if cause := primary.InspectionDetail(); cause != "" {
+		detail += "; " + cause
+	}
 	if !inspectionLimit && coreFragment {
 		detail = fmt.Sprintf("fragment reassembly DLP match: %s; core pattern cannot be downgraded", primary.PatternName)
 	}
 	actx := newHTTPAuditContext(ctx, logger, httpAuditEvent{Method: "CEE", TargetURL: targetURL, ClientIP: clientIP, RequestID: requestID, Agent: agent})
 	if inspectionLimit || enforcedBlock(nil, ceeCfg.Action, coreFragment) {
 		logger.LogBlocked(actx, "cross_request_fragment", detail)
+		reason := ceereason.ClientFragmentMatch
+		if cause := primary.InspectionDetail(); cause != "" {
+			reason += "; " + cause
+		}
 		return &ceeResult{
 			Blocked:     true,
 			FragmentHit: true,
-			Reason:      ceereason.ClientFragmentMatch,
+			Reason:      reason,
 			BlockKind:   primary.PatternName,
 		}
 	}

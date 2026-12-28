@@ -9,22 +9,30 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	goruntime "runtime"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/audit"
+	"github.com/luckyPipewrench/pipelock/internal/certgen"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/edition"
+	"github.com/luckyPipewrench/pipelock/internal/envelope"
+	"github.com/luckyPipewrench/pipelock/internal/httpstream"
 	"github.com/luckyPipewrench/pipelock/internal/killswitch"
 	"github.com/luckyPipewrench/pipelock/internal/mcp"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
+	"github.com/luckyPipewrench/pipelock/internal/proxy"
 	"github.com/luckyPipewrench/pipelock/internal/sandbox"
 	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
@@ -90,12 +98,17 @@ func TestSetupMCPSandboxBridge_LinuxStartsBridge(t *testing.T) {
 	if got := stderr.String(); !strings.Contains(got, "MCP sandbox egress bridge enabled") {
 		t.Fatalf("stderr = %q, want bridge enabled message", got)
 	}
-	closeBridge()
+	_ = closeBridge()
 }
 
 func TestSetupMCPSandboxBridge_StartError(t *testing.T) {
 	t.Parallel()
+	t.Run("sandbox setup", testSetupMCPSandboxBridgeStartError)
+	t.Run("child preparation", testMCPChildProxyPreparationCleanup)
+}
 
+func testSetupMCPSandboxBridgeStartError(t *testing.T) {
+	t.Helper()
 	cfg := config.Defaults()
 	wantErr := errors.New("bridge unavailable")
 	launchCfg := sandbox.LaunchConfig{}
@@ -122,6 +135,87 @@ func TestSetupMCPSandboxBridge_StartError(t *testing.T) {
 	}
 	if launchCfg.BridgeSocketPath != "" {
 		t.Fatalf("BridgeSocketPath = %q, want empty", launchCfg.BridgeSocketPath)
+	}
+}
+
+func testMCPChildProxyPreparationCleanup(t *testing.T) {
+	t.Helper()
+	cfg := config.Defaults()
+	cfg.TLSInterception.Enabled = true
+	certDir := t.TempDir()
+	cfg.TLSInterception.CACertPath = filepath.Join(certDir, "ca.pem")
+	cfg.TLSInterception.CAKeyPath = filepath.Join(certDir, "ca-key.pem")
+	cert, key, _, err := certgen.GenerateCA("Child proxy startup test", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := certgen.SaveCA(cfg.TLSInterception.CACertPath, cfg.TLSInterception.CAKeyPath, cert, key); err != nil {
+		t.Fatal(err)
+	}
+	roots := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Raw})
+	rootFailure := errors.New("system root fixture unavailable")
+	for _, tc := range []struct{ name, want string }{
+		{"system roots", "MCP child proxy system roots"},
+		{"bundle write", "create CA cache directory"},
+		{"success", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var listener net.Listener
+			var dir string
+			dialer := net.Dialer{Timeout: time.Second}
+			bridge, err := startMCPSandboxBridge(mcpSandboxBridgeStartOptions{
+				Context: t.Context(), Config: cfg, AuditLogger: audit.NewNop(), Rec: &proxy.SessionState{},
+				ChildIdentity: &edition.AgentIdentity{Name: "fixture", Auth: envelope.ActorAuthBound},
+				childSystemRoots: func(b *mcpSandboxBridge) ([]byte, error) {
+					t.Cleanup(func() { _ = b.Close() })
+					listener, dir = b.listener, b.dir
+					conn, err := dialer.DialContext(t.Context(), "tcp4", listener.Addr().String())
+					if err != nil {
+						t.Fatalf("TCP listener was not bound during preparation: %v", err)
+					}
+					_ = conn.Close()
+					if _, err := os.Stat(dir); err != nil {
+						t.Fatalf("bundle directory unavailable during preparation: %v", err)
+					}
+					switch tc.name {
+					case "system roots":
+						return nil, rootFailure
+					case "bundle write":
+						// A file at the cache directory path prevents bundle creation,
+						// including when the test runs with elevated privileges.
+						if err := os.WriteFile(filepath.Join(dir, "pipelock"), nil, 0o600); err != nil {
+							t.Fatal(err)
+						}
+					}
+					return roots, nil
+				},
+			})
+			if tc.want == "" {
+				if err != nil {
+					t.Fatal(err)
+				}
+				if closeErr := bridge.Close(); closeErr != nil {
+					t.Fatal(closeErr)
+				}
+			} else {
+				if bridge != nil || err == nil || !strings.Contains(err.Error(), tc.want) {
+					t.Fatalf("startup error = %v, want %s", err, tc.want)
+				}
+				if tc.name == "system roots" && !errors.Is(err, rootFailure) {
+					t.Fatalf("startup error = %v, want wrapped root failure", err)
+				}
+			}
+			if listener == nil || dir == "" {
+				t.Fatal("startup did not reach child proxy preparation")
+			}
+			// A parallel test can reuse the port. Check the original listener.
+			if err := listener.Close(); !errors.Is(err, net.ErrClosed) {
+				t.Errorf("listener close after cleanup = %v, want net.ErrClosed", err)
+			}
+			if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("bundle directory stat after cleanup = %v, want not exist", err)
+			}
+		})
 	}
 }
 
@@ -158,37 +252,20 @@ func TestSetupMCPSandboxBridge_NonLinuxWarns(t *testing.T) {
 		t.Fatalf("BridgeSocketPath = %q, want empty", launchCfg.BridgeSocketPath)
 	}
 	got := stderr.String()
-	if !strings.Contains(got, "Linux-only") || !strings.Contains(got, "HTTPS_PROXY") {
+	if !strings.Contains(got, "Linux-only") || !strings.Contains(got, "--child-proxy") {
 		t.Fatalf("stderr = %q, want actionable non-Linux warning", got)
 	}
-	closeBridge()
+	_ = closeBridge()
 }
 
-func TestMCPSandboxBridgeHelpers_NilAndClosed(t *testing.T) {
+func TestMCPSandboxBridgeHelpers_Nil(t *testing.T) {
 	t.Parallel()
 
 	var nilBridge *mcpSandboxBridge
 	if nilBridge.SocketPath() != "" {
 		t.Fatal("nil bridge SocketPath should be empty")
 	}
-	nilBridge.Close()
-
-	trackedConn, peerConn := net.Pipe()
-	t.Cleanup(func() { _ = peerConn.Close() })
-
-	bridge := &mcpSandboxBridge{
-		conns: map[net.Conn]struct{}{
-			trackedConn: {},
-		},
-	}
-	conns := bridge.markClosed()
-	if len(conns) != 1 || conns[0] != trackedConn {
-		t.Fatalf("markClosed tracked %d conn(s), want original tracked conn", len(conns))
-	}
-	if bridge.trackConn(peerConn) {
-		t.Fatal("trackConn succeeded after bridge was marked closed")
-	}
-	bridge.Close()
+	_ = nilBridge.Close()
 }
 
 func TestStartMCPSandboxBridge_ForcesForwardProxyIntoScanner(t *testing.T) {
@@ -207,6 +284,7 @@ func TestStartMCPSandboxBridge_ForcesForwardProxyIntoScanner(t *testing.T) {
 	t.Cleanup(cancel)
 
 	bridge, err := startMCPSandboxBridge(mcpSandboxBridgeStartOptions{
+		Rec:         &proxy.SessionState{},
 		Context:     ctx,
 		Config:      cfg,
 		KillSwitch:  killswitch.New(cfg),
@@ -215,7 +293,7 @@ func TestStartMCPSandboxBridge_ForcesForwardProxyIntoScanner(t *testing.T) {
 	if err != nil {
 		t.Fatalf("startMCPSandboxBridge: %v", err)
 	}
-	t.Cleanup(bridge.Close)
+	t.Cleanup(func() { _ = bridge.Close() })
 
 	conn, err := (&net.Dialer{}).DialContext(ctx, "unix", bridge.SocketPath())
 	if err != nil {
@@ -275,8 +353,11 @@ func TestStartMCPSandboxBridge_CONNECTThroughScanner(t *testing.T) {
 	cfg.Internal = nil
 	cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8"}
 	cfg.ForwardProxy.Enabled = false
+	parent, calls := newMCPTestParent(t, targetLn.Addr().String())
+	cfg.EgressProxy.URL = parent.URL
 
 	bridge, err := startMCPSandboxBridge(mcpSandboxBridgeStartOptions{
+		Rec:         &proxy.SessionState{},
 		Context:     ctx,
 		Config:      cfg,
 		KillSwitch:  killswitch.New(cfg),
@@ -285,7 +366,7 @@ func TestStartMCPSandboxBridge_CONNECTThroughScanner(t *testing.T) {
 	if err != nil {
 		t.Fatalf("startMCPSandboxBridge: %v", err)
 	}
-	t.Cleanup(bridge.Close)
+	t.Cleanup(func() { _ = bridge.Close() })
 
 	conn, err := (&net.Dialer{}).DialContext(ctx, "unix", bridge.SocketPath())
 	if err != nil {
@@ -316,6 +397,9 @@ func TestStartMCPSandboxBridge_CONNECTThroughScanner(t *testing.T) {
 	}
 	if string(got) != "pong" {
 		t.Fatalf("tunnel echo = %q, want pong", string(got))
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("sandbox tunnel reached parent %d times", calls.Load())
 	}
 }
 
@@ -351,6 +435,7 @@ func TestStartMCPSandboxBridge_ContextCancelClosesTunnel(t *testing.T) {
 	cfg.ForwardProxy.Enabled = false
 
 	bridge, err := startMCPSandboxBridge(mcpSandboxBridgeStartOptions{
+		Rec:         &proxy.SessionState{},
 		Context:     ctx,
 		Config:      cfg,
 		KillSwitch:  killswitch.New(cfg),
@@ -359,7 +444,7 @@ func TestStartMCPSandboxBridge_ContextCancelClosesTunnel(t *testing.T) {
 	if err != nil {
 		t.Fatalf("startMCPSandboxBridge: %v", err)
 	}
-	t.Cleanup(bridge.Close)
+	t.Cleanup(func() { _ = bridge.Close() })
 
 	conn, err := (&net.Dialer{}).DialContext(ctx, "unix", bridge.SocketPath())
 	if err != nil {
@@ -411,6 +496,7 @@ func TestStartMCPSandboxBridge_KillSwitchBlocks(t *testing.T) {
 	t.Cleanup(cancel)
 
 	bridge, err := startMCPSandboxBridge(mcpSandboxBridgeStartOptions{
+		Rec:         &proxy.SessionState{},
 		Context:     ctx,
 		Config:      cfg,
 		KillSwitch:  killswitch.New(cfg),
@@ -419,7 +505,7 @@ func TestStartMCPSandboxBridge_KillSwitchBlocks(t *testing.T) {
 	if err != nil {
 		t.Fatalf("startMCPSandboxBridge: %v", err)
 	}
-	t.Cleanup(bridge.Close)
+	t.Cleanup(func() { _ = bridge.Close() })
 
 	conn, err := (&net.Dialer{}).DialContext(ctx, "unix", bridge.SocketPath())
 	if err != nil {
@@ -458,12 +544,13 @@ func TestMCPSandboxBridgeNeverServesMetrics(t *testing.T) {
 				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
 				bridge, err := startMCPSandboxBridge(mcpSandboxBridgeStartOptions{
+					Rec:     &proxy.SessionState{},
 					Context: ctx, Config: cfg, KillSwitch: killswitch.New(cfg), AuditLogger: audit.NewNop(),
 				})
 				if err != nil {
 					t.Fatal(err)
 				}
-				defer bridge.Close()
+				defer func() { _ = bridge.Close() }()
 				for _, route := range []string{"/health", "/metrics", "/stats"} {
 					conn, err := (&net.Dialer{}).DialContext(ctx, "unix", bridge.SocketPath())
 					if err != nil {
@@ -521,12 +608,13 @@ func TestMCPSandboxBridgeMetricsUsesBoundAddress(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	bridge, err := startMCPSandboxBridge(mcpSandboxBridgeStartOptions{
+		Rec:     &proxy.SessionState{},
 		Context: ctx, Config: cfg, KillSwitch: killswitch.New(cfg), AuditLogger: audit.NewNop(), MetricsBoundAddr: boundAddr,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer bridge.Close()
+	defer func() { _ = bridge.Close() }()
 	transport := &http.Transport{Proxy: nil, DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 		return (&net.Dialer{}).DialContext(ctx, "unix", bridge.SocketPath())
 	}}
@@ -546,5 +634,92 @@ func TestMCPSandboxBridgeMetricsUsesBoundAddress(t *testing.T) {
 		if readErr != nil || resp.StatusCode != http.StatusForbidden || !bytes.Contains(data, []byte("ssrf_private_ip")) {
 			t.Fatalf("agent metrics dial %s = %d, %v, %s", route, resp.StatusCode, readErr, data)
 		}
+	}
+}
+
+func TestMCPSandboxBridgeCloseWaitsForHijackedHandler(t *testing.T) {
+	t.Run("drained", func(t *testing.T) { checkMCPSandboxBridgeClose(t, false) })
+	t.Run("timed out", func(t *testing.T) { checkMCPSandboxBridgeClose(t, true) })
+}
+
+func checkMCPSandboxBridgeClose(t *testing.T, timeout bool) {
+	t.Helper()
+	listener, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bridge := &mcpSandboxBridge{listener: listener}
+	release := make(chan struct{})
+	handlerReturned := make(chan struct{})
+	hijacked := make(chan error, 1)
+	bridge.serve(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		defer close(handlerReturned)
+		conn, _, err := http.NewResponseController(w).Hijack()
+		hijacked <- err
+		if err == nil {
+			defer func() { _ = conn.Close() }()
+			<-release
+		}
+	}))
+	defer func() { _ = bridge.Close() }()
+	defer close(release) // Also let the handler exit on a failed assertion.
+
+	client, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = client.Close() }()
+	if err := client.SetDeadline(time.Now().Add(testwait.Deadline(2 * time.Second))); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(client, "GET / HTTP/1.1\r\nHost: proxy.example\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-hijacked:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(testwait.Deadline(2 * time.Second)):
+		t.Fatal("handler did not hijack the connection")
+	}
+
+	closed := make(chan error, 1)
+	go func() { closed <- bridge.Close() }()
+	if _, err := client.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+		t.Fatalf("read after shutdown = %v, want EOF", err)
+	}
+	if timeout {
+		select {
+		case err := <-closed:
+			if !errors.Is(err, httpstream.ErrShutdownIncomplete) || !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("bridge close = %v, want incomplete drain timeout", err)
+			}
+		case <-time.After(testwait.Deadline(serverShutdownTimeout + 2*time.Second)):
+			t.Fatal("bridge did not report the drain timeout")
+		}
+		if err := bridge.Close(); !errors.Is(err, httpstream.ErrShutdownIncomplete) {
+			t.Fatalf("repeat bridge close = %v, want incomplete drain", err)
+		}
+		return
+	}
+	select {
+	case err := <-closed:
+		t.Fatalf("bridge closed while handler was still running: %v", err)
+	case <-time.After(20 * time.Millisecond):
+	}
+	release <- struct{}{}
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-handlerReturned:
+		default:
+			t.Fatal("bridge closed before the handler returned")
+		}
+	case <-time.After(testwait.Deadline(2 * time.Second)):
+		t.Fatal("bridge did not close after the handler returned")
 	}
 }

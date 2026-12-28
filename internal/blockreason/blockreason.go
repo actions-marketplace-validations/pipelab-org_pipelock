@@ -71,6 +71,7 @@ type Reason string
 const (
 	// Egress / network layer.
 	SchemeBlocked      Reason = "scheme_blocked"
+	DomainNotAllowed   Reason = "domain_not_allowed"
 	DomainBlocklist    Reason = "domain_blocklist"
 	SSRFPrivateIP      Reason = "ssrf_private_ip"
 	SSRFMetadata       Reason = "ssrf_metadata"
@@ -84,12 +85,16 @@ const (
 	DataBudget         Reason = "data_budget"
 	ResponseSize       Reason = "response_size"
 	ResponseIncomplete Reason = "response_incomplete"
+	// ConnectPortNotAllowed: a CONNECT tunnel asked for a port outside
+	// forward_proxy.connect_ports.
+	ConnectPortNotAllowed Reason = "connect_port_not_allowed"
 
 	// Content / payload layer.
-	DLPMatch         Reason = "dlp_match"
-	PromptInjection  Reason = "prompt_injection"
-	RedactionFailure Reason = "redaction_failure"
-	MediaPolicy      Reason = "media_policy"
+	DLPMatch                   Reason = "dlp_match"
+	RequestBodyInspectionLimit Reason = "request_body_inspection_limit"
+	PromptInjection            Reason = "prompt_injection"
+	RedactionFailure           Reason = "redaction_failure"
+	MediaPolicy                Reason = "media_policy"
 
 	// MCP / tool layer.
 	ToolPolicyDeny   Reason = "tool_policy_deny"
@@ -103,6 +108,7 @@ const (
 	EnvelopeVerifyFailed       Reason = "envelope_verify_failed"
 	OutboundEnvelopeFailed     Reason = "outbound_envelope_failed"
 	ReceiptEmissionFailed      Reason = "receipt_emission_failed"
+	ResponseReceiptFailed      Reason = "response_receipt_failed"
 	RedirectScanDenied         Reason = "redirect_scan_denied"
 	AuthorityMismatch          Reason = "authority_mismatch"
 	EscalationLevel            Reason = "escalation_level"
@@ -152,7 +158,9 @@ const (
 // validReasons is the fixed v1 allowlist enforced at construction.
 var validReasons = map[Reason]struct{}{
 	SchemeBlocked:              {},
+	DomainNotAllowed:           {},
 	DomainBlocklist:            {},
+	ConnectPortNotAllowed:      {},
 	SSRFPrivateIP:              {},
 	SSRFMetadata:               {},
 	SSRFDNSRebind:              {},
@@ -166,6 +174,7 @@ var validReasons = map[Reason]struct{}{
 	ResponseSize:               {},
 	ResponseIncomplete:         {},
 	DLPMatch:                   {},
+	RequestBodyInspectionLimit: {},
 	PromptInjection:            {},
 	RedactionFailure:           {},
 	MediaPolicy:                {},
@@ -178,6 +187,7 @@ var validReasons = map[Reason]struct{}{
 	EnvelopeVerifyFailed:       {},
 	OutboundEnvelopeFailed:     {},
 	ReceiptEmissionFailed:      {},
+	ResponseReceiptFailed:      {},
 	RedirectScanDenied:         {},
 	AuthorityMismatch:          {},
 	EscalationLevel:            {},
@@ -231,7 +241,7 @@ var validSeverities = map[Severity]struct{}{
 type Retry string
 
 const (
-	// RetryNone means the block is permanent for this request as-is.
+	// RetryNone means the client should not automatically repeat this request.
 	RetryNone Retry = "none"
 	// RetryTransient means the condition is time-bound; backoff may help.
 	RetryTransient Retry = "transient"
@@ -455,10 +465,7 @@ func isRFC4122VariantByte(c byte) bool {
 func (i Info) SetHeaders(h http.Header) {
 	h.Del(HeaderRequestID)
 	h.Del(HeaderOperator)
-	if receiptcontent.ValidRequestID(i.RequestID) {
-		h.Set(HeaderRequestID, i.RequestID)
-		h.Set(HeaderOperator, "pipelock explain event "+i.RequestID)
-	}
+	SetRequestCorrelation(h, i.RequestID)
 	h.Set(HeaderReason, string(i.Reason))
 	h.Set(HeaderVersion, SchemaVersion)
 	h.Set(HeaderSeverity, string(i.Severity))
@@ -533,6 +540,20 @@ func SetRecordedReceipt(h http.Header, actionID string) bool {
 		return false
 	}
 	h.Set(HeaderRecordedReceipt, actionID)
+	return true
+}
+
+// SetRequestCorrelation sets the request ID header and the operator command
+// that looks the request up in the audit log, only for a valid recorded request
+// ID. A transport that writes its refusal outside SetHeaders uses it to give the
+// operator the same handle every other refusal carries. Its boolean result lets
+// an emission site fail toward silence when the ID is invalid.
+func SetRequestCorrelation(h http.Header, requestID string) bool {
+	if !receiptcontent.ValidRequestID(requestID) {
+		return false
+	}
+	h.Set(HeaderRequestID, requestID)
+	h.Set(HeaderOperator, "pipelock explain event "+requestID)
 	return true
 }
 
@@ -647,6 +668,7 @@ func SeverityFor(reason Reason) Severity {
 		DataBudget,
 		ResponseSize,
 		ResponseIncomplete,
+		RequestBodyInspectionLimit,
 		MediaPolicy,
 		ParseError,
 		Timeout,
@@ -682,7 +704,9 @@ func RetryFor(reason Reason) Retry {
 		SessionAnomaly,
 		BlockReasonOverflow:
 		return RetryTransient
-	case DomainBlocklist,
+	case DomainNotAllowed,
+		DomainBlocklist,
+		ConnectPortNotAllowed,
 		PathEntropy,
 		QueryEntropy,
 		BodyEntropy,

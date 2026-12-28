@@ -21,6 +21,7 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
@@ -58,7 +59,7 @@ func TestForwardProxy_ShieldOversize_BlocksWithTheExplainingReason(t *testing.T)
 		Actor:      "test",
 	})
 
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
 	cfg.DLP.Patterns = nil
@@ -88,6 +89,7 @@ func TestForwardProxy_ShieldOversize_BlocksWithTheExplainingReason(t *testing.T)
 
 	proxySrv := newIPv4Server(t, p.buildHandler(p.buildMux()))
 	t.Cleanup(proxySrv.Close)
+	registerHTTPServerDrain(t, proxySrv)
 
 	proxyURL, err := url.Parse(proxySrv.URL)
 	if err != nil {
@@ -120,12 +122,8 @@ func TestForwardProxy_ShieldOversize_BlocksWithTheExplainingReason(t *testing.T)
 	}
 
 	// The response reaches the client before the outcome receipt is written
-	// (required receipts flush first), so wait for that receipt before closing
-	// the recorder and reading the store.
-	waitForTransportOutcomeReceipt(t, dir, TransportForward)
-	if err := rec.Close(); err != nil {
-		t.Fatalf("recorder.Close: %v", err)
-	}
+	// (required receipts flush first). Stop the handler before closing.
+	closeTestReceiptRecorder(t, rec)
 
 	var found bool
 	trustedKey := hex.EncodeToString(pub)

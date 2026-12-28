@@ -12,7 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/google/uuid"
+	"github.com/luckyPipewrench/pipelock/internal/receiptcontent"
 )
 
 // SignalType identifies a threat signal for adaptive enforcement.
@@ -32,12 +32,13 @@ const (
 	SignalDomainAnomalyCooperative                     // +0.4 - downweighted domain burst from cooperative tool UA
 	SignalIPDomainAnomalyCooperative                   // +0.6 - downweighted IP burst from cooperative tool UA
 	SignalCrossAgentContamination                      // +2 - contaminated session propagated taint across an agent boundary (A2A/MCP)
-	SignalWarning                                      // +0 - observation only; interrupts the clean-request streak
+	SignalWarning                                      // +0 - delivered warning; no effect on recovery
+	SignalZeroPointEnforcement                         // +0 - enforcement that interrupts the clean-request streak
 )
 
-// ClassifiedDenialSignal is true for enforced-block signals. Identical
-// retries of those findings do not pump threat score. Strip and other scored
-// non-block signals still score on every observation; warnings score zero.
+// ClassifiedDenialSignal is true for scored hard-block signals. Identical
+// retries of those findings score once. Other scored signals, such as strip,
+// still add points each time.
 func ClassifiedDenialSignal(sig SignalType) bool {
 	switch sig {
 	case SignalBlock, SignalBlockLowSeverity, SignalBlockMediumSeverity:
@@ -48,10 +49,19 @@ func ClassifiedDenialSignal(sig SignalType) bool {
 }
 
 // SignalPoints maps signal types to their score contribution.
+// WordingRefusalSignal is the adaptive observation for a refusal caused only
+// by prompt-injection wording, in either direction. A phrase match proves
+// which words were present, not that the session is under attack, so the
+// refusal adds no points, does not reset the clean-request recovery streak and
+// earns no clean credit: the same treatment as a plain tool-policy refusal
+// (DR-481, DR-489, DR-490; Josh 2026-12-13).
+func WordingRefusalSignal() SignalType { return SignalWarning }
+
 var SignalPoints = map[SignalType]float64{
 	SignalBlock:                      3.0,
 	SignalNearMiss:                   1.0,
 	SignalWarning:                    0,
+	SignalZeroPointEnforcement:       0,
 	SignalBlockLowSeverity:           1.0,
 	SignalBlockMediumSeverity:        2.0,
 	SignalDomainAnomaly:              2.0,
@@ -284,13 +294,13 @@ func NextInvocationKey(prefix string) string {
 // meaningful context. Matches the UUIDv7 pattern already used for
 // action IDs in internal/receipt/action.go.
 func NextTaskID() string {
-	id, err := uuid.NewV7()
-	if err != nil {
+	id := receiptcontent.NewGeneratedID().String()
+	if id == "" {
 		// UUIDv7 generation fails only when crypto/rand or the
 		// clock is broken - neither happens in practice. Emit a
 		// sentinel that is clearly non-colliding and easy to
 		// grep for if it ever appears in a receipt.
 		return "task-00000000-0000-7000-8000-000000000000"
 	}
-	return "task-" + id.String()
+	return receiptcontent.TaskIDPrefix + id
 }

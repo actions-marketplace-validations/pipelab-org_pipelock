@@ -13,13 +13,13 @@ Cline tasks frequently involve:
 | MCP tool execution | Filesystem, databases, network APIs | Tool poisoning, rug-pull updates, chain attacks |
 | Cline's checkpoint state | Conversation history, intermediate plans | An injected instruction surviving across resume |
 
-Pipelock sits inline. It scans MCP `tools/call` arguments outbound for DLP, scans tool responses inbound for prompt injection, scans tool definitions for poisoned descriptions, and emits signed action receipts so an operator can prove what happened.
+Pipelock sits inline. It scans MCP `tools/call` arguments outbound for DLP, scans tool responses for secrets and for wording rules that are on, checks tool definitions for changes, and emits signed action receipts so an operator can prove what happened. Built-in phrase rules are off unless you opt in.
 
 ## Quick Start
 
 ```bash
 # 1. Install pipelock (requires Go 1.26+)
-git clone --branch v3.8.0 --depth 1 https://github.com/pipelab-org/pipelock.git
+git clone --branch v3.9.0 --depth 1 https://github.com/pipelab-org/pipelock.git
 make -C pipelock install
 # or (macOS): brew install luckyPipewrench/tap/pipelock
 
@@ -35,18 +35,20 @@ pipelock cline install
 
 | Direction | What | Scanning |
 |---|---|---|
-| Cline → MCP server | Tool call arguments (`tools/call` `params.arguments`) | DLP (secrets, credentials, env-leak), input injection patterns, tool-policy allow/deny/redirect rules |
-| MCP server → Cline | Tool results, error messages | Response injection patterns with 6-pass normalisation (zero-width, homoglyphs, leetspeak, base64-wrapped) |
-| Tool definitions | `tools/list` responses | Poisoned descriptions, schema injection, rug-pull drift across sessions |
+| Cline → MCP server | Tool call arguments (`tools/call` `params.arguments`) | DLP (secrets, credentials, env-leak), wording rules that are on, tool-policy allow/deny/redirect rules |
+| MCP server → Cline | Tool results, error messages | Secrets, and wording rules that are on, with 6-pass normalisation (zero-width, homoglyphs, leetspeak, base64-wrapped). Built-in phrase rules are off unless you opt in |
+| Tool definitions | `tools/list` responses | Definitions that change while the wrapper runs, lookalike names, wording rules that are on |
 | Tool sequences | Multi-call patterns | Chain detection (recon-then-exfil, persist-then-callback, etc.) |
-| Session inventory | First-seen tool set | Inventory pinning so a malicious mid-session server can't add new tools silently |
+| Session binding | Tool names in `tools/call` requests | When enabled, checks calls against the session's [recorded tool names](../configuration.md#mcp-session-binding). The default action is `warn`. |
+
+`pipelock cline install` converts remote entries, so a server that uses the client's own sign-in can no longer sign in. Put that entry back to its original remote form after each install, and see [remote MCP sign-in](claude-code.md#remote-mcp-servers-that-use-the-clients-own-sign-in).
 
 ## Forward Proxy Mode for HTTP Calls
 
 For outbound HTTP that Cline executes through tool calls (`curl`, `wget`, etc.), run pipelock as a forward proxy and point the agent shell at it:
 
 ```bash
-pipelock generate config --preset balanced > pipelock.yaml
+pipelock generate config --preset balanced -o pipelock.yaml
 pipelock run --config pipelock.yaml &
 export HTTPS_PROXY=http://127.0.0.1:8888
 export HTTP_PROXY=http://127.0.0.1:8888

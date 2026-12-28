@@ -20,7 +20,9 @@ import (
 
 func TestReassemblyReplayMaterializedIdentity(t *testing.T) {
 	for _, inbound := range []bool{false, true} {
-		for _, consumer := range []string{"pending", "parent", "projection", "reclaim"} {
+		// Projection comparison uses the registered bytes' digest and never
+		// materializes; see TestChargesForComparesReplayByRegisteredDigest.
+		for _, consumer := range []string{"pending", "parent", "reclaim"} {
 			t.Run(fmt.Sprintf("inbound=%v/%s", inbound, consumer), func(t *testing.T) {
 				memo := &decodingMemo{reassemblyPlan: reassemblyMarkerPlan(t), reassemblyDeferred: true, reassemblyInbound: inbound, inbound: inbound}
 				defer memo.releaseProjection()
@@ -36,14 +38,6 @@ func TestReassemblyReplayMaterializedIdentity(t *testing.T) {
 				case "parent":
 					memo.reassemblyReplayParents = map[string]*assembledPayload{"child context": payload}
 					_, _ = memo.viewParent("child context")
-				case "projection":
-					other := "ordinary projection source"
-					key := assembledChargeKey{assembledFingerprint(other)[0], 0}
-					budget := assembledBudget{memo: memo, registry: &assembledChargeRegistry{entries: map[assembledChargeKey][]assembledChargeEntry{key: {{replay: payload, charges: new(assembledCharges)}}}}}
-					budget.chargesFor(other)
-					if !budget.incomplete {
-						t.Fatal("projection accepted mismatched replay")
-					}
 				case "reclaim":
 					for i := range maxDecodeTotalBytes/int(reflect.TypeFor[assembledPayload]().Size()) + 1 {
 						value := fmt.Sprintf("%08dabcdefgh", i)
@@ -58,7 +52,7 @@ func TestReassemblyReplayMaterializedIdentity(t *testing.T) {
 					t.Fatal("mismatched replay did not mark inspection incomplete", result)
 				}
 				if inbound {
-					if !result.Clean || !slices.Contains(matchNames(result.Matches), PartialEncodedContentPattern) || HasInspectionLimit(result.Matches) {
+					if !result.Clean || !slices.Contains(matchNames(result.InformationalMatches), PartialEncodedContentPattern) || HasInspectionLimit(result.Matches) {
 						t.Fatal("lost partial policy", result)
 					}
 				} else if result.Clean || !HasInspectionLimit(result.Matches) {
@@ -150,7 +144,7 @@ func TestReassemblyReplayParentKeywordParity(t *testing.T) {
 							}
 						}
 						found := slices.Contains(matchNames(result.Matches), "Labeled record")
-						if found != (label == "lookup") || HasInspectionLimit(result.Matches) || slices.Contains(matchNames(result.Matches), PartialEncodedContentPattern) {
+						if found != (label == "lookup") || HasInspectionLimit(result.Matches) || slices.Contains(matchNames(result.InformationalMatches), PartialEncodedContentPattern) {
 							t.Fatalf("keyword parity: %+v", result)
 						}
 					})
@@ -174,10 +168,13 @@ func TestReassemblyReplayMetadataBound(t *testing.T) {
 		original := memo.addReplayPayload(source, &assembledPayload{literal: source})
 		memo.reassemblyObserveView(source, assembledDecoderView)
 		for i := range maxDecodeTotalBytes/int(reflect.TypeFor[assembledPayload]().Size()) + 1 {
-			text := fmt.Sprintf("%08dabcdefgh", i)
+			text := fmt.Sprintf("%08dabcdefghijklmnopqrstuvwx", i)
 			memo.addReplayPayload(text, &assembledPayload{literal: text})
 		}
-		if memo.replayPayload(source) != original {
+		if original == nil || memo.replayPayload(source) != nil {
+			t.Fatal("the unused descriptor was not reclaimed")
+		}
+		if kind, known := memo.viewKind(source); !known || kind != assembledDecoderView {
 			t.Fatal("reclamation discarded decoder origin needed by later normalization")
 		}
 		normalized := memo.normalize(source)
@@ -288,7 +285,7 @@ func TestReassemblyReplayMetadataBound(t *testing.T) {
 		}
 		result := finishAssembled(TextDLPResult{Clean: true}, memo)
 		if inbound {
-			if !result.Clean || !slices.Contains(matchNames(result.Matches), PartialEncodedContentPattern) {
+			if !result.Clean || !slices.Contains(matchNames(result.InformationalMatches), PartialEncodedContentPattern) {
 				t.Fatal(result)
 			}
 		} else if result.Clean || !HasInspectionLimit(result.Matches) {

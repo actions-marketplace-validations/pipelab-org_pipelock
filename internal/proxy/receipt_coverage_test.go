@@ -31,6 +31,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/blockreason"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/killswitch"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
@@ -689,9 +690,8 @@ func TestReceiptCoverage_VerifierRoundTrip_ConnectBlock(t *testing.T) {
 // against an O(n) receipt-growth DoS vector where every frame could otherwise
 // trigger an emission.
 func TestReceiptCoverage_WSFrameBurst_NoReceiptsForAllowed(t *testing.T) {
-	// This deliberately drives 100 synchronous frame round trips. Running it in
-	// the package's large parallel WebSocket pool turns scheduler contention into
-	// false per-frame deadline failures under the race detector.
+	// Run the 100 synchronous round trips outside the parallel WebSocket pool.
+	// A single frame can include one-time scanner setup under the race detector.
 
 	backendAddr, backendCleanup := wsEchoServer(t)
 	defer backendCleanup()
@@ -699,6 +699,9 @@ func TestReceiptCoverage_WSFrameBurst_NoReceiptsForAllowed(t *testing.T) {
 	rph := newReceiptProxyHelper(t)
 	proxyAddr, cleanup := setupWSProxyWithReceipts(t, rph, func(cfg *config.Config) {
 		cfg.Enforce = ptrBool(true)
+		// The helper's five-second idle timer can expire before the CI echo
+		// deadline. Use the normal relay timeout and bound each echo below.
+		cfg.WebSocketProxy.IdleTimeoutSeconds = config.Defaults().WebSocketProxy.IdleTimeoutSeconds
 	})
 	defer cleanup()
 
@@ -706,17 +709,25 @@ func TestReceiptCoverage_WSFrameBurst_NoReceiptsForAllowed(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dialWSConn: %v", err)
 	}
+	defer func() { _ = conn.Close() }()
 
 	// Send 100 clean frames and drain the echo reply for each, ensuring the
 	// relay goroutines fully process each frame before we close.
 	const burstCount = 100
+	const payload = "hello world"
 	for i := 0; i < burstCount; i++ {
-		if writeErr := wsutil.WriteClientMessage(conn, ws.OpText, []byte("hello world")); writeErr != nil {
+		if writeErr := wsutil.WriteClientMessage(conn, ws.OpText, []byte(payload)); writeErr != nil {
 			t.Fatalf("write frame %d: %v", i, writeErr)
 		}
-		_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
-		if _, _, readErr := wsutil.ReadServerData(conn); readErr != nil {
+		if err := conn.SetReadDeadline(time.Now().Add(testwait.Deadline(3 * time.Second))); err != nil {
+			t.Fatalf("set echo %d deadline: %v", i, err)
+		}
+		reply, op, readErr := wsutil.ReadServerData(conn)
+		if readErr != nil {
 			t.Fatalf("read echo %d: %v", i, readErr)
+		}
+		if op != ws.OpText || string(reply) != payload {
+			t.Fatalf("echo %d: got opcode %v and payload %q, want text %q", i, op, reply, payload)
 		}
 	}
 
@@ -1201,6 +1212,13 @@ func newReceiptProxyHelperWithRedactor(t *testing.T, m *metrics.Metrics, redacto
 		Actor:      coverageTestActor,
 		Metrics:    m,
 	})
+	// The native stream owns a separate file even without a session open.
+	// Release it without appending a synthetic session close to the evidence.
+	t.Cleanup(func() {
+		if err := emitter.AbortNativeAEL(); err != nil && !errors.Is(err, os.ErrClosed) {
+			t.Errorf("release native evidence stream: %v", err)
+		}
+	})
 
 	return &receiptProxyHelper{
 		dir:     dir,
@@ -1211,13 +1229,13 @@ func newReceiptProxyHelperWithRedactor(t *testing.T, m *metrics.Metrics, redacto
 	}
 }
 
-// findReceipts closes the recorder, reads all receipt entries, and returns
-// parsed receipt objects. Must be called exactly once per test.
+// findReceipts stops registered receipt producers, closes the recorder, reads
+// all receipt entries, and returns parsed receipt objects. Must be called
+// exactly once per test. Producers finish the terminal outcome after the
+// response is flushed; closing first drops that append.
 func (rph *receiptProxyHelper) findReceipts(t *testing.T) []receipt.Receipt {
 	t.Helper()
-	if err := rph.rec.Close(); err != nil {
-		t.Fatalf("recorder.Close: %v", err)
-	}
+	closeTestReceiptRecorder(t, rph.rec)
 	return extractReceiptsFromDir(t, rph.dir)
 }
 
@@ -1616,34 +1634,13 @@ func setupForwardProxyWithReceipts(t *testing.T, rph *receiptProxyHelper, cfgMod
 		t.Fatalf("listen: %v", err)
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
-
-	go func() {
-		mux := http.NewServeMux()
-		mux.HandleFunc("/fetch", p.handleFetch)
-		mux.HandleFunc("/health", p.handleHealth)
-
-		handler := p.buildHandler(mux)
-		srv := &http.Server{
-			Handler:           handler,
-			ReadHeaderTimeout: 5 * time.Second,
-			BaseContext: func(_ net.Listener) context.Context {
-				return ctx
-			},
-		}
-
-		go func() {
-			<-ctx.Done()
-			shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 2*time.Second)
-			defer shutdownCancel()
-			_ = srv.Shutdown(shutdownCtx)
-		}()
-
-		_ = srv.Serve(ln)
-	}()
+	mux := http.NewServeMux()
+	mux.HandleFunc("/fetch", p.handleFetch)
+	mux.HandleFunc("/health", p.handleHealth)
+	stop := startTestProxyServer(t, ln, p.buildHandler(mux))
 
 	return ln.Addr().String(), func() {
-		cancel()
+		stop()
 		_ = ln.Close()
 		p.Close()
 	}
@@ -2312,6 +2309,7 @@ func TestReceiptCoverage_WSInjectionBlock_EmitsReceipt(t *testing.T) {
 
 	rph := newReceiptProxyHelper(t)
 	proxyAddr, cleanup := setupWSProxyWithReceipts(t, rph, func(cfg *config.Config) {
+		configtest.EnableBuiltInLanguageRules(cfg)
 		cfg.Enforce = ptrBool(true)
 		cfg.ResponseScanning.Enabled = true
 		cfg.ResponseScanning.Action = config.ActionBlock
@@ -2552,6 +2550,7 @@ func TestReceiptCoverage_ForwardA2AResponseBlock_EmitsReceipt(t *testing.T) {
 
 	rph := newReceiptProxyHelper(t)
 	proxyAddr, cleanup := setupForwardProxyWithReceipts(t, rph, func(cfg *config.Config) {
+		configtest.EnableBuiltInLanguageRules(cfg)
 		cfg.Enforce = ptrBool(true)
 		cfg.A2AScanning.Enabled = true
 		cfg.A2AScanning.Action = config.ActionBlock
@@ -2774,6 +2773,7 @@ func TestReceiptCoverage_ForwardA2AStreamFinding_EmitsReceipt(t *testing.T) {
 
 	rph := newReceiptProxyHelper(t)
 	proxyAddr, cleanup := setupForwardProxyWithReceipts(t, rph, func(cfg *config.Config) {
+		configtest.EnableBuiltInLanguageRules(cfg)
 		cfg.Enforce = ptrBool(true)
 		cfg.A2AScanning.Enabled = true
 		cfg.A2AScanning.Action = config.ActionBlock

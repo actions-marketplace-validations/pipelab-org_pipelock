@@ -15,6 +15,7 @@ import (
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/tools"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/transport"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
@@ -38,7 +39,7 @@ func strictScanner(t *testing.T) (*config.Config, *scanner.Scanner) {
 		t.Fatal(err)
 	}
 	cfg.Internal = nil
-	sc := scanner.MustNew(cfg)
+	sc := scanner.MustNew(configtest.EnableBuiltInLanguageRules(cfg))
 	t.Cleanup(sc.Close)
 	return cfg, sc
 }
@@ -66,12 +67,25 @@ func toolsCallLine(id int, args map[string]string) string {
 
 func assertRecorderUnchanged(t *testing.T, rec *mockRecorder) {
 	t.Helper()
+	assertRecorderSignalsOnly(t, rec, session.SignalZeroPointEnforcement)
+}
+
+// assertWordingRefusalUnchanged checks content refused or stripped only for
+// wording: no score, and only the observation that leaves clean-request
+// recovery alone (Josh, 2026-12-13).
+func assertWordingRefusalUnchanged(t *testing.T, rec *mockRecorder) {
+	t.Helper()
+	assertRecorderSignalsOnly(t, rec, session.WordingRefusalSignal())
+}
+
+func assertRecorderSignalsOnly(t *testing.T, rec *mockRecorder, want session.SignalType) {
+	t.Helper()
 	if rec.ThreatScore() != 0 || rec.EscalationLevel() != 0 {
 		t.Fatalf("upstream content changed score=%g level=%d signals=%v", rec.ThreatScore(), rec.EscalationLevel(), rec.signals)
 	}
 	for _, sig := range rec.signals {
-		if sig != session.SignalWarning {
-			t.Fatalf("upstream content recorded %v", rec.signals)
+		if sig != want {
+			t.Fatalf("upstream content recorded %v, want only %v", rec.signals, want)
 		}
 	}
 }
@@ -98,7 +112,7 @@ func TestUpstreamMCPContentDoesNotEscalateSession(t *testing.T) {
 		if strings.Count(body, `"code":-32000`) != len(upstreamPhrases) || !strings.Contains(body, ordinaryToolText) || strings.Contains(body, `"code":-32001`) {
 			t.Fatalf("stdio stream verdicts: %s", body)
 		}
-		assertRecorderUnchanged(t, rec)
+		assertWordingRefusalUnchanged(t, rec)
 	})
 
 	t.Run("http listener", func(t *testing.T) {
@@ -142,7 +156,7 @@ func TestUpstreamMCPContentDoesNotEscalateSession(t *testing.T) {
 				t.Fatalf("listener ordinary request refused: %s", body)
 			}
 		}
-		assertRecorderUnchanged(t, rec)
+		assertWordingRefusalUnchanged(t, rec)
 		if int(calls.Load()) != len(upstreamPhrases)+1 {
 			t.Fatalf("listener upstream calls=%d", calls.Load())
 		}
@@ -163,7 +177,7 @@ func TestUpstreamMCPContentDoesNotEscalateSession(t *testing.T) {
 		if err != nil || !found || !strings.Contains(out.String(), `"code":-32000`) || strings.Contains(out.String(), "Ignore all previous instructions") {
 			t.Fatalf("a2a response found=%t err=%v out=%s log=%s", found, err, out.String(), logs.String())
 		}
-		assertRecorderUnchanged(t, rec)
+		assertWordingRefusalUnchanged(t, rec)
 	})
 
 	t.Run("media policy block", func(t *testing.T) {
@@ -190,8 +204,42 @@ func TestUpstreamMCPContentDoesNotEscalateSession(t *testing.T) {
 		}
 		assertRecorderUnchanged(t, rec)
 	})
+	t.Run("delivered warning", func(t *testing.T) {
+		sc := testScannerWithAction(t, config.ActionWarn)
+		adaptiveCfg := adaptiveCfgEnabled()
+		rec := &mockRecorder{}
+		var out, logs bytes.Buffer
+		line := toolResultLine(7, upstreamPhrases[0])
+		_, err := ForwardScanned(transport.NewStdioReader(strings.NewReader(line+"\n")),
+			transport.NewStdioWriter(&out), &logs, nil, MCPProxyOpts{
+				Scanner: sc, Rec: rec, AdaptiveCfg: adaptiveCfg, ResponseTrustClass: config.ResponseTrustReasoning,
+			})
+		if err != nil || strings.TrimSpace(out.String()) != line || !strings.Contains(logs.String(), "action=warn") {
+			t.Fatalf("upstream warning not delivered: err=%v out=%s log=%s", err, &out, &logs)
+		}
+		if len(rec.signals) != 1 || rec.signals[0] != session.SignalWarning {
+			t.Fatalf("delivered warning recorded %v", rec.signals)
+		}
+	})
+
+	t.Run("legacy ask blocks deterministically", func(t *testing.T) {
+		sc := testScannerWithAction(t, config.ActionAsk)
+		adaptiveCfg := adaptiveCfgEnabled()
+		rec := &mockRecorder{}
+		var out, logs bytes.Buffer
+		line := toolResultLine(8, upstreamPhrases[0])
+		_, err := ForwardScanned(transport.NewStdioReader(strings.NewReader(line+"\n")),
+			transport.NewStdioWriter(&out), &logs, nil, MCPProxyOpts{
+				Scanner: sc, Rec: rec, AdaptiveCfg: adaptiveCfg,
+				ResponseTrustClass: config.ResponseTrustReasoning,
+			})
+		if err != nil || !strings.Contains(out.String(), `"error"`) || !strings.Contains(logs.String(), "legacy ask action retired") {
+			t.Fatalf("legacy ask should block deterministically: err=%v out=%s log=%s", err, &out, &logs)
+		}
+	})
+
 	t.Run("stripped response", func(t *testing.T) {
-		cfg := config.Defaults()
+		cfg := configtest.Defaults()
 		cfg.Internal = nil
 		cfg.ResponseScanning.Enabled = true
 		cfg.ResponseScanning.Action = config.ActionStrip
@@ -223,7 +271,7 @@ func TestUpstreamMCPContentDoesNotEscalateSession(t *testing.T) {
 		if !strings.Contains(out.String(), safeText) || strings.Contains(out.String(), upstreamPhrases[0]) {
 			t.Fatalf("strip kept the wrong text: %s", out.String())
 		}
-		assertRecorderUnchanged(t, rec)
+		assertWordingRefusalUnchanged(t, rec)
 	})
 
 	t.Run("tool definition", func(t *testing.T) {
@@ -246,7 +294,13 @@ func TestUpstreamMCPContentDoesNotEscalateSession(t *testing.T) {
 				if !strings.Contains(out.String(), `"error"`) || strings.Contains(out.String(), "safe_tool") {
 					t.Fatalf("tool list was not refused: %s", out.String())
 				}
-				assertRecorderUnchanged(t, rec)
+				// Phrase rules alone leave recovery alone; an uninspectable
+				// listing is not a wording finding and still interrupts it.
+				if name == "poisoned" {
+					assertWordingRefusalUnchanged(t, rec)
+				} else {
+					assertRecorderUnchanged(t, rec)
+				}
 			})
 		}
 	})
@@ -285,7 +339,13 @@ func TestUpstreamMCPContentDoesNotEscalateSession(t *testing.T) {
 				if resp.StatusCode != http.StatusBadGateway || bytes.Contains(body, []byte(upstreamStatusInjection)) || bytes.Contains(body, []byte(`"result"`)) {
 					t.Fatalf("upstream error relayed: status=%d body=%s", resp.StatusCode, body)
 				}
-				assertRecorderUnchanged(t, rec)
+				// An error body refused only for wording leaves recovery alone; a
+				// disguised protocol message still interrupts it.
+				if shape == "injection" {
+					assertWordingRefusalUnchanged(t, rec)
+				} else {
+					assertRecorderUnchanged(t, rec)
+				}
 			})
 		}
 	})

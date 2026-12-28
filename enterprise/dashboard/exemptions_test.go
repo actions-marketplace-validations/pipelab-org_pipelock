@@ -332,6 +332,7 @@ request_body_scanning:
   scan_headers: true
   header_mode: all
   ignore_headers:
+    - Accept-Encoding
     - Accept
     - X-Provider-Trace
 `)
@@ -344,9 +345,12 @@ request_body_scanning:
 	}
 
 	inventory := NewReadModel(Options{Config: cfg}).Exemptions()
-	// Accept is an auto-filled default header, not an operator-authored
+	// Accept-Encoding is an auto-filled default header, not an operator-authored
 	// exemption, so it is never flagged even when the scanner is disabled.
-	assertEntryState(t, inventory, "request_body_scanning.ignore_headers", "Accept", ExemptionStateActive)
+	assertEntryState(t, inventory, "request_body_scanning.ignore_headers", "Accept-Encoding", ExemptionStateActive)
+	// Accept is no longer a default ignored header, so listing it is an
+	// operator exemption and is inert while the ignore-list is not consumed.
+	assertEntryState(t, inventory, "request_body_scanning.ignore_headers", "Accept", ExemptionStateInert)
 	// X-Provider-Trace is operator-added and non-default, so it is inert while
 	// the ignore-list is not consumed.
 	assertEntryState(t, inventory, "request_body_scanning.ignore_headers", "X-Provider-Trace", ExemptionStateInert)
@@ -676,4 +680,215 @@ func serveExemptionsBody(t *testing.T, cfg *config.Config, raw bool) string {
 		t.Fatalf("status = %d, want %d; body=%s", rec.Code, http.StatusOK, rec.Body.String())
 	}
 	return rec.Body.String()
+}
+
+func TestExemptions_TaintTrustOverrideBodyPredicatesAndExpiry(t *testing.T) {
+	t.Parallel()
+
+	expires := time.Date(2027, 4, 15, 12, 30, 0, 0, time.FixedZone("EST", -5*3600))
+	const (
+		gqlAction  = "publish:post:https://api.vendor.example/graphql"
+		chatAction = "publish:post:https://chat.vendor.example/api/chat.postMessage"
+		secretChan = "D0123456789"
+	)
+
+	cfg := &config.Config{
+		Taint: config.TaintConfig{
+			TrustOverrides: []config.TaintTrustOverride{
+				{
+					Scope:       "action",
+					SourceMatch: "*",
+					ActionMatch: gqlAction,
+					Reason:      "unconstrained baseline",
+				},
+				{
+					Scope:       "action",
+					SourceMatch: "*",
+					ActionMatch: gqlAction,
+					GraphQL:     &config.TaintTrustOverrideGraphQL{OperationTypes: []string{"Subscription", "query"}},
+					ExpiresAt:   expires,
+					Reason:      "read-only graphql",
+				},
+				{
+					Scope:       "action",
+					SourceMatch: "*",
+					ActionMatch: chatAction,
+					JSONFields: map[string][]string{
+						"type":    {"message"},
+						"channel": {"C9999999999", secretChan},
+					},
+					Reason: "pinned chat channel",
+				},
+				{
+					Scope:       "action",
+					SourceMatch: "*",
+					ActionMatch: chatAction,
+					GraphQL:     &config.TaintTrustOverrideGraphQL{},
+					JSONFields:  map[string][]string{},
+				},
+			},
+		},
+	}
+
+	inv := NewReadModel(Options{Config: cfg}).Exemptions()
+	if len(inv.Entries) != 4 {
+		t.Fatalf("len(Entries) = %d, want 4; entries=%+v", len(inv.Entries), inv.Entries)
+	}
+
+	attrMap := func(e ExemptionEntry) map[string]string {
+		out := make(map[string]string, len(e.Attributes))
+		for _, a := range e.Attributes {
+			out[a.Name] = a.Value
+		}
+		return out
+	}
+
+	// Entry 0: unconstrained override omits predicate and expiry attributes.
+	baseAttrs := attrMap(inv.Entries[0])
+	if _, ok := baseAttrs["graphql.operation_types"]; ok {
+		t.Fatalf("unconstrained override unexpectedly included graphql.operation_types: %+v", baseAttrs)
+	}
+	if _, ok := baseAttrs["json_fields"]; ok {
+		t.Fatalf("unconstrained override unexpectedly included json_fields: %+v", baseAttrs)
+	}
+	if _, ok := baseAttrs["expires_at"]; ok {
+		t.Fatalf("zero expires_at unexpectedly included: %+v", baseAttrs)
+	}
+
+	// Entry 1: graphql-constrained override on the same action_match renders
+	// distinct normalized attributes and UTC RFC3339 expires_at.
+	gqlAttrs := attrMap(inv.Entries[1])
+	if got, want := gqlAttrs["graphql.operation_types"], "query, subscription"; got != want {
+		t.Fatalf("graphql.operation_types = %q, want %q", got, want)
+	}
+	if got, want := gqlAttrs["expires_at"], "2027-04-15T17:30:00Z"; got != want {
+		t.Fatalf("expires_at = %q, want %q", got, want)
+	}
+	if _, ok := gqlAttrs["json_fields"]; ok {
+		t.Fatalf("graphql-only override unexpectedly included json_fields: %+v", gqlAttrs)
+	}
+
+	// Entry 2: json_fields-constrained override sorts keys and values deterministically.
+	jsonAttrs := attrMap(inv.Entries[2])
+	if got, want := jsonAttrs["json_fields"], "channel=[C9999999999, D0123456789]; type=[message]"; got != want {
+		t.Fatalf("json_fields = %q, want %q", got, want)
+	}
+
+	// Entry 3: non-nil empty predicates stay visibly distinct from unconstrained.
+	emptyAttrs := attrMap(inv.Entries[3])
+	if got, want := emptyAttrs["graphql.operation_types"], taintPredicateEmpty; got != want {
+		t.Fatalf("empty graphql predicate = %q, want %q", got, want)
+	}
+	if got, want := emptyAttrs["json_fields"], taintPredicateEmpty; got != want {
+		t.Fatalf("empty json_fields predicate = %q, want %q", got, want)
+	}
+
+	// Raw HTML renders predicates; metadata-only view redacts their values
+	// while keeping the static attribute names visible.
+	rawBody := serveExemptionsBody(t, cfg, true)
+	for _, want := range []string{
+		"graphql.operation_types:",
+		"query, subscription",
+		"json_fields:",
+		"channel=[C9999999999, D0123456789]; type=[message]",
+		"expires_at:",
+		"2027-04-15T17:30:00Z",
+	} {
+		if !strings.Contains(rawBody, want) {
+			t.Fatalf("raw exemptions view missing %q", want)
+		}
+	}
+
+	metaBody := serveExemptionsBody(t, cfg, false)
+	for _, secret := range []string{secretChan, "C9999999999", gqlAction, chatAction} {
+		if strings.Contains(metaBody, secret) {
+			t.Fatalf("metadata exemptions view leaked raw value %q", secret)
+		}
+	}
+	for _, want := range []string{"graphql.operation_types:", "json_fields:", "expires_at:"} {
+		if !strings.Contains(metaBody, want) {
+			t.Fatalf("metadata exemptions view missing attribute label %q", want)
+		}
+	}
+}
+
+func TestExemptions_TaintTrustOverrideShowsAfterHostile(t *testing.T) {
+	t.Parallel()
+
+	for _, afterHostile := range []bool{false, true} {
+		cfg := &config.Config{Taint: config.TaintConfig{TrustOverrides: []config.TaintTrustOverride{{
+			Scope:        "action",
+			ActionMatch:  "publish:post:https://api.vendor.example/v1/responses",
+			AfterHostile: afterHostile,
+			ExpiresAt:    time.Now().Add(time.Hour),
+		}}}}
+		var shown bool
+		for _, entry := range NewReadModel(Options{Config: cfg}).Exemptions().Entries {
+			if entry.Knob != "taint.trust_overrides" {
+				continue
+			}
+			for _, attribute := range entry.Attributes {
+				if attribute.Name == "after_hostile" && attribute.Value == "true" {
+					shown = true
+				}
+			}
+		}
+		if shown != afterHostile {
+			t.Fatalf("after_hostile=%t shown=%t", afterHostile, shown)
+		}
+	}
+}
+
+func TestExemptions_TaintTrustOverrideShowsFormFields(t *testing.T) {
+	t.Parallel()
+
+	cfg := &config.Config{Taint: config.TaintConfig{TrustOverrides: []config.TaintTrustOverride{{
+		Scope:       "action",
+		ActionMatch: "publish:post:https://api.vendor.example/oauth/token",
+		FormFields:  map[string][]string{"grant_type": {"refresh_token", "client_credentials"}, "client_id": {"worker"}},
+		ExpiresAt:   time.Now().Add(time.Hour),
+	}}}}
+	entries := NewReadModel(Options{Config: cfg}).Exemptions().Entries
+	if len(entries) != 1 {
+		t.Fatalf("len(Entries) = %d, want 1; entries=%+v", len(entries), entries)
+	}
+	var got string
+	for _, attribute := range entries[0].Attributes {
+		if attribute.Name == "form_fields" {
+			got = attribute.Value
+		}
+		if attribute.Name == "json_fields" {
+			t.Fatalf("form-only override unexpectedly included json_fields: %+v", entries[0].Attributes)
+		}
+	}
+	if want := `"client_id"=["worker"]; "grant_type"=["client_credentials", "refresh_token"]`; got != want {
+		t.Fatalf("form_fields = %q, want %q", got, want)
+	}
+}
+
+func TestExemptions_TaintTrustOverrideFormFieldsDistinguishesValues(t *testing.T) {
+	t.Parallel()
+
+	display := func(values ...string) string {
+		cfg := &config.Config{Taint: config.TaintConfig{TrustOverrides: []config.TaintTrustOverride{{
+			Scope:       "action",
+			ActionMatch: "publish:post:https://api.vendor.example/oauth/token",
+			FormFields:  map[string][]string{"scope": values},
+			ExpiresAt:   time.Now().Add(time.Hour),
+		}}}}
+		entries := NewReadModel(Options{Config: cfg}).Exemptions().Entries
+		if len(entries) != 1 {
+			t.Fatalf("len(Entries) = %d, want 1", len(entries))
+		}
+		for _, attribute := range entries[0].Attributes {
+			if attribute.Name == "form_fields" {
+				return attribute.Value
+			}
+		}
+		t.Fatal("missing form_fields display")
+		return ""
+	}
+	if single, pair := display("read, write"), display("read", "write"); single == pair {
+		t.Fatalf("single value and two values both display as %q", single)
+	}
 }

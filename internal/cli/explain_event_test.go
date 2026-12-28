@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -15,6 +16,9 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/mcp"
+	"github.com/luckyPipewrench/pipelock/internal/mcp/policy"
+	"github.com/luckyPipewrench/pipelock/internal/mcp/transport"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
 
@@ -56,6 +60,25 @@ func TestExplainEventCmd_LooksUpBlockedRequestID(t *testing.T) {
 	}
 }
 
+func TestExplainEventCmd_URLDLPMatchView(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), "audit.log")
+	line := `{"event":"blocked","request_id":"req-1","url":"https://vendor.example","scanner":"dlp","reason":"DLP match: Credit Card Number (medium)","match_view":"dlp_normalized:query_subsequence"}` + "\n"
+	if err := os.WriteFile(logPath, []byte(line), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	output, err := runExplainCmd(t, "event", "req-1", "--log", logPath, "--json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var report explainEventReport
+	if err := json.Unmarshal([]byte(output), &report); err != nil {
+		t.Fatal(err)
+	}
+	if report.TargetView != explainViewURLQuery || report.MatchView != "dlp_normalized:query_subsequence" {
+		t.Fatalf("unexpected explanation for redacted URL: %+v", report)
+	}
+}
+
 func TestExplainEventCmd_JSONFallbackRemediation(t *testing.T) {
 	dir := t.TempDir()
 	logPath := filepath.Join(dir, "audit.log")
@@ -88,6 +111,7 @@ func TestExplainEventCmd_ExplainsRecordedResponseOutcomes(t *testing.T) {
 		`{"event":"blocked","request_id":"req-size","url":"https://api.vendor.example/response","scanner":"response_scan","reason":"response scan ceiling exceeded"}`,
 		`{"event":"blocked","request_id":"req-shield-block","url":"https://api.vendor.example/response","scanner":"shield_oversize","reason":"response exceeds browser_shield.max_shield_bytes"}`,
 		`{"event":"response_scan_exempt","request_id":"req-unscanned","url":"https://api.vendor.example/response","effect":"response_scanning.exempt_domains is a full-trust valve: injection scanning is disabled for ALL responses from this host, including oversized over-cap responses that stream unscanned"}`,
+		`{"event":"response_scan_exempt","request_id":"req-unscanned-current","url":"https://api.vendor.example/response","effect":"response_scanning.exempt_domains is a full-trust valve: eligible complete forward and TLS-intercepted responses from this host, including oversized downloads, stream unscanned. Event streams and declared SVG stay on separate paths"}`,
 		`{"action_id":"act-shield","request_id":"req-shield","verdict":"allow","layer":"browser_shield","shield":{"body_bytes":4096,"scanned_bytes":1024,"partial":true}}`,
 		`{"action_id":"act-malformed","request_id":"req-malformed","verdict":"allow","layer":"browser_shield","shield":{"partial":"true"}}`,
 		`{"action_id":"act-blocked-partial","verdict":"block","layer":"browser_shield","shield":{"partial":true}}`,
@@ -125,6 +149,7 @@ func TestExplainEventCmd_ExplainsRecordedResponseOutcomes(t *testing.T) {
 		{id: "req-size", outcome: explainEventOutcomeBlocked, remedy: "exact transport response ceiling"},
 		{id: "req-shield-block", outcome: explainEventOutcomeBlocked, remedy: "browser_shield.oversize_action"},
 		{id: "req-unscanned", outcome: explainEventOutcomePartial, contains: []string{"partial", "does not establish that the full response was scanned"}},
+		{id: "req-unscanned-current", outcome: explainEventOutcomePartial, contains: []string{"partial", "does not establish that the full response was scanned"}},
 		{id: "act-shield", outcome: explainEventOutcomePartial, contains: []string{"1024 of 4096", "not a clean full-response verdict"}},
 		{id: "act-malformed", outcome: "", contains: []string{"recorded outcome is unknown"}},
 		{id: "act-blocked-partial", outcome: explainEventOutcomeBlocked},
@@ -172,6 +197,97 @@ func TestExplainEventCmd_ExplainsRecordedResponseOutcomes(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// Only the server can confirm an edit. Check what crossed the proxy and
+// explain its own audit log, without treating a request ID as a tool result.
+func TestExplainEventCmd_MCPToolReplies(t *testing.T) {
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "audit.log")
+	logger, err := audit.New("json", "file", logPath, true, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(logger.Close)
+	cfg := config.Defaults()
+	cfg.ResponseScanning.Action = config.ActionBlock
+	cfg.ResponseScanning.Patterns = append(cfg.ResponseScanning.Patterns, config.ResponseScanPattern{
+		Name: "May notes", Regex: `Successfully wrote to May[.]txt`,
+	})
+	sc := scanner.MustNew(cfg)
+	defer sc.Close()
+	opts := mcp.MCPProxyOpts{Scanner: sc, AuditLogger: logger, PolicyCfg: policy.New(config.MCPToolPolicy{
+		Enabled: true, Action: config.ActionBlock, Rules: []config.ToolPolicyRule{{
+			Name: "April notes", ToolPattern: "^write_file$", ArgKey: "^path$", ArgPattern: `April[.]txt$`, Action: config.ActionBlock,
+		}},
+	})}
+	for _, file := range []string{"March.txt", "April.txt", "May.txt"} {
+		request := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"write_file","arguments":{"path":%q,"content":"Agenda"}}}`, file)
+		tracker := mcp.NewRequestTracker()
+		var sent, received bytes.Buffer
+		mcp.ForwardScannedInput(transport.NewStdioReader(strings.NewReader(request+"\n")), transport.NewStdioWriter(&sent),
+			io.Discard, config.ActionWarn, config.ActionBlock, make(chan mcp.BlockedRequest, 1), nil, tracker, opts)
+		if file == "April.txt" {
+			if sent.Len() != 0 {
+				t.Fatal("refused request reached the server")
+			}
+			continue
+		}
+		if strings.TrimSpace(sent.String()) != request {
+			t.Fatalf("unexpected server input %q", sent.String())
+		}
+		if err := os.WriteFile(filepath.Join(dir, file), []byte("Agenda"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		reply := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"Successfully wrote to %s"}]}}`, file)
+		_, err := mcp.ForwardScanned(transport.NewStdioReader(strings.NewReader(reply+"\n")), transport.NewStdioWriter(&received), io.Discard, tracker, opts)
+		if err != nil || strings.Contains(received.String(), "Successfully wrote") != (file == "March.txt") {
+			t.Fatalf("client reply to %s = %q, %v", file, received.String(), err)
+		}
+		if file == "May.txt" && !strings.Contains(received.String(), `"code":-32000`) {
+			t.Fatalf("expected a refusal in place of the May reply, got %q", &received)
+		}
+	}
+	may := filepath.Join(dir, "May.txt")
+	if got, err := os.ReadFile(filepath.Clean(may)); err != nil || string(got) != "Agenda" {
+		t.Fatalf("withheld reply lost the server edit: %q, %v", got, err)
+	}
+	ctx, err := audit.NewMCPLogContext("MCP", "mcp_response", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx = ctx.WithMCPProtocolMarker().WithMCPRoute("mcp_stdio", "response").WithRequestID("req-timeout")
+	logger.LogMCPBlocked(ctx, scanner.AuditMCPResponseInspection, "response_timeout", audit.BlockDetail{Class: audit.BlockClassInfrastructureError})
+	logger.Close()
+
+	recent := recentJSON(t, "--blocked", "--log", logPath)
+	if len(recent.Events) != 3 {
+		t.Fatalf("want timeout, withheld reply and input refusal, got %+v", recent.Events)
+	}
+	list, err := runExplainCmd(t, "event", "--blocked", "--log", logPath)
+	if err != nil || !strings.Contains(list, "Recent blocks") || !strings.Contains(list, "MCP events with a request ID") {
+		t.Fatalf("recent blocks: %v, %s", err, list)
+	}
+	for i, want := range []string{"timed out", "withheld the MCP reply", "before forwarding"} {
+		ev := recent.Events[i]
+		if !strings.Contains(list, ev.Summary) {
+			t.Errorf("text list omitted %q: %s", ev.Summary, list)
+		}
+		for _, args := range [][]string{{}, {"--json"}} {
+			out, err := runExplainCmd(t, append([]string{"event", ev.ID, "--log", logPath}, args...)...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, got := range []string{ev.Summary, out} {
+				if !strings.Contains(got, want) || strings.Contains(got, "stopped a request") || strings.Contains(got, "and retry") {
+					t.Errorf("want %q, got %s", want, got)
+				}
+				if i < 2 && !strings.Contains(got, "Check the destination") {
+					t.Errorf("missing recovery guidance for %s", got)
+				}
+			}
+		}
 	}
 }
 
@@ -236,6 +352,7 @@ func TestExplainEventCmd_JSONFallbackRemediationUsesSanitizer(t *testing.T) {
 	cfgPath := writeConfig(t, `
 mode: balanced
 dlp:
+  scan_env: false
   patterns:
     - name: Fallback Hint Redaction Guard
       regex: "Add the destination host"
@@ -638,32 +755,20 @@ func TestExplainEventCmd_ErrorPaths(t *testing.T) {
 	}
 }
 
-func TestScanExplainEvent_BoundaryLongLineFailsClosedAsSkipped(t *testing.T) {
+func TestScanExplainEvent_RefusesOversizedLine(t *testing.T) {
 	longLine := strings.Repeat("x", 1<<20+1)
-	lookup, err := scanExplainEvent(strings.NewReader(longLine), "req-1")
-	if err != nil {
-		t.Fatalf("scanExplainEvent long line returned hard error: %v", err)
-	}
-	if lookup.found {
-		t.Fatal("oversized malformed line must not match an event")
-	}
-	if lookup.skippedLines != 1 {
-		t.Fatalf("skippedLines = %d, want 1", lookup.skippedLines)
-	}
-}
-
-func TestScanExplainEvent_OversizedLineSkippedThenFound(t *testing.T) {
-	longLine := strings.Repeat("x", 1<<20+1)
-	body := longLine + "\n" + `{"event":"allowed","request_id":"req-after","status_code":200}` + "\n"
-	lookup, err := scanExplainEvent(strings.NewReader(body), "req-after")
-	if err != nil {
-		t.Fatalf("scanExplainEvent returned error: %v", err)
-	}
-	if !lookup.found {
-		t.Fatal("oversized malformed line must not hide later valid events")
-	}
-	if lookup.skippedLines != 1 {
-		t.Fatalf("skippedLines = %d, want 1", lookup.skippedLines)
+	for _, tc := range []struct {
+		name, body string
+	}{
+		{"unterminated", longLine},
+		{"before matching event", longLine + "\n" + `{"event":"allowed","request_id":"req-after","status_code":200}` + "\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lookup, err := scanExplainEvent(strings.NewReader(tc.body), "req-after")
+			if lookup.found || err == nil || !strings.Contains(err.Error(), "cannot inspect an oversized line; for receipt evidence use 'pipelock verify-receipt <path>'") {
+				t.Fatalf("found=%t, err=%v, want oversized-line refusal with verifier guidance", lookup.found, err)
+			}
+		})
 	}
 }
 
@@ -728,6 +833,35 @@ func TestQuickstartCmd_PrintsConcreteCommands(t *testing.T) {
 
 func fakeExplainEventGitHubToken() string {
 	return "ghp_" + strings.Repeat("A", 36)
+}
+
+func TestExplainEventInspectionLimitUnreadUpload(t *testing.T) {
+	sanitizer, err := newExplainEventSanitizer(config.Defaults())
+	if err != nil {
+		t.Fatal(err)
+	}
+	unread := "; upload unread, " + scanner.IncompleteFileGovernedSuffix
+	encoded := scanner.UninspectableEncodedContentPattern
+	previous := "request body contains secret: " + encoded + unread
+	current := scanner.RequestBodyInspectionLimitPrefix + encoded + unread
+	for _, patterns := range [][]any{nil, {encoded}} {
+		var hints []string
+		for _, reason := range []string{previous, current} {
+			raw := map[string]any{
+				"event": "body_dlp", "scanner": scanner.ScannerBodyDLP, "reason": reason,
+			}
+			if patterns != nil {
+				raw["patterns"] = patterns
+			}
+			report := buildExplainEventReport(raw, "req-test", "request_id", sanitizer)
+			hints = append(hints, report.RemediationHint)
+		}
+		if hints[0] == "" || hints[0] != hints[1] ||
+			!strings.Contains(hints[0], "decoder inspection limit") ||
+			!strings.Contains(hints[0], "could not be fully read") {
+			t.Fatalf("patterns=%v hints=%q", patterns, hints)
+		}
+	}
 }
 
 func TestJSONInspectionExplainHint(t *testing.T) {
@@ -801,5 +935,122 @@ func TestJSONInspectionExplainRequiresPatternIdentity(t *testing.T) {
 		if !strings.Contains(report.RemediationHint, "limits are fixed") {
 			t.Fatalf("structured %s lost hint: %+v", field, report)
 		}
+	}
+}
+
+func TestExplainEventCmd_UsesTaintDecisionAuditProducer(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), "audit.log")
+	logger, err := audit.New("json", "file", logPath, true, true)
+	if err != nil {
+		t.Fatalf("create audit logger: %v", err)
+	}
+	t.Cleanup(logger.Close)
+
+	write := func(requestID, decision string) {
+		t.Helper()
+		ctx, err := audit.NewHTTPLogContext("POST", "https://api.vendor.example/upload", "127.0.0.1", requestID, "agent")
+		if err != nil {
+			t.Fatalf("create audit context: %v", err)
+		}
+		logger.LogTaintDecision(ctx, audit.TaintDecision{
+			TaintLevel:  "untrusted",
+			ActionClass: "write",
+			Sensitivity: "high",
+			Authority:   "none",
+			Decision:    decision,
+			Reason:      "untrusted_external_exposure",
+		})
+	}
+	write("req-taint-corr", "allow")
+	write("req-taint-corr", "block")
+	write("req-taint-block", "block")
+	write("req-taint-ask", "ask")
+	logger.Close()
+
+	for _, tt := range []struct {
+		requestID    string
+		outcome      string
+		blocked      int
+		primary      int
+		wantHint     bool
+		wantNotePart string
+	}{
+		{requestID: "req-taint-corr", outcome: explainEventOutcomeBlocked, blocked: 1, primary: 2, wantHint: true, wantNotePart: "reporting the blocking event (sequence 2)"},
+		{requestID: "req-taint-block", outcome: explainEventOutcomeBlocked, wantHint: true},
+		{requestID: "req-taint-ask", outcome: ""},
+	} {
+		t.Run(tt.requestID, func(t *testing.T) {
+			out, err := runExplainCmd(t, "event", tt.requestID, "--log", logPath, "--json")
+			if err != nil {
+				t.Fatalf("explain event failed: %v\n%s", err, out)
+			}
+			var report explainEventReport
+			if err := json.Unmarshal([]byte(out), &report); err != nil {
+				t.Fatalf("decode JSON: %v\n%s", err, out)
+			}
+			if report.Event != string(audit.EventTaintDecision) || report.Outcome != tt.outcome {
+				t.Fatalf("report event %q outcome %q, want %q %q", report.Event, report.Outcome, audit.EventTaintDecision, tt.outcome)
+			}
+			if tt.wantHint && report.RemediationHint == "" {
+				t.Fatalf("blocked taint decision lost its recorded remediation: %+v", report)
+			}
+			if report.CorrelatedBlocked != tt.blocked {
+				t.Fatalf("correlated_blocked = %d, want %d", report.CorrelatedBlocked, tt.blocked)
+			}
+			if tt.primary != 0 {
+				primary := 0
+				for _, ev := range report.CorrelatedEvents {
+					if ev.Primary {
+						primary = ev.Sequence
+					}
+				}
+				if primary != tt.primary {
+					t.Fatalf("primary sequence = %d, want %d", primary, tt.primary)
+				}
+			}
+			if tt.wantNotePart != "" && !strings.Contains(strings.Join(report.Notes, "\n"), tt.wantNotePart) {
+				t.Fatalf("notes = %q, want %q", report.Notes, tt.wantNotePart)
+			}
+		})
+	}
+}
+
+// TestExplainEventCmd_RelativeInitAuditLog reproduces the first-run path:
+// pipelock init writes logging.file: audit.jsonl next to ./pipelock.yaml, the
+// proxy runs from that directory, and the operator looks up a refusal with
+// the same relative --config. A bare relative audit path must open from the
+// working directory, both through the config and through --log.
+func TestExplainEventCmd_RelativeInitAuditLog(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	cfg := "logging:\n  format: json\n  output: both\n  file: audit.jsonl\n"
+	if err := os.WriteFile(filepath.Join(dir, "pipelock.yaml"), []byte(cfg), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	line := `{"level":"warn","time":"2026-07-06T01:02:03Z","event":"blocked","method":"GET","url":"http://api.vendor.example/","request_id":"req-rel-1","scanner":"blocklist","reason":"domain blocked"}` + "\n"
+	if err := os.WriteFile(filepath.Join(dir, "audit.jsonl"), []byte(line), 0o600); err != nil {
+		t.Fatalf("write audit log: %v", err)
+	}
+
+	for _, args := range [][]string{
+		{"event", "req-rel-1", "--config", "./pipelock.yaml"},
+		{"event", "req-rel-1", "--log", "audit.jsonl"},
+	} {
+		out, err := runExplainCmd(t, args...)
+		if err != nil {
+			t.Fatalf("explain %v failed: %v\n%s", args, err, out)
+		}
+		if !strings.Contains(out, "Verdict: BLOCKED") {
+			t.Fatalf("explain %v output missing verdict:\n%s", args, out)
+		}
+	}
+}
+
+// TestExplainEventCmd_NoConfigNamesConfigFlag pins the guidance for the
+// command exactly as a refusal header prints it, with no --config.
+func TestExplainEventCmd_NoConfigNamesConfigFlag(t *testing.T) {
+	out, err := runExplainCmd(t, "event", "req-none")
+	if err == nil || !strings.Contains(err.Error(), "pass --config") {
+		t.Fatalf("explain event without config: err = %v\n%s", err, out)
 	}
 }

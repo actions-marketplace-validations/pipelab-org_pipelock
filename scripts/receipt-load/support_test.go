@@ -16,12 +16,15 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/luckyPipewrench/pipelock/internal/testport"
 )
 
 const fakePrefix = "fake-pipelock-"
@@ -47,6 +50,11 @@ func TestMain(m *testing.M) {
 			fmt.Fprintln(os.Stderr, "lock:", err)
 			os.Exit(2)
 		}
+	}
+	// Proxy restarts reuse their address. Keep both the sink and proxy out
+	// of the range the kernel assigns to outgoing connections.
+	listenTCP = func(ctx context.Context) (net.Listener, error) {
+		return testport.ListenContext(ctx, "127.0.0.1")
 	}
 	code := m.Run()
 	release()
@@ -223,6 +231,47 @@ var (
 	realPath     string
 	errRealBuild error
 )
+
+var realProxySlots = make(chan struct{}, max(1, min(runtime.GOMAXPROCS(0), 4)))
+
+func limitRealProxy(t *testing.T) {
+	t.Helper()
+	realProxySlots <- struct{}{}
+	t.Cleanup(func() { <-realProxySlots })
+}
+
+func TestConcurrentFreePortsAreUnique(t *testing.T) {
+	const count = 128
+	ports := make(chan int, count)
+	errs := make(chan error, count)
+	var wg sync.WaitGroup
+	for range count {
+		wg.Go(func() {
+			port, err := freePort(context.Background())
+			if err != nil {
+				errs <- err
+				return
+			}
+			ports <- port
+		})
+	}
+	wg.Wait()
+	close(ports)
+	close(errs)
+	for err := range errs {
+		t.Error(err)
+	}
+	seen := make(map[int]bool)
+	for port := range ports {
+		if port < 10240 || port >= 32768 {
+			t.Fatalf("freePort returned %d outside [10240, 32768)", port)
+		}
+		if seen[port] {
+			t.Errorf("duplicate port %d", port)
+		}
+		seen[port] = true
+	}
+}
 
 // realPipelock builds the production binary once per test run. Tests that need
 // it are skipped under -short.

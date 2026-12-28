@@ -6,6 +6,7 @@ package diag
 import (
 	"fmt"
 	"net/http"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -77,8 +78,8 @@ const (
 	// positive (suppress does not reach URL DLP).
 	nextSuppressURLDLP                  = "to exempt a URL-query match, set dlp.patterns[].exempt_domains for this pattern; suppress: only reaches body/header DLP, generic SSE DLP, response scanning, and the audit/git scanners"
 	nextResponseScanExemptNarrowFirst   = "prefer narrower knobs first: use response_scanning.size_exempt_domains for large-response false positives, or dlp.patterns[].exempt_domains for one noisy DLP pattern"
-	responseScanExemptDisabledDoctor    = "response_scanning.exempt_domains is set while response_scanning.enabled=false; the full-trust streaming bypass is inactive, but immutable core response findings may still be treated as trusted/warn-only for matching hosts"
-	responseScanExemptBlastRadiusDoctor = "response_scanning.exempt_domains is a full-trust host valve: responses are fully unscanned for injection, including oversized over-cap responses that stream unscanned"
+	responseScanExemptDisabledDoctor    = "response_scanning.exempt_domains is set while response_scanning.enabled=false; the full-trust streaming bypass is inactive, but if the config asks for the built-in wording rules, core findings may still be treated as trusted/warn-only for matching hosts"
+	responseScanExemptBlastRadiusDoctor = "response_scanning.exempt_domains is a full-trust host valve: eligible complete forward and TLS-intercepted responses, including oversized downloads, can stream unscanned. Event streams and declared SVG stay on separate paths"
 )
 
 // ConfigSemanticFinding is a reusable semantic finding for syntactically valid
@@ -237,6 +238,7 @@ var configScopeCheckNames = map[string]string{
 	ConfigScopeActionDivergence:           doctorCheckActionDivergence,
 	ConfigScopeResponseExemptDomains:      doctorCheckExemptionSemantics,
 	ConfigScopeResponseMCPServers:         doctorCheckExemptionSemantics,
+	ConfigScopeCoreObserveExceptions:      doctorCheckExemptionSemantics,
 	ConfigScopeAdaptiveExemptDomains:      doctorCheckExemptionSemantics,
 	ConfigScopeCrossRequestEntropyExempt:  doctorCheckExemptionSemantics,
 	ConfigScopeBrowserShieldExemptDomains: doctorCheckExemptionSemantics,
@@ -388,6 +390,30 @@ func checkDoctorSuppressEntries(cfg *config.Config) []doctorReportCheck {
 func analyzeDoctorInertExemptions(cfg *config.Config) []ConfigSemanticFinding {
 	var findings []ConfigSemanticFinding
 
+	// An entry matches a core rule by name. With the built-in rules off, it can
+	// only match an operator's own rule that shares the name.
+	if cfg.BuiltInLanguageMode() == config.ActionAllow {
+		ownRules := cfg.ResponseScanning.Enabled && cfg.OperatorLanguageMode() != config.ActionAllow
+		var inert []string
+		for _, entry := range cfg.ResponseScanning.CoreObserveExceptions {
+			if !ownRules || !slices.ContainsFunc(cfg.ResponseScanning.Patterns, func(p config.ResponseScanPattern) bool {
+				// The scanner observes a match only under an exact core name.
+				return config.IsCoreResponsePatternName(p.Name) && strings.EqualFold(p.Name, strings.TrimSpace(entry.Pattern))
+			}) {
+				inert = append(inert, entry.Pattern)
+			}
+		}
+		if len(inert) > 0 {
+			findings = append(findings, newConfigSemanticFinding(
+				ConfigSemanticKindInert,
+				ConfigScopeCoreObserveExceptions,
+				"",
+				"response_scanning.core_observe_exceptions names wording rules that are off ("+strings.Join(inert, ", ")+"); those entries are inert",
+				"remove the entries, or keep them only while prompt_injection_detection asks for the built-in rules",
+			))
+		}
+	}
+
 	if !cfg.ResponseScanning.Enabled {
 		for _, domain := range cfg.ResponseScanning.ExemptDomains {
 			findings = append(findings, newConfigSemanticFinding(
@@ -414,7 +440,7 @@ func analyzeDoctorInertExemptions(cfg *config.Config) []ConfigSemanticFinding {
 				ConfigScopeResponseExemptDomains,
 				domain,
 				responseScanExemptBlastRadiusDoctor,
-				nextResponseScanExemptNarrowFirst+"; keep response_scanning.exempt_domains only when the whole host is trusted because it disables injection scanning for ALL responses from the host, including oversized ones",
+				nextResponseScanExemptNarrowFirst+"; keep response_scanning.exempt_domains only when the whole host is trusted",
 			))
 		}
 	}
@@ -534,7 +560,17 @@ func analyzeDoctorInertExemptions(cfg *config.Config) []ConfigSemanticFinding {
 				ConfigScopeRequestBodyIgnoreHeaders,
 				header,
 				requestHeaderIgnoreListInertDetail(cfg.RequestBodyScanning),
-				"enable request_body_scanning with scan_headers=true and header_mode=all to make ignore_headers effective, or remove the unused header exemption",
+				requestHeaderIgnoreListInertNext(cfg.RequestBodyScanning),
+			))
+		}
+	} else {
+		for _, header := range operatorAddedHeaderNames(cfg.RequestBodyScanning.IgnoreHeaders, defaultRequestBodyIgnoreHeaders()) {
+			findings = append(findings, newConfigSemanticFinding(
+				ConfigSemanticKindAdvisory,
+				ConfigScopeRequestBodyIgnoreHeaders,
+				header,
+				"request_body_scanning.ignore_headers skips non-core DLP patterns; the immutable core DLP floor still applies to forwarded header values",
+				"remove this ignore_headers entry if full DLP inspection is intended",
 			))
 		}
 	}
@@ -565,6 +601,13 @@ func analyzeDoctorInertExemptions(cfg *config.Config) []ConfigSemanticFinding {
 
 func requestHeaderIgnoreListConsumed(cfg config.RequestBodyScanning) bool {
 	return cfg.Enabled && cfg.ScanHeaders && cfg.HeaderMode == config.HeaderModeAll
+}
+
+func requestHeaderIgnoreListInertNext(cfg config.RequestBodyScanning) string {
+	if !cfg.Enabled || !cfg.ScanHeaders {
+		return "header scanning, including the immutable core DLP floor, is off; enable request_body_scanning with scan_headers=true and header_mode=all to use ignore_headers, or remove the unused header exemption"
+	}
+	return "switch header_mode=all to skip non-core patterns (the immutable core DLP floor still applies to forwarded headers), or remove the unused header exemption"
 }
 
 func requestHeaderIgnoreListInertDetail(cfg config.RequestBodyScanning) string {
@@ -748,7 +791,7 @@ func analyzeDoctorPathEntropyExclusions(cfg *config.Config) []ConfigSemanticFind
 
 	var findings []ConfigSemanticFinding
 	for _, entry := range entries {
-		tuple := pathEntropyAdvisoryTuple(entry)
+		tuple := entry.RouteScope()
 		// A shipped default is not an exemption the operator chose, so the
 		// LIFECYCLE advisories below (own it, give it a reason, set and renew an
 		// expiry) name actions they cannot take on a route Pipelock maintains.
@@ -901,12 +944,4 @@ func pathEntropyCoveredByHostWide(entry config.PathEntropyExclusion, hostWide []
 		}
 	}
 	return false
-}
-
-func pathEntropyAdvisoryTuple(entry config.PathEntropyExclusion) string {
-	scheme := entry.Scheme
-	if scheme == "" {
-		scheme = config.QueryEntropyParamDefaultScheme
-	}
-	return fmt.Sprintf("%s://%s%s", scheme, entry.Host, entry.PathPrefix)
 }

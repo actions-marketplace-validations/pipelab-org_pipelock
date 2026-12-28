@@ -4,9 +4,11 @@
 package receipt
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -51,6 +53,161 @@ func newCoverageGroup(t *testing.T, closed bool) (string, ReceiptGroupOpen) {
 		}
 	}
 	return dir, open
+}
+
+func TestVerifyClosedGroupMemberBindsReadCopy(t *testing.T) {
+	dir, open := newCoverageGroup(t, true)
+	session := open.Shards[1].SessionID
+	entries, err := recorder.ReadEntries(filepath.Join(dir, "evidence-"+session+"-0.jsonl"))
+	if err != nil || len(entries) < 5 {
+		t.Fatalf("group fixture: %v", err)
+	}
+	keys := []string{open.SignerKey}
+	if err := VerifyClosedGroupMember(t.Context(), dir, entries[0], keys, nil); err == nil {
+		t.Fatal("no member read")
+	}
+	verify := func(copyEntries []recorder.Entry, trusted []string, readErr error) error {
+		return VerifyClosedGroupMember(t.Context(), dir, entries[0], trusted, func(consume func(recorder.Entry) error) error {
+			for _, e := range copyEntries {
+				if err := consume(e); err != nil {
+					return err
+				}
+			}
+			return readErr
+		})
+	}
+	if err := verify(entries, keys, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := verify(entries, keys, recorder.ErrEvidenceChanged); !errors.Is(err, recorder.ErrEvidenceChanged) {
+		t.Fatalf("accepted a changed member after a valid close: %v", err)
+	}
+
+	// Keep the valid directory intact. Verification of the live files
+	// alone must not authenticate a different in-memory recording.
+	withWrongSession := append([]recorder.Entry(nil), entries...)
+	withWrongSession[1].SessionID = open.Shards[0].SessionID
+	withWrongHash := append([]recorder.Entry(nil), entries...)
+	withWrongHash[1].Hash = recorder.GenesisHash
+	for _, tc := range []struct {
+		name    string
+		entries []recorder.Entry
+		keys    []string
+	}{
+		{"no member", nil, keys},
+		{"missing gate", entries[1:], keys},
+		{"wrong member", withWrongSession, keys},
+		{"changed entry", withWrongHash, keys},
+		{"prefix", entries[:len(entries)-1], keys},
+		{"unpinned", entries, nil},
+		{"wrong pin", entries, []string{strings.Repeat("0", 64)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := verify(tc.entries, tc.keys, nil); err == nil {
+				t.Fatal("accepted an unverified copy")
+			}
+		})
+	}
+
+	noWalk := func(func(recorder.Entry) error) error {
+		t.Fatal("walked selected member after group failure")
+		return nil
+	}
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := VerifyClosedGroupMember(canceled, dir, entries[0], keys, noWalk); !errors.Is(err, context.Canceled) {
+		t.Fatalf("group check ignored cancellation: %v", err)
+	}
+	// Expire partway through. The remaining shards must not be verified.
+	calls := 0
+	partial := verifyReceiptGroupUntil(dir, open.GroupID, keys, func() error {
+		if calls++; calls == 2 {
+			return context.DeadlineExceeded
+		}
+		return nil
+	})
+	if calls != 2 || partial.Verdict != GroupIncomplete || !errors.Is(partial.cause, context.DeadlineExceeded) {
+		t.Fatalf("expired group check: calls=%d verdict=%s", calls, partial.Verdict)
+	}
+
+	// Change a manifest after the group verifies and before it is reread.
+	for _, kind := range []string{"open", "close"} {
+		for _, change := range []string{"removed", "altered"} {
+			t.Run(kind+" manifest "+change, func(t *testing.T) {
+				name, err := ReceiptGroupFileName(open.GroupID, kind)
+				if err != nil {
+					t.Fatal(err)
+				}
+				path := filepath.Join(dir, name)
+				saved, err := os.ReadFile(filepath.Clean(path))
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() {
+					if err := os.WriteFile(path, saved, 0o600); err != nil {
+						t.Error(err)
+					}
+				})
+				// One check per shard, one before the AEL files, one after.
+				hook := &afterChecks{Context: t.Context(), at: len(open.Shards) + 2, run: func() {
+					if change == "removed" {
+						err = os.Remove(path)
+					} else {
+						err = os.WriteFile(path, append([]byte(" "), saved...), 0o600)
+					}
+				}}
+				got := VerifyClosedGroupMember(hook, dir, entries[0], keys, noWalk)
+				if err != nil || hook.calls != hook.at || !errors.Is(got, recorder.ErrEvidenceChanged) {
+					t.Fatalf("change=%v checks=%d result=%v", err, hook.calls, got)
+				}
+			})
+		}
+	}
+	if err := verify(entries, keys, nil); err != nil {
+		t.Fatalf("restored group: %v", err)
+	}
+
+	// Only the classification may travel from another member. On a
+	// group failure the verifier must not request a second member walk.
+	sibling := filepath.Join(dir, "evidence-"+open.Shards[0].SessionID+"-0.jsonl")
+	info, err := os.Stat(sibling)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS != "windows" && os.Geteuid() != 0 {
+		if err := os.Chmod(sibling, 0); err != nil {
+			t.Fatal(err)
+		}
+		err := VerifyClosedGroupMember(t.Context(), dir, entries[0], keys, noWalk)
+		if err := os.Chmod(sibling, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if !errors.Is(err, ErrReceiptGroupUnavailable) || errors.Is(err, recorder.ErrEvidenceRefused) || strings.Contains(err.Error(), open.Shards[0].SessionID) {
+			t.Fatalf("unreadable sibling: %v", err)
+		}
+	}
+	if err := os.Truncate(sibling, info.Size()-1); err != nil {
+		t.Fatal(err)
+	}
+	err = VerifyClosedGroupMember(t.Context(), dir, entries[0], keys, noWalk)
+	var detail *recorder.TornTailError
+	if !errors.Is(err, recorder.ErrTornTail) || errors.As(err, &detail) || strings.Contains(err.Error(), open.Shards[0].SessionID) {
+		t.Fatal("expected the torn tail reason without the sibling's path or offset")
+	}
+}
+
+// afterChecks runs a change on a chosen cancellation check.
+type afterChecks struct {
+	context.Context
+	calls, at int
+	run       func()
+}
+
+func (c *afterChecks) Err() error {
+	if c.calls++; c.calls == c.at {
+		c.run()
+	}
+	return nil
 }
 
 func TestReceiptGroupVerificationClassifiesNativeAELTail(t *testing.T) {
@@ -182,5 +339,74 @@ func TestReceiptGroupInventoryRejectsOrphanGateBeforeReportingSuccess(t *testing
 	summary, err = VerifyReceiptGroups(dir, []string{open.SignerKey}, nil)
 	if err != nil || summary.Groups != 1 || summary.Invalid != 1 {
 		t.Fatalf("orphan gate summary=%+v err=%v", summary, err)
+	}
+}
+
+func TestClosedGroupRechecksEvidenceLocation(t *testing.T) {
+	dir, open := newCoverageGroup(t, true)
+	nested := filepath.Join(dir, "archive", "nested")
+	if err := os.MkdirAll(nested, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	index := coverageGroupIndex{check: func(_ ReceiptGroupOpen, _ bool) error {
+		return os.WriteFile(filepath.Join(nested, "evidence-example-0.jsonl"), []byte("{}\n"), 0o600)
+	}}
+	got := verifyReceiptGroupWithIndex(dir, open.GroupID, []string{open.SignerKey}, index)
+	if got.Verdict != GroupInvalid || !strings.Contains(got.Error, "multiple evidence locations") {
+		t.Fatalf("closed group inventory missed a location created during verification: %s, %s", got.Verdict, got.Error)
+	}
+}
+
+func TestLegacyReceiptGroupsScopeProfileClaims(t *testing.T) {
+	dir, open := newCoverageGroup(t, true)
+	const session = "proxy.run.ffffffffffffffffffffffffffffffff"
+	shard := "evidence-" + session + "-0.jsonl"
+	if err := os.WriteFile(filepath.Join(dir, shard), []byte("other profile\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	trusted := []string{open.SignerKey}
+	excluded := map[string]bool{shard: true}
+	summary, err := VerifyLegacyReceiptGroups(dir, trusted, excluded, func(row ReceiptGroupResult) error {
+		if row.GroupID != open.GroupID || row.Verdict != GroupValid {
+			t.Errorf("scoped inventory reported %s for group %q: %s", row.Verdict, row.GroupID, row.Error)
+		}
+		return nil
+	})
+	if err != nil || summary != (ReceiptGroupInventoryResult{Groups: 1}) {
+		t.Fatalf("scoped inventory = %+v, %v", summary, err)
+	}
+	sessions, err := ResolveLegacyBaseSessions(dir, open.BaseSession, excluded)
+	if err != nil || len(sessions) != 0 {
+		t.Fatalf("legacy restart inventory retained a grouped or excluded session: %v, %v", sessions, err)
+	}
+
+	closeName, err := ReceiptGroupFileName(open.GroupID, "close")
+	if err != nil {
+		t.Fatal(err)
+	}
+	excluded[closeName] = true
+	summary, err = VerifyLegacyReceiptGroups(dir, trusted, excluded, func(row ReceiptGroupResult) error {
+		if row.Verdict != GroupIncomplete || row.CloseManifestSHA != "" {
+			t.Errorf("excluded close was treated as evidence: %s, %s", row.Verdict, row.Error)
+		}
+		return nil
+	})
+	if err != nil || summary != (ReceiptGroupInventoryResult{Groups: 1, Incomplete: 1}) {
+		t.Fatalf("inventory without a legacy close = %+v, %v", summary, err)
+	}
+
+	openName, err := ReceiptGroupFileName(open.GroupID, "open")
+	if err != nil {
+		t.Fatal(err)
+	}
+	excluded[openName] = true
+	summary, err = VerifyLegacyReceiptGroups(dir, trusted, excluded, func(row ReceiptGroupResult) error {
+		if row.GroupID != open.GroupID || row.Verdict != GroupInvalid || !strings.Contains(row.Error, "gated session") {
+			t.Errorf("gate without a legacy opening reported %s: %s", row.Verdict, row.Error)
+		}
+		return nil
+	})
+	if err != nil || summary != (ReceiptGroupInventoryResult{Groups: uint64(len(open.Shards)), Invalid: uint64(len(open.Shards))}) {
+		t.Fatalf("gates without an eligible opening = %+v, %v", summary, err)
 	}
 }

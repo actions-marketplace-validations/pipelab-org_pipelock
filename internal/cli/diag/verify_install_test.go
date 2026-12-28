@@ -23,6 +23,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/blockreason"
 	"github.com/luckyPipewrench/pipelock/internal/cliutil"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/jsonscan"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/policy"
 	"github.com/luckyPipewrench/pipelock/internal/proxy"
@@ -39,7 +40,7 @@ func testRunContext() string {
 // diagTestConfig returns a config suitable for unit-testing individual check
 // functions, matching the pattern used in the original cli package.
 func diagTestConfig() *config.Config {
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
 	return cfg
@@ -61,16 +62,16 @@ func TestVerifyInstallCmd_AllPass(t *testing.T) {
 	out := buf.String()
 
 	// All scanning and local proof checks should pass.
-	if !strings.Contains(out, "Scanning: verified") {
-		t.Errorf("expected 'Scanning: verified' in output:\n%s", out)
+	if !strings.Contains(out, "Scanning: partial") {
+		t.Errorf("expected 'Scanning: partial' in output:\n%s", out)
 	}
 
 	if ctx == cliutil.RunContextHost {
 		if !strings.Contains(out, "Containment: unknown") {
 			t.Errorf("expected 'Containment: unknown' in output:\n%s", out)
 		}
-		if !strings.Contains(out, "12/15 passed") {
-			t.Errorf("expected '12/15 passed' in output:\n%s", out)
+		if !strings.Contains(out, "11/15 passed") {
+			t.Errorf("expected '11/15 passed' in output:\n%s", out)
 		}
 		if !strings.Contains(out, "3 not applicable") {
 			t.Errorf("expected '3 not applicable' in output:\n%s", out)
@@ -111,17 +112,20 @@ func TestVerifyInstallCmd_JSON(t *testing.T) {
 		t.Errorf("expected 15 checks, got %d", len(report.Checks))
 	}
 
-	// Scanning should always be verified with defaults.
-	if report.Summary.Scanning != verifyScanningVerified {
-		t.Errorf("expected scanning=verified, got %s", report.Summary.Scanning)
+	// The optional wording probe is inactive by default: partial, not failed.
+	if report.Summary.Inactive != 1 {
+		t.Errorf("expected 1 inactive, got %d", report.Summary.Inactive)
+	}
+	if report.Summary.Scanning != verifyScanningPartial {
+		t.Errorf("expected scanning=partial, got %s", report.Summary.Scanning)
 	}
 	if ctx == cliutil.RunContextHost && report.Summary.Failed != 0 {
 		t.Errorf("expected 0 failed, got %d", report.Summary.Failed)
 	}
 
 	if ctx == cliutil.RunContextHost {
-		if report.Summary.Passed != 12 {
-			t.Errorf("expected 12 passed on host, got %d", report.Summary.Passed)
+		if report.Summary.Passed != 11 {
+			t.Errorf("expected 11 passed on host, got %d", report.Summary.Passed)
 		}
 		if report.Summary.NotApplicable != 3 {
 			t.Errorf("expected 3 not_applicable on host, got %d", report.Summary.NotApplicable)
@@ -130,9 +134,9 @@ func TestVerifyInstallCmd_JSON(t *testing.T) {
 			t.Errorf("expected containment=unknown on host, got %s", report.Summary.Containment)
 		}
 	} else {
-		// In container/pod: at least 12 scanning checks pass.
-		if report.Summary.Passed < 12 {
-			t.Errorf("expected at least 12 passed, got %d", report.Summary.Passed)
+		// In container/pod: the same 11 scanning checks pass.
+		if report.Summary.Passed < 11 {
+			t.Errorf("expected at least 11 passed, got %d", report.Summary.Passed)
 		}
 	}
 
@@ -204,21 +208,31 @@ mcp_input_scanning:
 		t.Error("weak config should not report scanning=verified")
 	}
 
-	// Verify specific disabled checks failed.
+	// A core control the config turned off is a failure. An opt-in control the
+	// config leaves off is inactive, not failed.
 	failedNames := make(map[string]bool)
+	inactiveNames := make(map[string]bool)
 	for _, c := range report.Checks {
-		if c.Status == verifyStatusFail {
+		switch c.Status {
+		case verifyStatusFail:
 			failedNames[c.Name] = true
+		case verifyStatusInactive:
+			inactiveNames[c.Name] = true
 		}
 	}
 	for _, name := range []string{
-		"forward_blocked", "scanning_websocket",
-		"scanning_dlp", "scanning_injection",
-		"scanning_policy", "browser_shield", "file_sentry",
-		"mcp_binary_integrity_smoke", "mcp_tool_provenance_smoke",
+		"forward_blocked", "scanning_dlp", "scanning_injection", "scanning_policy",
 	} {
 		if !failedNames[name] {
 			t.Errorf("expected %q to fail with weak config", name)
+		}
+	}
+	for _, name := range []string{
+		"scanning_websocket", "browser_shield", "file_sentry",
+		"mcp_binary_integrity_smoke", "mcp_tool_provenance_smoke",
+	} {
+		if failedNames[name] || !inactiveNames[name] {
+			t.Errorf("expected %q to be inactive, not failed, with weak config", name)
 		}
 	}
 }
@@ -633,11 +647,11 @@ func TestCheckScanningWebSocket_Disabled(t *testing.T) {
 	env := testScanEnv(t)
 	env.Cfg.WebSocketProxy.Enabled = false
 	r := checkScanningWebSocket(env)
-	if r.Status != verifyStatusFail {
-		t.Errorf("expected fail for disabled websocket proxy, got %s: %s", r.Status, r.Detail)
+	if r.Status != verifyStatusInactive {
+		t.Errorf("expected inactive for disabled websocket proxy, got %s: %s", r.Status, r.Detail)
 	}
-	if !strings.Contains(r.Detail, "disabled") {
-		t.Errorf("expected 'disabled' in detail, got: %s", r.Detail)
+	if !strings.Contains(r.Detail, "off by config") || !strings.Contains(r.Detail, "websocket_proxy.enabled") {
+		t.Errorf("expected the detail to say it is off by config and how to enable it, got: %s", r.Detail)
 	}
 }
 
@@ -702,8 +716,8 @@ func TestCheckBrowserShield_Disabled(t *testing.T) {
 	env := testScanEnv(t)
 	env.Cfg.BrowserShield.Enabled = false
 	r := checkBrowserShield(env)
-	if r.Status != verifyStatusFail {
-		t.Errorf("expected fail for disabled Browser Shield, got %s: %s", r.Status, r.Detail)
+	if r.Status != verifyStatusInactive {
+		t.Errorf("expected inactive for disabled Browser Shield, got %s: %s", r.Status, r.Detail)
 	}
 }
 
@@ -722,8 +736,8 @@ func TestCheckFileSentry_Disabled(t *testing.T) {
 	env := testScanEnv(t)
 	env.Cfg.FileSentry.Enabled = false
 	r := checkFileSentry(env)
-	if r.Status != verifyStatusFail {
-		t.Errorf("expected fail for disabled file_sentry, got %s: %s", r.Status, r.Detail)
+	if r.Status != verifyStatusInactive {
+		t.Errorf("expected inactive for disabled file_sentry, got %s: %s", r.Status, r.Detail)
 	}
 }
 
@@ -732,8 +746,8 @@ func TestCheckFileSentry_ScanContentDisabled(t *testing.T) {
 	disabled := false
 	env.Cfg.FileSentry.ScanContent = &disabled
 	r := checkFileSentry(env)
-	if r.Status != verifyStatusFail {
-		t.Errorf("expected fail for disabled file_sentry.scan_content, got %s: %s", r.Status, r.Detail)
+	if r.Status != verifyStatusInactive {
+		t.Errorf("expected inactive for disabled file_sentry.scan_content, got %s: %s", r.Status, r.Detail)
 	}
 }
 
@@ -752,8 +766,8 @@ func TestCheckMCPBinaryIntegrity_Disabled(t *testing.T) {
 	env := testScanEnv(t)
 	env.Cfg.MCPBinaryIntegrity.Enabled = false
 	r := checkMCPBinaryIntegrity(env)
-	if r.Status != verifyStatusFail {
-		t.Errorf("expected fail for disabled MCP binary integrity, got %s: %s", r.Status, r.Detail)
+	if r.Status != verifyStatusInactive {
+		t.Errorf("expected inactive for disabled MCP binary integrity, got %s: %s", r.Status, r.Detail)
 	}
 }
 
@@ -858,8 +872,8 @@ func TestCheckMCPToolProvenance_Disabled(t *testing.T) {
 	env := testScanEnv(t)
 	env.Cfg.MCPToolProvenance.Enabled = false
 	r := checkMCPToolProvenance(env)
-	if r.Status != verifyStatusFail {
-		t.Errorf("expected fail for disabled MCP tool provenance, got %s: %s", r.Status, r.Detail)
+	if r.Status != verifyStatusInactive {
+		t.Errorf("expected inactive for disabled MCP tool provenance, got %s: %s", r.Status, r.Detail)
 	}
 }
 
@@ -1275,5 +1289,69 @@ func TestVerifyReportQuotesConfigPath(t *testing.T) {
 				t.Fatalf("report config path changed: %q, JSON %q", report.ConfigFile, decoded.ConfigFile)
 			}
 		})
+	}
+}
+
+func TestCheckScanningPolicy_VerifiedCallerScope(t *testing.T) {
+	pair := config.MCPDoorEnrollment{Subject: "enrolled", ClientID: "fixture-client"}
+	for _, tc := range []struct {
+		name string
+		rule config.ToolPolicyRule
+	}{
+		{"callers", config.ToolPolicyRule{ToolPattern: "^bash$", Callers: []config.MCPDoorEnrollment{pair}}},
+		{"except_callers", config.ToolPolicyRule{ToolPattern: "^bash$", ExceptCallers: []config.MCPDoorEnrollment{pair}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := testScanEnv(t)
+			env.Cfg.MCPToolPolicy = config.MCPToolPolicy{Enabled: true, Action: config.ActionBlock, Rules: []config.ToolPolicyRule{tc.rule}}
+			env.PolicyCfg = policy.New(env.Cfg.MCPToolPolicy)
+			out := checkScanningPolicy(env)
+			if out.Status != verifyStatusUnknown || !strings.Contains(out.Detail, tc.name) ||
+				!strings.Contains(out.Detail, pair.ClientID) || !strings.Contains(out.Detail, "depends on the verified door caller") {
+				t.Fatalf("verify-install asserted a definitive door result: %+v", out)
+			}
+		})
+	}
+}
+
+// verify-install exercises the same Browser Shield the proxy runs, so the
+// hidden-trap word pass follows the wording switch while the structural passes
+// keep working.
+func TestCheckBrowserShield_TrapWordsFollowWordingSwitch(t *testing.T) {
+	const ownRule = "operator rule only"
+	for _, mode := range []string{config.ActionAllow, config.ActionWarn, ownRule} {
+		t.Run(mode, func(t *testing.T) {
+			env := testScanEnv(t)
+			switch mode {
+			case config.ActionAllow:
+				disabled := false
+				env.Cfg.PromptInjectionDetection = &config.PromptInjectionDetection{Enabled: &disabled}
+			case config.ActionWarn:
+				env.Cfg.PromptInjectionDetection = &config.PromptInjectionDetection{Action: config.ActionWarn}
+			default:
+				// The wording layer runs, but not the built-in words the trap pass uses.
+				env.Cfg.PromptInjectionDetection = nil
+				env.Cfg.ResponseScanning.Enabled = true
+				env.Cfg.ResponseScanning.Patterns = []config.ResponseScanPattern{{Name: "Own Rule", Regex: "purple elephant"}}
+			}
+			r := checkBrowserShield(env)
+			if r.Status != verifyStatusPass {
+				t.Fatalf("structural rewrites must still pass: %s: %s", r.Status, r.Detail)
+			}
+			if r.Evidence["trap_hits"] != "0" || r.Evidence["extension_hits"] == "0" || r.Evidence["tracking_hits"] == "0" {
+				t.Fatalf("evidence = %+v", r.Evidence)
+			}
+		})
+	}
+}
+
+func TestCheckScanningPolicyExplainsActionOnly(t *testing.T) {
+	for _, actionOnly := range []bool{true, false} {
+		cfg := config.Defaults()
+		cfg.MCPToolPolicy = config.MCPToolPolicy{Action: config.ActionBlock, BuiltInRules: actionOnly}
+		got := checkScanningPolicy(&VerifyEnv{Cfg: cfg})
+		if got.Status != verifyStatusFail || strings.Contains(got.Detail, "disabled in config") == actionOnly {
+			t.Fatalf("action only %v: %+v", actionOnly, got)
+		}
 	}
 }

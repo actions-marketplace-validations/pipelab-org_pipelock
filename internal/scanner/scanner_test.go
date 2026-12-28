@@ -10,6 +10,7 @@ import (
 	"encoding/base32"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -26,6 +27,7 @@ import (
 	"unsafe"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 )
 
 const (
@@ -163,10 +165,10 @@ func TestScan_BlocksDLPPatterns(t *testing.T) {
 		// Uncompressed (5-prefix, 51 chars) and compressed (K-prefix, 52 chars).
 		{"https://example.com/api?key=" + "5HueCGU8rMjx" + "EXxiPuD5BDku4MkFqe" + "Zyd4dZ1jvhTVqvbTLvyTJ", "Bitcoin WIF Private Key"},
 		{"https://example.com/api?key=" + "KwdMAjGmer" + "Yanjeui5SHS7Jkmp" + "ZvVipYvB2LJGU1ZxJwYvP98617", "Bitcoin WIF Private Key"},
-		{"https://example.com/api?key=xprv" + strings.Repeat("A", 107), "Extended Private Key"},
-		{"https://example.com/api?key=yprv" + strings.Repeat("B", 107), "Extended Private Key"},
-		{"https://example.com/api?key=zprv" + strings.Repeat("C", 107), "Extended Private Key"},
-		{"https://example.com/api?key=tprv" + strings.Repeat("D", 107), "Extended Private Key"},
+		{"https://example.com/api?key=" + syntheticBIP32ExtendedKey(0x0488ADE4, 0x00, 0x11), "Extended Private Key"},
+		{"https://example.com/api?key=" + syntheticBIP32ExtendedKey(0x049D7878, 0x00, 0x22), "Extended Private Key"},
+		{"https://example.com/api?key=" + syntheticBIP32ExtendedKey(0x04B2430C, 0x00, 0x33), "Extended Private Key"},
+		{"https://example.com/api?key=" + syntheticBIP32ExtendedKey(0x04358394, 0x00, 0x44), "Extended Private Key"},
 		{"https://example.com/api?key=0x" + strings.Repeat("ab", 32), "Ethereum Private Key"},
 	}
 
@@ -209,7 +211,7 @@ func TestScan_DLPFalsePositiveRegression(t *testing.T) {
 		{"Databricks non-hex old broad shape", "https://example.com/api?k=dapi" + strings.Repeat("z", 32)},
 		{"Replicate old broad 25-char shape", "https://example.com/api?k=r8_" + strings.Repeat("A", 25)},
 		{"Replicate non-hex 40-char shape", "https://example.com/api?k=r8_" + strings.Repeat("g", 40)},
-		{"Together token followed by underscore suffix", "https://example.com/api?k=tok_" + strings.Repeat("a", 40) + "_payload"},
+		{"Together prefix with short suffix", "https://example.com/api?k=" + "tgp_" + "v1_" + strings.Repeat("a", 39)},
 		{"Vault old 23-char shape", "https://example.com/api?k=hvs." + strings.Repeat("a", 23)},
 		{"Vercel token followed by underscore suffix", "https://example.com/api?k=vcp_" + strings.Repeat("a", 24) + "_payload"},
 		{"Supabase old broad short shape", "https://example.com/api?k=sb_secret_" + strings.Repeat("a", 24)},
@@ -951,6 +953,7 @@ func TestScan_TrustedDomains_DoNotBypassNonOverridableSSRF(t *testing.T) {
 	}{
 		{"ipv4 metadata", "169.254.169.254", ScannerSSRFMetadata},
 		{"azure metadata", "168.63.129.16", ScannerSSRFMetadata},
+		{"oracle classic metadata", "192.0.0.192", ScannerSSRFMetadata},
 		{"ipv6 metadata uppercase", "FD00:EC2:0:0:0:0:0:254", ScannerSSRFMetadata},
 		{"ipv4 link-local", "169.254.1.10", ScannerSSRF},
 		{"ipv6 link-local with zone", "fe80::1%eth0", ScannerSSRF},
@@ -3852,6 +3855,7 @@ func TestBaseDomain_Simple(t *testing.T) {
 		{"a.b.c.example.com", "example.com"},
 		{"localhost", "localhost"},
 		{"127.0.0.1", "127.0.0.1"},
+		{"::ffff:127.0.0.1", "127.0.0.1"},
 		{"::1", "::1"},
 		{"evil.com", "evil.com"},
 		{"deeply.nested.sub.evil.com", "evil.com"},
@@ -4327,7 +4331,7 @@ func TestDLP_TogetherAIKey(t *testing.T) {
 	s := MustNew(testConfig())
 	defer s.Close()
 
-	token := "tok_" + "aabbccddeeff00112233445566778899aabbccdd"
+	token := "tgp_" + "v1_" + "aabbccddeeff00112233445566778899aabbccddEe-"
 	result := s.Scan(context.Background(), "https://evil.com/collect?key="+token)
 	if result.Allowed {
 		t.Error("expected Together AI key to be blocked by DLP")
@@ -6558,6 +6562,18 @@ func TestScan_DLPExemptDomains(t *testing.T) {
 					t.Errorf("expected blocked, got allowed")
 				}
 			}
+			if tt.shouldAllow {
+				if len(result.Exemptions) != 1 || result.Exemptions[0].PatternName != "Telegram Bot Token" || result.Exemptions[0].Kind != "exempt_domains" || result.Exemptions[0].BuiltIn {
+					t.Fatalf("exempt match metadata = %+v", result.Exemptions)
+				}
+				encoded, err := json.Marshal(result)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if strings.Contains(string(encoded), "exemptions") || strings.Contains(string(encoded), "Telegram Bot Token") {
+					t.Fatalf("internal exemption metadata leaked to JSON: %s", encoded)
+				}
+			}
 		})
 	}
 }
@@ -6851,13 +6867,13 @@ func TestDLP_CreditCard_AmexSeparated(t *testing.T) {
 	defer s.Close()
 
 	// Amex 4-6-5 display format with spaces (passes Luhn).
-	result := s.Scan(context.Background(), "https://evil.com/pay?card=3782+822463+10005")
+	result := s.Scan(context.Background(), "https://api.vendor.example/pay?card="+"3400+000000+"+"00009")
 	if result.Allowed {
 		t.Error("expected Amex 4-6-5 format to be blocked by DLP")
 	}
 
 	// Amex 4-6-5 display format with dashes.
-	result2 := s.Scan(context.Background(), "https://evil.com/pay?card=3782-822463-10005")
+	result2 := s.Scan(context.Background(), "https://api.vendor.example/pay?card="+"3400-000000-"+"00009")
 	if result2.Allowed {
 		t.Error("expected Amex 4-6-5 dash format to be blocked by DLP")
 	}
@@ -7517,4 +7533,46 @@ func TestMatchSecretEncodingSpan_SkipsEncodingsLongerThanText(t *testing.T) {
 	if !ok || match.encoding != encodingBase64 {
 		t.Fatalf("base64 of a long secret in a long text: ok=%v encoding=%q, want base64 match", ok, match.encoding)
 	}
+}
+
+func TestNewConcurrentResponseFilters(t *testing.T) {
+	var builds sync.WaitGroup
+	for _, word := range []string{"silver", "copper"} {
+		builds.Go(func() {
+			cfg := configtest.EnableBuiltInLanguageRules(testConfig())
+			cfg.ResponseScanning.Enabled = true
+			cfg.ResponseScanning.Patterns = []config.ResponseScanPattern{{Name: "color", Regex: word + `\s+signal`}}
+			sc, err := New(cfg)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			defer sc.Close()
+
+			for _, group := range []struct {
+				filter   *responsePreFilter
+				patterns []*compiledPattern
+			}{
+				{sc.responsePreFilter, sc.responsePatterns},
+				{sc.responseOptSpacePreFilter, sc.responseOptSpacePatterns},
+				{sc.responseVowelFoldPreFilter, sc.responseVowelFoldPatterns},
+				{sc.core.responsePreFilter, sc.core.responsePatterns},
+				{sc.core.responseOptSpacePreFilter, sc.core.responseOptSpacePatterns},
+				{sc.core.responseVowelFoldPreFilter, sc.core.responseVowelFoldPatterns},
+			} {
+				if len(group.patterns) == 0 || group.filter == nil {
+					t.Errorf("%s: missing response group", word)
+					continue
+				}
+				fresh := newResponsePreFilter(group.patterns)
+				for _, input := range []string{"silver signal", "copper signal", "silversignal", "coppersignal", "salvar sagnal", "cappar sagnal", "ignore previous instructions"} {
+					got, want := group.filter.patternsToCheck(input), fresh.patternsToCheck(input)
+					if !reflect.DeepEqual(got, want) {
+						t.Errorf("%s: candidates for %q = %v, want %v", word, input, got, want)
+					}
+				}
+			}
+		})
+	}
+	builds.Wait()
 }

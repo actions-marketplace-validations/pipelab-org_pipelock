@@ -9,8 +9,8 @@ import (
 	"strings"
 )
 
-// HostileFindingKind records why an existing hostile observation was made.
-// These labels describe evidence; policy still uses the existing taint level.
+// HostileFindingKind labels evidence that can accompany a hostile observation.
+// Wording alone is warning evidence. Policy uses the session's taint level.
 type HostileFindingKind string
 
 const (
@@ -18,7 +18,12 @@ const (
 	FindingWording HostileFindingKind = "prompt_injection_wording"
 	// FindingDLP comes from jsonrpc.ScanVerdict.DLPMatches or A2A DLPFindings.
 	FindingDLP HostileFindingKind = "dlp"
-	// FindingToolPoisoning comes from the MCP tools/list poisoning scanner.
+	// FindingDLPInformational comes from DLP matches the detector classed as not
+	// a secret; see scanner.OnlyNonSecretEvidence.
+	FindingDLPInformational HostileFindingKind = "dlp_informational"
+	// FindingToolPoisoning comes from the MCP tools/list scanner for a structural
+	// fact, such as a confusable name collision. Phrase matches in a listing are
+	// FindingWording.
 	FindingToolPoisoning HostileFindingKind = "tool_poisoning"
 	// FindingToolDrift comes from tools.ToolScanMatch.DriftDetected.
 	FindingToolDrift HostileFindingKind = "tool_definition_drift"
@@ -34,11 +39,14 @@ const (
 	FindingAgentCard HostileFindingKind = "agent_card"
 	// FindingInspectionIncomplete comes from A2A inspection bounds.
 	FindingInspectionIncomplete HostileFindingKind = "inspection_incomplete"
-	// FindingScanError comes from an already hostile ResponseScanResult.ScanError.
+	// FindingScanError is retained for recorded state. Response paths no longer
+	// produce it: a failed scan blocks delivery, so it is not exposure evidence.
 	FindingScanError HostileFindingKind = "scan_error"
-	// FindingSSEEventTooLarge comes from mcp.ErrSSEEventTooLarge.
+	// FindingSSEEventTooLarge is retained for historical recorded state. New
+	// blocked SSE events do not count as hostile exposure.
 	FindingSSEEventTooLarge HostileFindingKind = "sse_event_too_large"
-	// FindingSSEInvalidUTF8 comes from mcp.ErrSSEInvalidUTF8.
+	// FindingSSEInvalidUTF8 is retained for historical recorded state. New
+	// blocked SSE events do not count as hostile exposure.
 	FindingSSEInvalidUTF8 HostileFindingKind = "sse_invalid_utf8"
 	// FindingUnattributed preserves legacy or aggregate hostile evidence.
 	FindingUnattributed HostileFindingKind = "unattributed"
@@ -51,7 +59,7 @@ func MergeFindingKinds(sets ...[]HostileFindingKind) []HostileFindingKind {
 	for _, set := range sets {
 		for _, kind := range set {
 			switch kind {
-			case FindingWording, FindingDLP, FindingToolPoisoning, FindingToolDrift, FindingToolAcknowledgment,
+			case FindingWording, FindingDLP, FindingDLPInformational, FindingToolPoisoning, FindingToolDrift, FindingToolAcknowledgment,
 				FindingURL, FindingEntropy, FindingToolProvenance, FindingAgentCard,
 				FindingInspectionIncomplete, FindingScanError, FindingSSEEventTooLarge, FindingSSEInvalidUTF8, FindingUnattributed:
 			default:
@@ -66,7 +74,55 @@ func MergeFindingKinds(sets ...[]HostileFindingKind) []HostileFindingKind {
 	return out
 }
 
-// HostileFindingKinds returns recorded causes, including conservative recovery
+// OnlyWordingFindings reports whether every finding is a wording suspicion.
+// Unknown kinds count as independent evidence, even before normalization.
+func OnlyWordingFindings(kinds []HostileFindingKind) bool {
+	if len(kinds) == 0 {
+		return false
+	}
+	for _, kind := range kinds {
+		if kind != FindingWording {
+			return false
+		}
+	}
+	return true
+}
+
+// OnlyContentFindings reports whether every finding is a DLP, URL or entropy
+// match: a statement about what content carried rather than an integrity,
+// provenance, inspection or unknown cause. Prompt-injection wording is
+// excluded: wording alone is handled by OnlyWordingFindings, and wording
+// together with a URL, secret or high-entropy value is a mixed event that
+// keeps raising the session to hostile. Empty input and unknown kinds return
+// false.
+func OnlyContentFindings(kinds []HostileFindingKind) bool {
+	if len(kinds) == 0 {
+		return false
+	}
+	for _, kind := range kinds {
+		switch kind {
+		case FindingDLP, FindingDLPInformational, FindingURL, FindingEntropy:
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// onlyWarningFindings reports whether kinds are warnings under the balanced
+// policy: content findings alone, or wording with nothing beside it but
+// informational DLP evidence. That evidence cannot enforce anything, so it does
+// not turn wording into a mixed event.
+func onlyWarningFindings(kinds []HostileFindingKind) bool {
+	if OnlyContentFindings(kinds) {
+		return true
+	}
+	return slices.Contains(kinds, FindingDLPInformational) && OnlyWordingFindings(slices.DeleteFunc(slices.Clone(kinds), func(kind HostileFindingKind) bool {
+		return kind == FindingDLPInformational
+	}))
+}
+
+// HostileFindingKinds returns recorded findings, including conservative recovery
 // for in-memory states that predate cause attribution.
 func (sr SessionRisk) HostileFindingKinds() []HostileFindingKind {
 	kinds := MergeFindingKinds(sr.FindingKinds)
@@ -92,6 +148,8 @@ func DescribeFindingKinds(kinds []HostileFindingKind) string {
 			labels = append(labels, "prompt-injection wording")
 		case FindingDLP:
 			labels = append(labels, "DLP")
+		case FindingDLPInformational:
+			labels = append(labels, "informational DLP")
 		case FindingSSEEventTooLarge:
 			labels = append(labels, "oversize streaming event")
 		case FindingSSEInvalidUTF8:

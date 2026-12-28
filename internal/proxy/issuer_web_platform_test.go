@@ -84,21 +84,24 @@ func (h *webPlatformHarness) do(upstream *httptest.Server, path, agent string, h
 	return resp.StatusCode
 }
 
-func newWebPlatformHarness(t *testing.T) *webPlatformHarness {
+func newWebPlatformHarness(t *testing.T, configure ...func(*config.Config)) *webPlatformHarness {
 	t.Helper()
-	return newWebPlatformHarnessThreshold(t, 0)
+	return newWebPlatformHarnessThreshold(t, 0, configure...)
 }
 
 // newWebPlatformHarnessThreshold lowers the URL entropy threshold when it is
 // above zero. A local test server's origin (an IP literal and a port) encodes to
 // a value that scores below the default threshold, so the page-origin rows need
 // the lower bar for their blocking rows to exercise the entropy gate at all.
-func newWebPlatformHarnessThreshold(t *testing.T, threshold float64) *webPlatformHarness {
+func newWebPlatformHarnessThreshold(t *testing.T, threshold float64, configure ...func(*config.Config)) *webPlatformHarness {
 	t.Helper()
 	cache, pool, cfg, _, _, m := testInterceptSetup(t)
 	issuerCookieTestConfig(t, cfg)
 	if threshold > 0 {
 		cfg.FetchProxy.Monitoring.EntropyThreshold = threshold
+	}
+	for _, apply := range configure {
+		apply(cfg)
 	}
 	logger := audit.NewNop()
 	sc := scanner.MustNew(cfg)
@@ -252,19 +255,25 @@ func TestInterceptPageOriginEchoAddsNoChannel(t *testing.T) {
 	}))
 	defer site.Close()
 	h := newWebPlatformHarness(t)
-	for _, referer := range []string{
-		"https://" + strings.ToLower(issuerUnissuedSecret()) + ".vendor.example/",
-		"https://" + strings.ToLower(issuedTestToken()) + ".vendor.example/",
-		"https://q7xm2v9kb4zf8wc3yj6rd1ns5th0lp.vendor.example/",
+	for _, tc := range []struct {
+		referer string
+		// control is the status of the Referer alone. Forwarded header values
+		// get core DLP, so a credential in the Referer host is refused there
+		// too; other values are not entropy scored and pass.
+		control int
+	}{
+		{"https://" + strings.ToLower(issuerUnissuedSecret()) + ".vendor.example/", http.StatusForbidden},
+		{"https://" + strings.ToLower(issuedTestToken()) + ".vendor.example/", http.StatusOK},
+		{"https://q7xm2v9kb4zf8wc3yj6rd1ns5th0lp.vendor.example/", http.StatusOK},
 	} {
+		referer := tc.referer
 		origin := strings.TrimSuffix(referer, "/") + ":443"
 		withEcho := h.do(site, webCaptchaPath+"?co="+captchaOriginValue(origin), "agent-one", http.Header{"Referer": {referer}})
 		withoutEcho := h.do(site, webCaptchaPath+"?co=aHR0cHM6Ly9leGFtcGxl", "agent-one", http.Header{"Referer": {referer}})
-		// The Referer header alone is not entropy scored, so it passes on its
-		// own; that channel exists with or without this rule. Echoing the same
-		// data into the query must not be an easier way to send it.
-		if withoutEcho != http.StatusOK {
-			t.Fatalf("referer %q: control request got %d, want the header alone to pass", referer, withoutEcho)
+		// Echoing the same data into the query must not be an easier way to
+		// send it than the header channel that exists without this rule.
+		if withoutEcho != tc.control {
+			t.Fatalf("referer %q: control request got %d, want %d", referer, withoutEcho, tc.control)
 		}
 		if withEcho != http.StatusForbidden {
 			t.Errorf("referer %q: echoing it into the query got %d, want %d", referer, withEcho, http.StatusForbidden)
@@ -493,7 +502,7 @@ func TestWebPlatformIssuerEvidenceIsInterceptOnly(t *testing.T) {
 			}
 			w.Header().Set("Content-Type", "text/html")
 			if r.URL.Path == "/" {
-				_, _ = io.WriteString(w, `<img src="`+*self+webImagePath+`?`+webImageQuery()+`"><link href="`+*self+webMediaPath+`">`)
+				_, _ = io.WriteString(w, `<img src="`+*self+webImagePath+`?`+webImageQuery()+`"><link href="`+*self+webMediaPath+`"><script src="`+resourceCDN+resourceTok1+`/entry.js"></script>`)
 				return
 			}
 			_, _ = io.WriteString(w, "ok")
@@ -571,7 +580,7 @@ func TestWebPlatformIssuerEvidenceIsInterceptOnly(t *testing.T) {
 				}
 				store := runtime.query
 				store.mu.Lock()
-				held := len(store.sessions) + len(store.paths) + len(store.documents) + len(store.redirects) + len(store.ids)
+				held := len(store.sessions) + len(store.paths) + len(store.resources) + len(store.derivedPaths) + len(store.documents) + len(store.redirects) + len(store.ids)
 				store.mu.Unlock()
 				if held != 0 {
 					t.Fatalf("%s recorded issuer evidence (%d buckets)", transport, held)

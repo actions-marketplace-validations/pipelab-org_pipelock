@@ -70,6 +70,18 @@ const (
 	// string bound to the requested tag; no pattern is accepted.
 	orgReleaseWorkflowIdentity = "https://github.com/pipelab-org/pipelock/.github/workflows/release.yaml@refs/tags/%s"
 
+	// previewWorkflowIdentity signs the checksums of public Preview builds. A
+	// Preview is published from main by its own workflow, so its certificate
+	// names that workflow and branch instead of a release tag. Accepted only
+	// for a Preview tag, never for a release.
+	previewWorkflowIdentity = "https://github.com/pipelab-org/pipelock/.github/workflows/preview.yaml@refs/heads/main"
+
+	previewGuideURL = "https://github.com/pipelab-org/pipelock/blob/main/docs/guides/preview-builds.md"
+
+	// releasePageSize is how many releases a Preview build reads to find the
+	// newest one it may move to. It is GitHub's page limit.
+	releasePageSize = 100
+
 	// httpTimeout bounds every network operation.
 	httpTimeout = 60 * time.Second
 
@@ -110,6 +122,8 @@ var (
 	// malformed or does not describe a product release, so no asset from it
 	// should be trusted.
 	ErrInvalidReleaseTag = errors.New("release metadata tag is not a valid product release tag")
+	// ErrPreviewNotAllowed is returned when a Stable install names a Preview.
+	ErrPreviewNotAllowed = errors.New("not a Stable release")
 	// ErrAssetNotFound is returned when the release has no matching archive asset.
 	ErrAssetNotFound = errors.New("release asset not found")
 	// ErrNotWritable is returned when the target binary or its directory is not
@@ -149,6 +163,9 @@ type Options struct {
 	CurrentVersion string
 	// TargetVersion pins a specific tag (e.g. "v2.7.0"). Empty = latest.
 	TargetVersion string
+	// confirmedVersion is the version the prompt showed. Run stops if the
+	// release it finds is another one. Empty = no prompt.
+	confirmedVersion string
 	// GOOS / GOARCH select the asset. Default: runtime values.
 	GOOS, GOARCH string
 
@@ -249,6 +266,7 @@ func defaultHTTPClient() *http.Client {
 // release is the subset of the GitHub release JSON we consume.
 type release struct {
 	TagName string `json:"tag_name"`
+	Draft   bool   `json:"draft"`
 	Assets  []struct {
 		Name string `json:"name"`
 		URL  string `json:"browser_download_url"`
@@ -281,6 +299,14 @@ func assetName(version, goos, goarch string) string {
 
 // fetchRelease retrieves the latest release or a specific tag.
 func (o *Options) fetchRelease(ctx context.Context) (*release, error) {
+	if o.TargetVersion == "" && cliutil.IsPreviewVersion(o.CurrentVersion) {
+		return o.fetchNewestForPreview(ctx)
+	}
+	if !cliutil.IsPreviewVersion(o.CurrentVersion) && cliutil.IsPreviewVersion(o.TargetVersion) {
+		// The signing keys refuse this switch anyway. Say so before any request or question.
+		return nil, fmt.Errorf("%w: %s is a Preview, a test build. This install can't switch to it, and nothing was changed. "+
+			"To try it, install it separately: %s", ErrPreviewNotAllowed, o.TargetVersion, previewGuideURL)
+	}
 	var url string
 	if o.TargetVersion == "" {
 		url = fmt.Sprintf("%s/repos/%s/%s/releases/latest", o.APIBase, repoOwner, repoName)
@@ -303,7 +329,59 @@ func (o *Options) fetchRelease(ctx context.Context) (*release, error) {
 	if !cliutil.IsProductReleaseTag(rel.TagName) {
 		return nil, fmt.Errorf("%w: %q", ErrInvalidReleaseTag, rel.TagName)
 	}
+	if o.TargetVersion != "" && rel.TagName != o.TargetVersion {
+		return nil, fmt.Errorf("%w: asked for %q, got %q", ErrInvalidReleaseTag, o.TargetVersion, rel.TagName)
+	}
+	if !cliutil.IsPreviewVersion(o.CurrentVersion) && cliutil.IsPreviewVersion(rel.TagName) {
+		return nil, fmt.Errorf("%w: %q is a Preview release", ErrInvalidReleaseTag, rel.TagName)
+	}
 	return &rel, nil
+}
+
+// fetchNewestForPreview returns the newest release a Preview build may move to:
+// a newer Preview, or the Stable release that has caught up with it. GitHub's
+// "latest" endpoint never names a prerelease, so the newest page of the list is
+// read too. "latest" still finds the Stable release if that page misses it.
+// Release candidates and the repository's other tags are not Previews and are
+// skipped. The list only chooses a tag; the chosen release still has to pass
+// every signature and checksum check.
+func (o *Options) fetchNewestForPreview(ctx context.Context) (*release, error) {
+	url := fmt.Sprintf("%s/repos/%s/%s/releases?per_page=%d", o.APIBase, repoOwner, repoName, releasePageSize)
+	body, err := o.httpGet(ctx, url)
+	if err != nil {
+		return nil, fmt.Errorf("fetching the release list: %w", err)
+	}
+	var rels []release
+	if err := json.Unmarshal(body, &rels); err != nil {
+		return nil, fmt.Errorf("parsing the release list: %w", err)
+	}
+	latestURL := fmt.Sprintf("%s/repos/%s/%s/releases/latest", o.APIBase, repoOwner, repoName)
+	body, err = o.httpGet(ctx, latestURL)
+	if err != nil {
+		return nil, fmt.Errorf("fetching release metadata: %w", err)
+	}
+	var latest release
+	if err := json.Unmarshal(body, &latest); err != nil {
+		return nil, fmt.Errorf("parsing release metadata: %w", err)
+	}
+	rels = append(rels, latest)
+	var newest *release
+	for i := range rels {
+		rel := &rels[i]
+		if rel.Draft || !cliutil.IsProductReleaseTag(rel.TagName) {
+			continue
+		}
+		if strings.Contains(rel.TagName, "-") && !cliutil.IsPreviewVersion(rel.TagName) {
+			continue
+		}
+		if newest == nil || isNewer(newest.TagName, rel.TagName) {
+			newest = rel
+		}
+	}
+	if newest == nil {
+		return nil, fmt.Errorf("%w: GitHub lists no Preview or Stable release", ErrInvalidReleaseTag)
+	}
+	return newest, nil
 }
 
 // httpGet performs a bounded GET with context.

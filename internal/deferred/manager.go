@@ -5,11 +5,16 @@ package deferred
 
 import (
 	"bufio"
+	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -141,26 +146,32 @@ type AuthoritySnapshot struct {
 
 // HeldAction is the immutable action payload stored while awaiting resolution.
 type HeldAction struct {
-	DeferID       string
-	ActionID      string
-	ShardIndex    int
-	ShardSelected bool
-	Target        string
-	Reason        string
-	Surface       string
-	Method        string
-	SizeBytes     int
-	Policy        ResolutionPolicy
-	RulePolicy    config.DeferResolutionPolicy
-	Authority     AuthoritySnapshot
-	ParentDeferID string
-	CascadeDepth  int
-	Linkage       string
-	Deadline      time.Time
-	Payload       []byte
-	ArgDigest     string
-	Resolve       func(Resolution)
-	BeforeAllow   func() (release func(), ok bool)
+	DeferID        string
+	ActionID       string
+	ShardIndex     int
+	ShardSelected  bool
+	Target         string
+	Reason         string
+	Surface        string
+	Method         string
+	SizeBytes      int
+	Policy         ResolutionPolicy
+	RulePolicy     config.DeferResolutionPolicy
+	Authority      AuthoritySnapshot
+	ParentDeferID  string
+	CascadeDepth   int
+	Linkage        string
+	Deadline       time.Time
+	Payload        []byte
+	ArgDigest      string
+	Resolve        func(Resolution)
+	Receipt        *ReceiptHold
+	ResolveReceipt func(Resolution, Release)
+	// ResolveWithReleaseRefusal is the synchronous Resolve variant for a
+	// release path that can still refuse immediately before sending. It may
+	// call refuse during the callback to close a journaled allow to block.
+	ResolveWithReleaseRefusal func(res Resolution, refuse func(reason string) Resolution)
+	BeforeAllow               func() (release func(), ok bool)
 	// Prepare, when set, runs after BeforeAllow and before the terminal
 	// journal entry. It may downgrade the resolution (for example when a
 	// release-boundary check cancels an allow) so the journal records the
@@ -179,40 +190,53 @@ type HeldAction struct {
 	// entry, so that block's receipt is written first. Prepare's
 	// finish func is still pending, so the release claim and sink lock cover
 	// this call.
-	AfterJournal func(Resolution) error
-	timer        *time.Timer
-	state        string
-	createdAt    time.Time
+	AfterJournal       func(Resolution) error
+	timer              *time.Timer
+	cascadeBlocked     bool // protected by Manager.mu
+	state              string
+	createdAt          time.Time
+	lineage            *holdLineage
+	admissionBlock     string
+	parkedApprovals    int
+	decidingPolicyHash string // set when takeHold claims the resolution
 }
 
 // Resolution is delivered exactly once for a held action.
 type Resolution struct {
-	DeferID          string
-	ParentActionID   string
-	ShardIndex       int
-	ShardSelected    bool
-	FinalDecision    string
-	ResolutionSource string
-	Authority        AuthoritySnapshot
-	ParentDeferID    string
-	CascadeDepth     int
-	Linkage          string
-	Policy           ResolutionPolicy
-	Target           string
-	Method           string
-	Reason           string
+	DeferID            string
+	ParentActionID     string
+	ShardIndex         int
+	ShardSelected      bool
+	FinalDecision      string
+	ResolutionSource   string
+	DecidingPolicyHash string
+	Authority          AuthoritySnapshot
+	ParentDeferID      string
+	CascadeDepth       int
+	Linkage            string
+	Policy             ResolutionPolicy
+	Target             string
+	Method             string
+	Reason             string
 }
 
 // Manager tracks per-action holds. It is safe for concurrent use.
 type Manager struct {
-	mu             sync.Mutex
-	journalMu      sync.Mutex
-	cfg            Config
-	warningf       func(format string, args ...any)
-	holds          map[string]*HeldAction
-	sessionHolds   map[string][]string
-	totalBytes     int
-	pendingJournal map[string]journalEntry
+	mu                  sync.Mutex
+	journalMu           sync.Mutex
+	journalFile         *os.File
+	journalClosed       bool
+	cfg                 Config
+	warningf            func(format string, args ...any)
+	holds               map[string]*HeldAction
+	sessionHolds        map[string][]string
+	totalBytes          int
+	reservations        int
+	sessionReservations map[string]int
+	lineage             map[string]*holdLineage
+	confirmingSessions  map[string]chan struct{}
+	changed             chan struct{}
+	pendingJournal      map[string]journalEntry
 	// fileSync replaces File.Sync for journal writes in tests; nil uses it.
 	fileSync func(*os.File) error
 	// dirSync replaces directorysync.Sync in tests; nil uses it.
@@ -247,10 +271,16 @@ func (e *CascadeLimitError) Unwrap() error {
 }
 
 func HoldFailureSource(err error) string {
-	if errors.Is(err, ErrCascadeLimit) {
+	switch {
+	case errors.Is(err, ErrCascadeLimit):
 		return SourceCascadeLimit
+	case errors.Is(err, context.DeadlineExceeded):
+		return SourceTimeout
+	case errors.Is(err, context.Canceled):
+		return SourceCancel
+	default:
+		return SourceCapacity
 	}
-	return SourceCapacity
 }
 
 // NewManager constructs a bounded held-action manager.
@@ -271,11 +301,15 @@ func NewManager(cfg Config) *Manager {
 		cfg.MaxCascadeDepth = DefaultMaxCascadeDepth
 	}
 	return &Manager{
-		cfg:            cfg,
-		warningf:       cfg.Warningf,
-		holds:          make(map[string]*HeldAction),
-		sessionHolds:   make(map[string][]string),
-		pendingJournal: make(map[string]journalEntry),
+		cfg:                 cfg,
+		warningf:            cfg.Warningf,
+		holds:               make(map[string]*HeldAction),
+		sessionHolds:        make(map[string][]string),
+		sessionReservations: make(map[string]int),
+		lineage:             make(map[string]*holdLineage),
+		confirmingSessions:  make(map[string]chan struct{}),
+		changed:             make(chan struct{}),
+		pendingJournal:      make(map[string]journalEntry),
 	}
 }
 
@@ -312,87 +346,131 @@ func (m *Manager) JournalPath() string {
 // Hold stores an action and starts its hard timeout. Capacity rejects the new
 // action; existing held actions are never evicted open.
 func (m *Manager) Hold(action HeldAction) error {
+	return m.HoldContext(context.Background(), action)
+}
+
+func (m *Manager) HoldContext(ctx context.Context, action HeldAction) error {
 	if !m.Enabled() {
 		return ErrDisabled
 	}
 	if action.DeferID == "" {
-		return fmt.Errorf("defer_id is required")
+		return errors.New("defer_id is required")
 	}
-	if action.Resolve == nil {
-		return fmt.Errorf("resolve callback is required")
+	if err := m.validateHoldCallbacks(action); err != nil {
+		return err
 	}
-	if action.SizeBytes < 0 {
-		action.SizeBytes = 0
-	}
-	now := time.Now().UTC()
+	action.SizeBytes = max(0, action.SizeBytes)
+	action.createdAt = time.Now().UTC()
 	action.Policy = m.Policy()
-	action.Deadline = now.Add(m.cfg.Timeout)
-	action.createdAt = now
+	action.Deadline = action.createdAt.Add(m.cfg.Timeout)
 	action.state = StateHeld
 
 	m.mu.Lock()
-	if _, exists := m.holds[action.DeferID]; exists {
+	if m.holds[action.DeferID] != nil || m.lineage[action.DeferID] != nil {
 		m.mu.Unlock()
 		m.journalRejectedHold(action, SourceDuplicateDeferID)
 		return fmt.Errorf("defer hold %q already exists", action.DeferID)
 	}
-	if len(m.holds) >= m.cfg.MaxPending ||
-		len(m.sessionHolds[action.Authority.SessionID]) >= m.cfg.MaxPendingPerSession ||
+	sessionID := action.Authority.SessionID
+	if m.reservations >= m.cfg.MaxPending ||
+		m.sessionReservations[sessionID] >= m.cfg.MaxPendingPerSession ||
 		action.SizeBytes > m.cfg.MaxPendingBytes ||
 		m.totalBytes > m.cfg.MaxPendingBytes-action.SizeBytes {
 		m.mu.Unlock()
 		m.journalRejectedHold(action, SourceCapacity)
 		return ErrCapacity
 	}
-	action.Linkage = LinkageSessionPendingAncestor
-	action.CascadeDepth = 1
-	// An empty session ID is not an identity. Linking the shared "" bucket
-	// would chain unrelated flows into one ancestry: one flow could
-	// cascade-block another and the signed receipts would claim a false
-	// parent/child relationship. Session-less holds stay independent roots
-	// (the per-session capacity cap still bounds the "" bucket).
-	if action.Authority.SessionID != "" {
-		if ids := m.sessionHolds[action.Authority.SessionID]; len(ids) > 0 {
-			parent := m.holds[ids[len(ids)-1]]
-			action.ParentDeferID = parent.DeferID
-			action.CascadeDepth = parent.CascadeDepth + 1
-		}
+	if action.Receipt != nil {
+		confirmation := *action.Receipt
+		action.Receipt = &confirmation
+		return m.admitReceiptHoldLocked(ctx, &action)
 	}
-	if action.CascadeDepth > m.cfg.MaxCascadeDepth {
+	if err := m.linkHoldLocked(&action); err != nil {
 		m.mu.Unlock()
-		limitErr := &CascadeLimitError{
-			Depth:         action.CascadeDepth,
-			Limit:         m.cfg.MaxCascadeDepth,
-			ParentDeferID: action.ParentDeferID,
-		}
 		m.journalRejectedHold(action, SourceCascadeLimit)
-		return limitErr
+		return err
 	}
-	journalAction := action
-	stored := action
-	held := &stored
-	// Commit the StateHeld journal entry BEFORE publishing the hold, while still
-	// holding m.mu. A concurrent admission rejection for a related id blocks on
-	// m.mu until this returns, so it cannot append its StateAdmissionRejected
-	// entry ahead of this hold's StateHeld and causally invert the audit trail.
-	// On journal failure nothing is published, so no rollback is needed.
-	if err := m.appendJournal(journalEntryFromHeld(journalAction, StateHeld, "")); err != nil {
+	// Commit before publishing to preserve the journal order of related IDs.
+	if err := m.appendJournal(journalEntryFromHeld(action, StateHeld, "")); err != nil {
 		m.mu.Unlock()
 		return fmt.Errorf("journal defer hold: %w", err)
 	}
-	m.holds[action.DeferID] = held
-	m.sessionHolds[action.Authority.SessionID] = append(m.sessionHolds[action.Authority.SessionID], action.DeferID)
-	m.totalBytes += action.SizeBytes
-	m.mu.Unlock()
-
-	m.mu.Lock()
-	if live := m.holds[action.DeferID]; live != nil && live.state == StateHeld {
-		live.timer = time.AfterFunc(m.cfg.Timeout, func() {
-			_ = m.Resolve(action.DeferID, "block", SourceTimeout)
-		})
-	}
+	m.reserveHoldLocked(&action)
+	m.publishHoldLocked(&action)
 	m.mu.Unlock()
 	return nil
+}
+
+func (m *Manager) linkHoldLocked(action *HeldAction) error {
+	action.Linkage = LinkageSessionPendingAncestor
+	action.ParentDeferID = ""
+	action.CascadeDepth = 1
+	// The empty session bucket bounds capacity but cannot identify an ancestor.
+	if sessionID := action.Authority.SessionID; sessionID != "" {
+		if ids := m.sessionHolds[sessionID]; len(ids) > 0 {
+			parentID := ids[len(ids)-1]
+			action.ParentDeferID = parentID
+			if parent := m.lineage[parentID]; parent != nil {
+				action.CascadeDepth = parent.depth + 1
+				action.cascadeBlocked = parent.blocked
+			} else {
+				parent := m.holds[parentID]
+				action.CascadeDepth = parent.CascadeDepth + 1
+				action.cascadeBlocked = parent.cascadeBlocked
+			}
+		}
+	}
+	if action.CascadeDepth > m.cfg.MaxCascadeDepth {
+		return &CascadeLimitError{
+			Depth: action.CascadeDepth, Limit: m.cfg.MaxCascadeDepth, ParentDeferID: action.ParentDeferID,
+		}
+	}
+	return nil
+}
+
+func (m *Manager) reserveHoldLocked(action *HeldAction) {
+	m.holds[action.DeferID] = action
+	m.reservations++
+	m.sessionReservations[action.Authority.SessionID]++
+	m.totalBytes += action.SizeBytes
+}
+
+func (m *Manager) freeReservationLocked(action *HeldAction) {
+	m.reservations--
+	sessionID := action.Authority.SessionID
+	m.sessionReservations[sessionID]--
+	if m.sessionReservations[sessionID] == 0 {
+		delete(m.sessionReservations, sessionID)
+	}
+	m.totalBytes -= action.SizeBytes
+}
+
+func (m *Manager) publishHoldLocked(action *HeldAction) {
+	action.state = StateHeld
+	sessionID := action.Authority.SessionID
+	m.sessionHolds[sessionID] = append(m.sessionHolds[sessionID], action.DeferID)
+	delay := time.Until(action.Deadline)
+	source := SourceTimeout
+	switch {
+	case action.admissionBlock != "":
+		if action.lineage != nil {
+			action.lineage.blocked = true
+		}
+		delay, source = 0, action.admissionBlock
+	case action.lineage != nil && action.lineage.blocked:
+		delay, source = 0, SourceCascade
+	}
+	m.scheduleResolveLocked(action, delay, source)
+}
+
+func (m *Manager) scheduleResolveLocked(held *HeldAction, delay time.Duration, source string) {
+	held.timer = time.AfterFunc(delay, func() {
+		m.resolveHeld(held, config.ActionBlock, source)
+	})
+}
+
+func (m *Manager) resolveHeld(held *HeldAction, decision, source string) {
+	_, _ = m.resolveAppliedContext(context.Background(), held.DeferID, decision, source, holdResolveRequest{expected: held})
 }
 
 func (m *Manager) journalRejectedHold(action HeldAction, source string) {
@@ -423,6 +501,10 @@ func (m *Manager) Resolve(deferID, finalDecision, source string) error {
 // a journal failure can each close an allow, and callers that surface the
 // outcome to an operator must report that one, not the request.
 func (m *Manager) resolveApplied(deferID, finalDecision, source string) (string, error) {
+	return m.resolveAppliedContext(context.Background(), deferID, finalDecision, source, holdResolveRequest{mode: resolveWait})
+}
+
+func (m *Manager) resolveAppliedContext(ctx context.Context, deferID, finalDecision, source string, request holdResolveRequest) (string, error) {
 	if m == nil {
 		return "", ErrDisabled
 	}
@@ -433,20 +515,14 @@ func (m *Manager) resolveApplied(deferID, finalDecision, source string) (string,
 		source = SourceContext
 	}
 
-	m.mu.Lock()
-	held := m.holds[deferID]
-	if held == nil || held.state != StateHeld {
-		m.mu.Unlock()
-		return "", ErrNotFound
+	held, finalDecision, source, err := m.takeHold(ctx, deferID, finalDecision, source, request)
+	if err != nil || held == nil {
+		return "", err
 	}
-	held.state = StateResolving
-	delete(m.holds, deferID)
-	m.removeSessionHoldLocked(held.Authority.SessionID, deferID)
-	m.totalBytes -= held.SizeBytes
-	if held.timer != nil {
-		held.timer.Stop()
+	if held.Receipt != nil {
+		defer m.finishReceiptHold(held)
 	}
-	m.mu.Unlock()
+
 	if finalDecision == config.ActionAllow && held.BeforeAllow != nil {
 		release, ok := held.BeforeAllow()
 		if !ok || release == nil {
@@ -457,22 +533,7 @@ func (m *Manager) resolveApplied(deferID, finalDecision, source string) (string,
 		}
 	}
 
-	res := Resolution{
-		DeferID:          held.DeferID,
-		ParentActionID:   held.ActionID,
-		ShardIndex:       held.ShardIndex,
-		ShardSelected:    held.ShardSelected,
-		FinalDecision:    finalDecision,
-		ResolutionSource: source,
-		Authority:        held.Authority,
-		ParentDeferID:    held.ParentDeferID,
-		CascadeDepth:     held.CascadeDepth,
-		Linkage:          held.Linkage,
-		Policy:           held.Policy,
-		Target:           held.Target,
-		Method:           held.Method,
-		Reason:           held.Reason,
-	}
+	res := resolutionFor(held, finalDecision, source)
 	if held.Prepare != nil {
 		prepared, finish := held.Prepare(res)
 		if finish != nil {
@@ -485,6 +546,10 @@ func (m *Manager) resolveApplied(deferID, finalDecision, source string) (string,
 		res = prepared
 	}
 
+	if held.Receipt != nil {
+		return m.resolveReceiptHold(ctx, held, res)
+	}
+
 	if res.FinalDecision == config.ActionAllow {
 		res = m.journalRelease(held, res)
 	} else if err := m.appendJournal(journalEntryFromHeld(*held, resolvedState(res.FinalDecision), res.ResolutionSource)); err != nil {
@@ -493,10 +558,42 @@ func (m *Manager) resolveApplied(deferID, finalDecision, source string) (string,
 		_ = m.appendJournal(journalEntryFromHeld(*held, resolvedState(res.FinalDecision), res.ResolutionSource))
 	}
 	if res.FinalDecision != config.ActionAllow && res.ResolutionSource != SourceCascade {
-		m.cascadeBlockDescendants([]string{held.DeferID})
+		m.resolveCascadeBlocked(m.markCascadeBlocked([]string{held.DeferID}))
 	}
-	held.Resolve(res)
+	if held.ResolveWithReleaseRefusal != nil {
+		var descendants []string
+		held.ResolveWithReleaseRefusal(res, func(reason string) Resolution {
+			if res.FinalDecision == config.ActionAllow {
+				descendants = m.markCascadeBlocked([]string{held.DeferID})
+				res = m.blockLateRelease(held, res, reason)
+			}
+			return res
+		})
+		m.resolveCascadeBlocked(descendants)
+	} else {
+		held.Resolve(res)
+	}
 	return res.FinalDecision, nil
+}
+
+func resolutionFor(held *HeldAction, finalDecision, source string) Resolution {
+	return Resolution{
+		DeferID:            held.DeferID,
+		ParentActionID:     held.ActionID,
+		ShardIndex:         held.ShardIndex,
+		ShardSelected:      held.ShardSelected,
+		FinalDecision:      finalDecision,
+		ResolutionSource:   source,
+		DecidingPolicyHash: held.decidingPolicyHash,
+		Authority:          held.Authority,
+		ParentDeferID:      held.ParentDeferID,
+		CascadeDepth:       held.CascadeDepth,
+		Linkage:            held.Linkage,
+		Policy:             held.Policy,
+		Target:             held.Target,
+		Method:             held.Method,
+		Reason:             held.Reason,
+	}
 }
 
 // journalRelease records an allow in three durable steps so that no point in
@@ -520,37 +617,47 @@ func (m *Manager) resolveApplied(deferID, finalDecision, source string) (string,
 // failing therefore surfaces at the next start, when recovery cannot write its
 // receipts, instead of as a hold closed with missing or contradicting evidence.
 func (m *Manager) journalRelease(held *HeldAction, res Resolution) Resolution {
-	closeAllow := func(reason string) {
-		res.FinalDecision = config.ActionBlock
-		res.ResolutionSource = SourceCancel
-		res.Reason = reason
-		// Resolve writes the final receipt, but only after the journal. Write
-		// it here first so the terminal entry never precedes its receipt;
-		// Resolve then reuses it.
-		if held.AfterJournal != nil {
-			if err := held.AfterJournal(res); err != nil {
-				m.warnf("pipelock: warning event=deferred_resolution_receipt_failed audit_gap=true source=%s defer_id=%s: %v\n",
-					res.ResolutionSource, held.DeferID, err)
-				return
-			}
-		}
-		if err := m.appendJournal(journalEntryFromHeld(*held, StateResolvedBlock, res.ResolutionSource)); err != nil {
-			m.warnf("pipelock: warning event=deferred_journal_write_failed audit_gap=true source=%s defer_id=%s: %v\n",
-				res.ResolutionSource, held.DeferID, err)
-		}
-	}
 	if err := m.appendJournal(releasePendingEntry(*held, res.ResolutionSource)); err != nil {
-		closeAllow(res.Reason)
-		return res
+		return m.blockRelease(held, res, res.Reason)
 	}
 	if held.AfterJournal != nil {
 		if err := held.AfterJournal(res); err != nil {
-			closeAllow(ReasonReceiptNotWritten)
-			return res
+			return m.blockRelease(held, res, ReasonReceiptNotWritten)
 		}
 	}
 	if err := m.appendJournal(journalEntryFromHeld(*held, StateResolvedAllow, res.ResolutionSource)); err != nil {
-		closeAllow(ReasonReleaseNotJournaled)
+		return m.blockLateRelease(held, res, ReasonReleaseNotJournaled)
+	}
+	return res
+}
+
+// blockLateRelease reopens a committed allow for recovery before attempting the
+// corrective receipt. The payload is never replayed.
+func (m *Manager) blockLateRelease(held *HeldAction, res Resolution, reason string) Resolution {
+	pending := journalEntryFromHeld(*held, StateAdmissionRejected, SourceCancel)
+	pending.RefusalPending = true
+	if err := m.appendJournal(pending); err != nil {
+		m.warnf("pipelock: warning event=deferred_journal_write_failed audit_gap=true source=%s defer_id=%s: %v\n",
+			SourceCancel, held.DeferID, err)
+	}
+	return m.blockRelease(held, res, reason)
+}
+
+func (m *Manager) blockRelease(held *HeldAction, res Resolution, reason string) Resolution {
+	res.FinalDecision = config.ActionBlock
+	res.ResolutionSource = SourceCancel
+	res.Reason = reason
+	// Persist the corrective receipt before the terminal journal entry.
+	if held.AfterJournal != nil {
+		if err := held.AfterJournal(res); err != nil {
+			m.warnf("pipelock: warning event=deferred_resolution_receipt_failed audit_gap=true source=%s defer_id=%s: %v\n",
+				res.ResolutionSource, held.DeferID, err)
+			return res
+		}
+	}
+	if err := m.appendJournal(journalEntryFromHeld(*held, StateResolvedBlock, res.ResolutionSource)); err != nil {
+		m.warnf("pipelock: warning event=deferred_journal_write_failed audit_gap=true source=%s defer_id=%s: %v\n",
+			res.ResolutionSource, held.DeferID, err)
 	}
 	return res
 }
@@ -561,13 +668,28 @@ func (m *Manager) ResolveAll(finalDecision, source string) {
 		return
 	}
 	m.mu.Lock()
-	ids := make([]string, 0, len(m.holds))
-	for id := range m.holds {
-		ids = append(ids, id)
+	holds := make([]*HeldAction, 0, len(m.holds))
+	markedAdmitting := false
+	for _, held := range m.holds {
+		if held.state == stateAdmitting && finalDecision != config.ActionAllow {
+			if held.admissionBlock == "" {
+				held.admissionBlock = source
+			}
+			if held.lineage != nil {
+				m.markLineageBlockedLocked(held.lineage)
+				markedAdmitting = true
+			}
+		}
+		if held.state == StateHeld {
+			holds = append(holds, held)
+		}
+	}
+	if markedAdmitting {
+		m.notifyHoldChangeLocked()
 	}
 	m.mu.Unlock()
-	for _, id := range ids {
-		_ = m.Resolve(id, finalDecision, source)
+	for _, held := range holds {
+		m.resolveHeld(held, finalDecision, source)
 	}
 }
 
@@ -578,12 +700,10 @@ func (m *Manager) RecordRestartRecovery(held HeldAction) error {
 	return m.appendJournal(journalEntryFromHeld(held, StateResolvedBlock, SourceRestartRecovery))
 }
 
-func RecordRestartRecoveryJournal(path string, held HeldAction) error {
-	if path == "" {
-		return nil
-	}
-	m := &Manager{cfg: Config{JournalPath: path}}
-	return m.appendJournal(journalEntryFromHeld(held, StateResolvedBlock, SourceRestartRecovery))
+// RecordRestartRecoveryJournal closes a call through the locked append handle.
+func RecordRestartRecoveryJournal(file *os.File, held HeldAction) error {
+	m := &Manager{cfg: Config{JournalPath: file.Name()}, journalFile: file}
+	return m.RecordRestartRecovery(held)
 }
 
 func (m *Manager) Snapshot() []HeldAction {
@@ -594,11 +714,9 @@ func (m *Manager) Snapshot() []HeldAction {
 	defer m.mu.Unlock()
 	out := make([]HeldAction, 0, len(m.holds))
 	for _, held := range m.holds {
-		cp := *held
-		cp.timer = nil
-		cp.Resolve = nil
-		cp.Payload = append([]byte(nil), held.Payload...)
-		out = append(out, cp)
+		if held.state == StateHeld {
+			out = append(out, heldSnapshot(held))
+		}
 	}
 	return out
 }
@@ -610,11 +728,17 @@ func (m *Manager) HeldCount() int {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return len(m.holds)
+	count := 0
+	for _, held := range m.holds {
+		if held.state == StateHeld {
+			count++
+		}
+	}
+	return count
 }
 
 func (m *Manager) Held(deferID string) (HeldAction, bool) {
-	held, err := m.snapshotOne(deferID)
+	held, _, err := m.snapshotOne(deferID)
 	if err != nil {
 		return HeldAction{}, false
 	}
@@ -625,10 +749,15 @@ func (m *Manager) ResolveToolInventory(sessionID, finalDecision string) {
 	if m == nil {
 		return
 	}
-	for _, held := range m.Snapshot() {
-		if held.Authority.SessionID == sessionID && held.RulePolicy.AllowOn.ToolInventoryBaseline {
-			_ = m.Resolve(held.DeferID, finalDecision, SourceToolInventory)
+	for _, held := range m.sweepSnapshot() {
+		if held.Authority.SessionID != sessionID {
+			continue
 		}
+		decision := finalDecision
+		if !held.RulePolicy.AllowOn.ToolInventoryBaseline {
+			decision = config.ActionDefer
+		}
+		m.resolveHeld(held, decision, SourceToolInventory)
 	}
 }
 
@@ -651,17 +780,22 @@ func (m *Manager) ResolveApproval(deferID, finalDecision string) error {
 //
 // The returned error mirrors Resolve: ErrNotFound when the hold is unknown or
 // was already resolved (by timeout, cascade, or another resolver) between the
-// snapshot and the resolve. On any non-nil error nothing was resolved and the
-// returned decision is empty.
+// snapshot and the resolve. On a confirmation error the call is withheld
+// and the returned decision is empty because receipt settlement is unresolved.
 func (m *Manager) ResolveApprovalResult(deferID, finalDecision, source string) (string, error) {
-	held, err := m.snapshotOne(deferID)
+	return m.ResolveApprovalResultContext(context.Background(), deferID, finalDecision, source)
+}
+
+// ResolveApprovalResultContext lets a parked approval withdraw without settling the hold.
+func (m *Manager) ResolveApprovalResultContext(ctx context.Context, deferID, finalDecision, source string) (string, error) {
+	held, expected, err := m.snapshotOne(deferID)
 	if err != nil {
 		return "", err
 	}
 	decision := approvalDecision(held.RulePolicy, finalDecision)
 	// Report what was applied, not what was asked: a kill switch that activated
 	// before release, or a release gate that refused, closes an approved hold.
-	return m.resolveApplied(deferID, decision, source)
+	return m.resolveAppliedContext(ctx, deferID, decision, source, holdResolveRequest{expected: expected, mode: resolveWait})
 }
 
 // approvalDecision maps an approval input onto the terminal decision, enforcing
@@ -686,49 +820,93 @@ func approvalDecision(rp config.DeferResolutionPolicy, finalDecision string) str
 
 type ReloadEvaluator func(HeldAction) (string, error)
 
-// ResolvePolicyReload re-evaluates held actions against a caller-supplied fresh
+// ReloadDecision pairs a fresh policy verdict with its deciding revision.
+// An empty PolicyHash means the evaluator could not retain that digest.
+type ReloadDecision struct {
+	Decision   string
+	PolicyHash string
+}
+
+// ResolvePolicyReload re-evaluates held actions without policy attribution.
+func (m *Manager) ResolvePolicyReload(evaluate ReloadEvaluator) {
+	if evaluate == nil {
+		return
+	}
+	m.ResolvePolicyReloadWithDecision(func(held HeldAction) (ReloadDecision, error) {
+		decision, err := evaluate(held)
+		return ReloadDecision{Decision: decision}, err
+	})
+}
+
+// ResolvePolicyReloadWithDecision re-evaluates held actions against a fresh
 // policy view. Only affirmative policy_permits may allow; block/error resolves
 // closed; defer remains held until another resolver or the hard deadline.
-func (m *Manager) ResolvePolicyReload(evaluate ReloadEvaluator) {
+func (m *Manager) ResolvePolicyReloadWithDecision(evaluate func(HeldAction) (ReloadDecision, error)) {
 	if m == nil || evaluate == nil {
 		return
 	}
-	for _, held := range m.Snapshot() {
-		decision, err := evaluate(held)
-		if err != nil {
-			_ = m.Resolve(held.DeferID, config.ActionBlock, SourcePolicyReload)
+	for _, held := range m.sweepSnapshot() {
+		snapshot, current, err := m.snapshotOne(held.DeferID)
+		if err != nil || current != held {
 			continue
 		}
-		switch decision {
-		case config.ActionAllow:
-			if held.RulePolicy.AllowOn.PolicyPermits {
-				_ = m.Resolve(held.DeferID, config.ActionAllow, SourcePolicyReload)
+		result, err := evaluate(snapshot)
+		switch {
+		case err != nil:
+			result.Decision = config.ActionBlock
+		case result.Decision == config.ActionAllow:
+			if !snapshot.RulePolicy.AllowOn.PolicyPermits {
+				result.Decision = config.ActionDefer
 			}
-		case config.ActionBlock:
-			_ = m.Resolve(held.DeferID, config.ActionBlock, SourcePolicyReload)
-		case config.ActionDefer:
-			continue
-		default:
-			_ = m.Resolve(held.DeferID, config.ActionBlock, SourcePolicyReload)
+		case result.Decision != config.ActionDefer:
+			result.Decision = config.ActionBlock
 		}
+		_, _ = m.resolveAppliedContext(context.Background(), held.DeferID, result.Decision, SourcePolicyReload,
+			holdResolveRequest{expected: held, policyHash: result.PolicyHash})
 	}
 }
 
-func (m *Manager) snapshotOne(deferID string) (HeldAction, error) {
+func (m *Manager) snapshotOne(deferID string) (HeldAction, *HeldAction, error) {
 	if m == nil {
-		return HeldAction{}, ErrDisabled
+		return HeldAction{}, nil, ErrDisabled
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	held := m.holds[deferID]
 	if held == nil || held.state != StateHeld {
-		return HeldAction{}, ErrNotFound
+		return HeldAction{}, nil, ErrNotFound
 	}
+	return heldSnapshot(held), held, nil
+}
+
+func heldSnapshot(held *HeldAction) HeldAction {
 	cp := *held
 	cp.timer = nil
 	cp.Resolve = nil
+	cp.ResolveWithReleaseRefusal = nil
+	cp.Receipt = nil
+	cp.ResolveReceipt = nil
+	cp.lineage = nil
 	cp.Payload = append([]byte(nil), held.Payload...)
-	return cp, nil
+	return cp
+}
+
+func (m *Manager) sweepSnapshot() []*HeldAction {
+	m.mu.Lock()
+	holds := make([]*HeldAction, 0, len(m.holds))
+	for _, held := range m.holds {
+		if held.state == StateHeld {
+			holds = append(holds, held)
+		}
+	}
+	m.mu.Unlock()
+	slices.SortFunc(holds, func(a, b *HeldAction) int {
+		if a.CascadeDepth != b.CascadeDepth {
+			return a.CascadeDepth - b.CascadeDepth
+		}
+		return strings.Compare(a.DeferID, b.DeferID)
+	})
+	return holds
 }
 
 func (m *Manager) removeSessionHoldLocked(sessionID, deferID string) {
@@ -746,27 +924,35 @@ func (m *Manager) removeSessionHoldLocked(sessionID, deferID string) {
 	m.sessionHolds[sessionID] = ids
 }
 
-func (m *Manager) cascadeBlockDescendants(parentIDs []string) {
-	frontier := append([]string(nil), parentIDs...)
+// markCascadeBlocked denies every still-held descendant before any of
+// their callbacks run. A concurrent resolver sees the same forced block.
+func (m *Manager) markCascadeBlocked(frontier []string) []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var descendants []string
 	for len(frontier) > 0 {
-		m.mu.Lock()
-		children := make([]string, 0)
+		var children []string
 		for id, held := range m.holds {
-			for _, parentID := range frontier {
-				if held.ParentDeferID == parentID {
+			for _, parent := range frontier {
+				if held.ParentDeferID == parent {
+					held.cascadeBlocked = true
 					children = append(children, id)
 					break
 				}
 			}
 		}
-		m.mu.Unlock()
-		if len(children) == 0 {
-			return
-		}
-		for _, id := range children {
+		descendants = append(descendants, children...)
+		frontier = children
+	}
+	return descendants
+}
+
+func (m *Manager) resolveCascadeBlocked(descendants []string) {
+	for len(descendants) != 0 {
+		for _, id := range descendants {
 			_ = m.Resolve(id, config.ActionBlock, SourceCascade)
 		}
-		frontier = children
+		descendants = m.markCascadeBlocked(descendants)
 	}
 }
 
@@ -792,7 +978,10 @@ type journalEntry struct {
 	// of its own so that a binary that predates it, whose journal reader
 	// rejects unknown states, still reads the hold as pending and recovers it
 	// to block. Only deferred_held entries may carry it.
-	ReleasePending bool                         `json:"release_pending,omitempty"`
+	ReleasePending bool `json:"release_pending,omitempty"`
+	// RefusalPending uses the audit marker state so older readers can
+	// still read the journal without resuming a committed release.
+	RefusalPending bool                         `json:"refusal_pending,omitempty"`
 	Source         string                       `json:"source,omitempty"`
 	Target         string                       `json:"target,omitempty"`
 	Surface        string                       `json:"surface,omitempty"`
@@ -841,6 +1030,23 @@ func releasePendingEntry(held HeldAction, source string) journalEntry {
 	return entry
 }
 
+// UseLockedJournal binds the manager to the caller's locked append handle
+// before it starts accepting holds. A second open can conflict with the
+// owner's own lock on filesystems with mandatory locking.
+func (m *Manager) UseLockedJournal(file *os.File) {
+	m.journalMu.Lock()
+	defer m.journalMu.Unlock()
+	m.journalFile = file
+}
+
+// CloseJournal waits for any in-flight append and prevents late callbacks
+// from modifying the journal after the proxy gives up its directory lock.
+func (m *Manager) CloseJournal() {
+	m.journalMu.Lock()
+	defer m.journalMu.Unlock()
+	m.journalClosed = true
+}
+
 // appendJournal writes one entry and returns only after it is on stable
 // storage. Recovery trusts the journal's ordering against the receipt chain,
 // whose own writes for these resolutions are fsync-confirmed, so an entry
@@ -851,23 +1057,40 @@ func (m *Manager) appendJournal(entry journalEntry) error {
 	}
 	m.journalMu.Lock()
 	defer m.journalMu.Unlock()
+	if m.journalClosed {
+		return fmt.Errorf("deferred action journal: %w", os.ErrClosed)
+	}
 
 	write := func() error {
 		path := filepath.Clean(m.cfg.JournalPath)
 		dir := filepath.Dir(path)
-		if err := os.MkdirAll(dir, 0o750); err != nil {
-			return err
+		f := m.journalFile
+		if f == nil {
+			if err := os.MkdirAll(dir, 0o750); err != nil {
+				return err
+			}
+			var err error
+			f, err = os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+			if err != nil {
+				return err
+			}
+			defer func() { _ = f.Close() }()
 		}
-		f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
-		if err != nil {
-			return err
-		}
-		defer func() { _ = f.Close() }()
 		data, err := json.Marshal(entry)
 		if err != nil {
 			return err
 		}
-		if _, err := f.Write(append(data, '\n')); err != nil {
+		data = append(data, '\n')
+		if m.journalFile != nil {
+			unterminated, err := lacksFinalNewline(f)
+			if err != nil {
+				return err
+			}
+			if unterminated {
+				data = append([]byte(lateDelimiter), data...)
+			}
+		}
+		if err := m.writeJournalRow(f, data); err != nil {
 			return err
 		}
 		if err := m.syncFile(f); err != nil {
@@ -885,6 +1108,43 @@ func (m *Manager) appendJournal(entry journalEntry) error {
 		return m.cfg.JournalWriteGuard(write)
 	}
 	return write()
+}
+
+// A partial row must remain at the end of the journal for recovery. Never
+// append a retry or a later hold after the fragment. On a locked journal a
+// short write can also end just before a row's newline or within the late
+// delimiter. Neither leaves partial JSON, so a corrective block can still be
+// recorded. The caller holds journalMu.
+func (m *Manager) writeJournalRow(w io.Writer, data []byte) error {
+	n, err := w.Write(data)
+	if n != len(data) {
+		atBoundary := m.journalFile != nil && (n == len(data)-1 || (n <= len(lateDelimiter) && bytes.HasPrefix(data, []byte(lateDelimiter))))
+		if n > 0 && !atBoundary {
+			m.journalClosed = true
+		}
+		if err == nil {
+			err = io.ErrShortWrite
+		}
+	}
+	return err
+}
+
+// lacksFinalNewline reports whether an interrupted write left the last row
+// without its newline. Replay accepts that row, but appending straight after it
+// would join two rows and make every later start refuse the journal.
+func lacksFinalNewline(f *os.File) (bool, error) {
+	info, err := f.Stat()
+	if err != nil {
+		return false, fmt.Errorf("stat defer journal: %w", err)
+	}
+	if info.Size() == 0 {
+		return false, nil
+	}
+	var last [1]byte
+	if _, err := f.ReadAt(last[:], info.Size()-1); err != nil {
+		return false, fmt.Errorf("read end of defer journal: %w", err)
+	}
+	return last[0] != '\n', nil
 }
 
 // syncDir makes the journal's directory entry durable.
@@ -917,47 +1177,34 @@ func PendingJournal(path string) ([]HeldAction, error) {
 		return nil, err
 	}
 	defer func() { _ = f.Close() }()
-	pending := map[string]journalEntry{}
-	terminal := map[string]struct{}{}
+	return ReadPendingJournal(f)
+}
+
+// ReadPendingJournal reads the provided journal without reopening its path.
+func ReadPendingJournal(f io.Reader) ([]HeldAction, error) {
+	replay := newJournalReplay()
 	scanner := bufio.NewScanner(f)
 	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	var line []byte
+	scanner.Split(func(data []byte, atEOF bool) (int, []byte, error) {
+		advance, token, err := bufio.ScanLines(data, atEOF)
+		line = data[:advance]
+		return advance, token, err
+	})
 	for scanner.Scan() {
 		var entry journalEntry
 		if err := json.Unmarshal(scanner.Bytes(), &entry); err != nil {
 			return nil, fmt.Errorf("parse defer journal: %w", err)
 		}
-		if entry.ReleasePending && entry.State != StateHeld {
-			return nil, fmt.Errorf("defer journal integrity: release_pending on state %q for defer_id %q", entry.State, entry.DeferID)
-		}
-		switch entry.State {
-		case StateHeld:
-			if _, seen := terminal[entry.DeferID]; seen {
-				return nil, fmt.Errorf("defer journal integrity: held entry after terminal state for defer_id %q", entry.DeferID)
-			}
-			if _, seen := pending[entry.DeferID]; entry.ReleasePending && !seen {
-				return nil, fmt.Errorf("defer journal integrity: release_pending without a prior hold for defer_id %q", entry.DeferID)
-			}
-			// A release-pending entry stays pending: its allow never reached
-			// the journal as final, so the call was not sent and recovery
-			// closes it to block.
-			pending[entry.DeferID] = entry
-		case StateResolvedAllow, StateResolvedBlock, StateResolvedStepUp:
-			delete(pending, entry.DeferID)
-			terminal[entry.DeferID] = struct{}{}
-		case StateAdmissionRejected:
-			// Audit-only marker for an action that was never held. It must not
-			// touch hold lifecycle: for a duplicate defer_id it shares a live
-			// hold's id, so resolving/terminalizing it here would drop that
-			// live hold from recovery.
-		default:
-			return nil, fmt.Errorf("defer journal integrity: unknown state %q for defer_id %q", entry.State, entry.DeferID)
+		if err := replay.apply(entry, line); err != nil {
+			return nil, err
 		}
 	}
 	if err := scanner.Err(); err != nil {
 		return nil, fmt.Errorf("scan defer journal: %w", err)
 	}
-	out := make([]HeldAction, 0, len(pending))
-	for _, entry := range pending {
+	out := make([]HeldAction, 0, len(replay.pending))
+	for _, entry := range replay.pending {
 		out = append(out, HeldAction{
 			DeferID:       entry.DeferID,
 			ActionID:      entry.ActionID,

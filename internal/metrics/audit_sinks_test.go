@@ -6,11 +6,13 @@ package metrics
 import (
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/emit"
+	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
 
 func TestAuditSinkDeliveryFailureIsExposedByPrometheus(t *testing.T) {
@@ -30,12 +32,12 @@ func TestAuditSinkDeliveryFailureIsExposedByPrometheus(t *testing.T) {
 	emitter.EmitWithSeverity(t.Context(), emit.SeverityWarn, emit.EventBlocked, nil)
 	select {
 	case <-requestSeen:
-	case <-time.After(2 * time.Second):
+	case <-time.After(testwait.Deadline(2 * time.Second)):
 		t.Fatal("timed out waiting for simulated sink failure")
 	}
 	ticker := time.NewTicker(time.Millisecond)
 	defer ticker.Stop()
-	deadline := time.After(2 * time.Second)
+	deadline := time.After(testwait.Deadline(2 * time.Second))
 	for sink.Stats().Failed == 0 {
 		select {
 		case <-ticker.C:
@@ -73,20 +75,7 @@ func TestAuditSinkMetricsUseOnlyBoundedSinkLabel(t *testing.T) {
 			{Sink: emit.SinkOTLP, QueueCap: 256},
 		}
 	})
-	families, err := m.Registry().Gather()
-	if err != nil {
-		t.Fatalf("Gather: %v", err)
-	}
-	for _, family := range families {
-		if !strings.HasPrefix(family.GetName(), "pipelock_audit_sink_") {
-			continue
-		}
-		for _, metric := range family.GetMetric() {
-			if len(metric.GetLabel()) != 1 || metric.GetLabel()[0].GetName() != "sink" {
-				t.Fatalf("%s labels = %+v, want only bounded sink label", family.GetName(), metric.GetLabel())
-			}
-		}
-	}
+	checkAuditSinkLabels(t, m, emit.SinkWebhook, emit.SinkSyslog, emit.SinkOTLP)
 }
 
 func TestAuditSinkMetricsRejectUnknownSinkLabelValues(t *testing.T) {
@@ -97,21 +86,50 @@ func TestAuditSinkMetricsRejectUnknownSinkLabelValues(t *testing.T) {
 			{Sink: "attacker-" + strings.Repeat("x", 4096), Delivered: 1},
 		}
 	})
+	checkAuditSinkLabels(t, m, emit.SinkWebhook)
+}
+
+func checkAuditSinkLabels(t *testing.T, m *Metrics, want ...string) {
+	t.Helper()
+	slices.Sort(want)
+	missing := map[string]bool{
+		"pipelock_audit_sink_delivered_total":    true,
+		"pipelock_audit_sink_failed_total":       true,
+		"pipelock_audit_sink_dropped_total":      true,
+		"pipelock_audit_sink_abandoned_total":    true,
+		"pipelock_audit_sink_queue_depth":        true,
+		"pipelock_audit_sink_queue_capacity":     true,
+		"pipelock_audit_sink_degraded":           true,
+		"pipelock_audit_sink_last_error_present": true,
+	}
 	families, err := m.Registry().Gather()
 	if err != nil {
 		t.Fatalf("Gather: %v", err)
 	}
 	for _, family := range families {
-		if !strings.HasPrefix(family.GetName(), "pipelock_audit_sink_") {
+		name := family.GetName()
+		if !strings.HasPrefix(name, "pipelock_audit_sink_") {
 			continue
 		}
-		for _, metric := range family.GetMetric() {
-			for _, label := range metric.GetLabel() {
-				if label.GetName() == "sink" && label.GetValue() != emit.SinkWebhook {
-					t.Fatalf("%s accepted unbounded sink label value of %d bytes", family.GetName(), len(label.GetValue()))
-				}
-			}
+		if !missing[name] {
+			t.Errorf("unexpected audit sink family %q", name)
 		}
+		delete(missing, name)
+		got := make([]string, 0, len(family.GetMetric()))
+		for _, metric := range family.GetMetric() {
+			labels := metric.GetLabel()
+			if len(labels) != 1 || labels[0].GetName() != "sink" {
+				t.Fatalf("%s: want only the sink label", name)
+			}
+			got = append(got, labels[0].GetValue())
+		}
+		slices.Sort(got)
+		if !slices.Equal(got, want) {
+			t.Errorf("%s sinks = %.64q, want %q", name, got, want)
+		}
+	}
+	for name := range missing {
+		t.Errorf("missing audit sink family %s", name)
 	}
 }
 

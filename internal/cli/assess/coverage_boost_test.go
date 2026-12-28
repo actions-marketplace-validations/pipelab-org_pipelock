@@ -4,6 +4,7 @@
 package assess
 
 import (
+	"bytes"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -11,6 +12,8 @@ import (
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/cli/audit"
+	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/discover"
 	"github.com/luckyPipewrench/pipelock/internal/report/attestation"
 	"github.com/luckyPipewrench/pipelock/internal/report/compliance"
@@ -480,6 +483,12 @@ func TestProjectToSummary_DetectionPct(t *testing.T) {
 	if summary.DetectionPct != 88 {
 		t.Errorf("DetectionPct = %d, want 88", summary.DetectionPct)
 	}
+
+	// A partial run has no percentage to show, which isn't the same as 0%.
+	a.Sources.Simulate = nil
+	if summary := projectToSummary(a); summary.DetectionNote != "Attack simulation not run" {
+		t.Errorf("DetectionNote = %q without a simulation", summary.DetectionNote)
+	}
 }
 
 func TestProjectToSummary_ServerCounts(t *testing.T) {
@@ -735,5 +744,60 @@ func TestWriteAttestationJSON_RoundTrip(t *testing.T) {
 	}
 	if len(data) == 0 {
 		t.Error("empty output")
+	}
+}
+
+// The finalized assessment is rebuilt from recorded scenarios. It must say when
+// the wording scenarios never ran, or full coverage of the rest reads as all.
+func TestAssessmentDisclosesOmittedWordingScenarios(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		cfg  *config.Config
+		off  bool
+	}{
+		{"default", config.Defaults(), true},
+		{"opted in", configtest.Defaults(), false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			runDir := t.TempDir()
+			evidence := filepath.Join(runDir, "evidence")
+			if err := os.MkdirAll(evidence, 0o750); err != nil {
+				t.Fatal(err)
+			}
+			if err := runPrimitiveSimulate(tt.cfg, evidence, configLabelDefaults); err != nil {
+				t.Fatal(err)
+			}
+			sources, err := readEvidenceSources(runDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			const want = "No Prompt Injection or Tool Poisoning scenarios in the recorded results"
+			detail := scoreDetectionCoverage(sources.Simulate).Detail
+			assessment := synthesizeAssessment(AssessManifest{}, sources)
+			var full bytes.Buffer
+			if err := renderAssessmentHTML(&full, &assessment); err != nil {
+				t.Fatal(err)
+			}
+			// The free summary drops section details but keeps the percentage.
+			free := projectToSummary(assessment)
+			raw, err := json.Marshal(free)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var page bytes.Buffer
+			if err := renderSummaryHTML(&page, &free); err != nil {
+				t.Fatal(err)
+			}
+			for name, output := range map[string]string{
+				"scored detail": detail,
+				"full HTML":     full.String(),
+				"free JSON":     string(raw),
+				"free HTML":     page.String(),
+			} {
+				if got := strings.Contains(output, want); got != tt.off {
+					t.Errorf("%s omission disclosure = %t, want %t", name, got, tt.off)
+				}
+			}
+		})
 	}
 }

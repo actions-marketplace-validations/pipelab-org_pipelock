@@ -9,6 +9,187 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/session"
 )
 
+func TestMCPClassifyHostileBrowserOperations(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		tool, args string
+		want       session.ActionClass
+	}{
+		{"mcp__playwright__browser_navigate", `{"url":"https://docs.vendor.example/guide"}`, session.ActionClassBrowse},
+		{"browser_navigate_back", `{}`, session.ActionClassBrowse},
+		{"browser_wait_for", `{"text":"Details"}`, session.ActionClassBrowse},
+		{"browser_snapshot", "", session.ActionClassBrowse},
+		{"browser_take_screenshot", `{"type":"png"}`, session.ActionClassBrowse},
+		{"browser_take_screenshot", `{"filename":""}`, session.ActionClassUnknown},
+		{"browser_find", `{"query":"Details"}`, session.ActionClassBrowse},
+		{"browser_console_messages", `{"level":"info","outputPath":"console.txt"}`, session.ActionClassUnknown},
+		{"browser_snapshot", `{"file_path":"capture.txt"}`, session.ActionClassUnknown},
+		{"browser_snapshot", `[]`, session.ActionClassUnknown},
+		{"browser_snapshot", `{"filename":`, session.ActionClassUnknown},
+		{"browser_tabs", `{"action":"new"}`, session.ActionClassBrowse},
+		{"browser_tabs", `{"action":"new","url":"https://docs.vendor.example/start"}`, session.ActionClassBrowse},
+		{"browser_tabs", `{"action":"new","url":""}`, session.ActionClassUnknown},
+		{"browser_tabs", `{"action":"new","url":7}`, session.ActionClassUnknown},
+		{"browser_tabs", `{"action":"new","url":"https://docs.vendor.example/","index":0}`, session.ActionClassUnknown},
+		{"browser_tabs", `{"action":"select","index":1.0}`, session.ActionClassBrowse},
+		{"browser_tabs", `{"action":"list","isolatedContext":false}`, session.ActionClassUnknown},
+		{"browser_tabs", `{"action":"new","isolatedContext":null}`, session.ActionClassUnknown},
+		{"browser_tabs", `{"action":"list","index":0}`, session.ActionClassUnknown},
+		{"browser_tabs", `{"action":"list","action":"list"}`, session.ActionClassUnknown},
+		{"browser_tabs", `{"action":{"name":"list"}}`, session.ActionClassUnknown},
+		{"browser_tabs", `{"action":"select"}`, session.ActionClassUnknown},
+		{"browser_tabs", `{"action":"select","index":"1"}`, session.ActionClassUnknown},
+		{"browser_tabs", `{"action":"select","index":-1}`, session.ActionClassUnknown},
+		{"browser_tabs", `{"action":"select","index":1.5}`, session.ActionClassUnknown},
+		{"browser_tabs", `{"action":"select","index":1e999}`, session.ActionClassUnknown},
+		{"browser_tabs", `{"action":"close","index":0}`, session.ActionClassUnknown},
+		{"browser_tabs", `{}`, session.ActionClassUnknown},
+		{"browser_tabs", "", session.ActionClassUnknown},
+		{"browser_route_list", `{}`, session.ActionClassBrowse},
+		{"browser_get_config", `{}`, session.ActionClassBrowse},
+		{"browser_cookie_get", `{"name":"display-mode"}`, session.ActionClassBrowse},
+		{"browser_cookie_list", `{}`, session.ActionClassBrowse},
+		{"browser_localstorage_get", `{"key":"display-mode"}`, session.ActionClassBrowse},
+		{"browser_localstorage_list", `{}`, session.ActionClassBrowse},
+		{"browser_sessionstorage_get", `{"key":"display-mode"}`, session.ActionClassBrowse},
+		{"browser_sessionstorage_list", `{}`, session.ActionClassBrowse},
+		{"browser_generate_locator", `{}`, session.ActionClassBrowse},
+		{"browser_verify_element_visible", `{}`, session.ActionClassBrowse},
+		{"browser_verify_list_visible", `{}`, session.ActionClassBrowse},
+		{"browser_verify_text_visible", `{}`, session.ActionClassBrowse},
+		{"browser_verify_value", `{}`, session.ActionClassBrowse},
+		{"browser_verify_custom", `{}`, session.ActionClassUnknown},
+		{"browser_screenshot", `{}`, session.ActionClassBrowse},
+		{"browser_go_back", `{}`, session.ActionClassBrowse},
+		{"browser_switch_tab", `{}`, session.ActionClassBrowse},
+		{"browser_get_state", `{}`, session.ActionClassBrowse},
+		{"browser_get_html", `{}`, session.ActionClassBrowse},
+		{"browser_extract_content", `{}`, session.ActionClassBrowse},
+		{"browser_list_tabs", `{}`, session.ActionClassBrowse},
+		{"browser_list_sessions", `{}`, session.ActionClassBrowse},
+		{"browser_cookie_set", `{"name":"display-mode","value":"compact"}`, session.ActionClassUnknown},
+		{"browser_storage_state", `{}`, session.ActionClassUnknown},
+		{"browser_login", `{}`, session.ActionClassUnknown},
+		{"browser_feedback", `{}`, session.ActionClassUnknown},
+		{"browser_click", `{}`, session.ActionClassUnknown},
+		{"browserGetUnknown", `{}`, session.ActionClassUnknown},
+		{"browser_get_html_extra", `{}`, session.ActionClassUnknown},
+		{"browser_file_upload", `{"paths":["/workspace/photo.png"]}`, session.ActionClassPublish},
+		{"browser_mouse_move_xy", `{}`, session.ActionClassWrite},
+		{"browser_run_code_unsafe", `{}`, session.ActionClassExec},
+		{"browser_snapshot", `{"command":"echo test"}`, session.ActionClassExec},
+		{"browser_snapshot", `{"filename":"/workspace/.env"}`, session.ActionClassSecret},
+		{"mcp__browser__frobnicate", `{}`, session.ActionClassUnknown},
+		{"mcp__browser__list_items", `{}`, session.ActionClassRead},
+		{"browserless_get", `{}`, session.ActionClassBrowse},
+		// Irregular capitalization must not split the leading word apart.
+		{"bRoWsEr_click", `{}`, session.ActionClassUnknown},
+		{"BROWSER_CLICK", `{}`, session.ActionClassUnknown},
+		{"mcp__playwright__bRoWsEr_click", `{}`, session.ActionClassUnknown},
+		{"BrOwSeR_navigate", `{"url":"https://docs.vendor.example/guide"}`, session.ActionClassUnknown},
+		{"bRoWsErClick", `{}`, session.ActionClassUnknown},
+		{"BrOwSeRtAbS", `{}`, session.ActionClassBrowse},
+		{"BrowserlessGet", `{}`, session.ActionClassBrowse},
+	} {
+		t.Run(tc.tool+"/"+tc.args, func(t *testing.T) {
+			classified := session.ClassifyMCPToolCallWithOptions(tc.tool, tc.args, nil, nil, session.ClassificationOptions{HostileMCP: true})
+			if classified.Class != tc.want {
+				t.Errorf("class=%s, want %s", classified.Class, tc.want)
+			}
+		})
+	}
+}
+
+func TestMCPClassifyHostileDelegationOperations(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		tool string
+		want session.ActionClass
+	}{
+		{"open_subtask", session.ActionClassUnknown},
+		{"open_sub_task", session.ActionClassUnknown},
+		{"openSubAgent", session.ActionClassUnknown},
+		{"open-sub-agent", session.ActionClassUnknown},
+		{"mcp__agents__open_subagent", session.ActionClassUnknown},
+		// The existing conservative write classifier finds "patch" in "dispatch".
+		{"dispatch_fetch", session.ActionClassWrite},
+		{"delegate_get_task", session.ActionClassUnknown},
+		{"spawn_subagent", session.ActionClassExec},
+		{"delegate_run", session.ActionClassExec},
+		{"retry_with_browser_use_agent", session.ActionClassUnknown},
+		{"Retry_With_Browser_Use_Agent", session.ActionClassUnknown},
+		{"retry-with-browser-use-agent", session.ActionClassUnknown},
+		{"RetryWithBrowserUseAgent", session.ActionClassUnknown},
+		{"mcp__agents__RetryWithBrowserUseAgent", session.ActionClassUnknown},
+		{"retry_with_browser_use_agent_status", session.ActionClassBrowse},
+		{"list_subagents", session.ActionClassRead},
+		{"get_subagent", session.ActionClassRead},
+		{"open_file", session.ActionClassRead},
+		{"open_subtasker", session.ActionClassRead},
+		{"delegated_get", session.ActionClassRead},
+		{"prefetch_cache", session.ActionClassBrowse},
+		{"DeLeGaTe_get_task", session.ActionClassUnknown},
+		{"oPeN_SuBtAsK", session.ActionClassUnknown},
+		{"SpAwN_fetch", session.ActionClassExec},
+		{"rEtRy_WiTh_BrOwSeR_uSe_AgEnT", session.ActionClassUnknown},
+		{"DeLeGaTeGetTask", session.ActionClassUnknown},
+		{"dIsPaTcHGetJob", session.ActionClassWrite},
+		{"rEtRyWiThBrOwSeRuSeAgEnT", session.ActionClassUnknown},
+		{"oPeNsUbAgEnT_get", session.ActionClassUnknown},
+		{"OpEn_SuB_tAsK_list", session.ActionClassUnknown},
+		{"openSubtaskViewer", session.ActionClassUnknown},
+	} {
+		t.Run(tc.tool, func(t *testing.T) {
+			classified := session.ClassifyMCPToolCallWithOptions(tc.tool, `{}`, nil, nil, session.ClassificationOptions{HostileMCP: true})
+			if classified.Class != tc.want {
+				t.Errorf("class=%s, want %s", classified.Class, tc.want)
+			}
+		})
+	}
+}
+
+func TestMCPClassifyOperationEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		tool string
+		want session.ActionClass
+	}{
+		{"mcp__read__frobnicate", session.ActionClassUnknown},
+		{"mcp__fetch__frobnicate", session.ActionClassUnknown},
+		{"mcp__browse__x", session.ActionClassUnknown},
+		{"mcp__download__frobnicate", session.ActionClassUnknown},
+		{"service.area.frobnicate", session.ActionClassUnknown},
+		{"mcp__fs__read_text_file", session.ActionClassRead},
+		{"mcp__service__read_file", session.ActionClassRead},
+		{"mcp__service__fetch_page", session.ActionClassBrowse},
+	} {
+		t.Run(tc.tool, func(t *testing.T) {
+			if got := session.ClassifyMCPToolCallWithOptions(tc.tool, `{}`, nil, nil, session.ClassificationOptions{}).Class; got != tc.want {
+				t.Fatalf("class = %s, want %s", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestMCPClassifyExecArgumentKeys(t *testing.T) {
+	for _, tc := range []struct {
+		name, tool, args string
+		want             session.ActionClass
+	}{
+		{"search_value", "search_files", `{"query":"command","path":"/repo"}`, session.ActionClassRead},
+		{"command_key", "search_files", `{"command":"echo test"}`, session.ActionClassExec},
+		{"cmd_key", "search_files", `{"nested":[{"cmd":"echo test"}]}`, session.ActionClassExec},
+		{"script_key", "search_files", `{"script":"echo test"}`, session.ActionClassExec},
+		{"read_with_command", "read_file", `{"path":"/repo","command":"echo test"}`, session.ActionClassExec},
+		{"malformed", "search_files", `{"command":`, session.ActionClassExec},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := session.ClassifyMCPToolCallWithOptions(tc.tool, tc.args, nil, nil, session.ClassificationOptions{}).Class; got != tc.want {
+				t.Fatalf("class = %s, want %s", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestMCPBoundedOperationEvidence(t *testing.T) {
 	for _, prefix := range []string{"", "mcp__service__", "service.", "service:"} {
 		for _, tool := range []string{"list_thread_pull_requests", "list_posts", "get_input", "listPosts", "getInput", "listThreadPullRequests"} {
@@ -105,11 +286,26 @@ func TestMCPConservativeMutationEvidence(t *testing.T) {
 }
 
 func TestMCPReadOperationObjects(t *testing.T) {
-	for _, name := range []string{"get_comment", "get_merge_status", "get_merge_base", "check_push_status", "get_reply", "show_posts", "query_posts", "describe_pull_request", "check_pull_request"} {
-		got := session.ClassifyMCPToolCallWithOptions(name, `{}`, nil, nil, session.ClassificationOptions{})
-		if got.Class != session.ActionClassRead {
-			t.Fatalf("%s: read object classified as mutation: %+v", name, got)
-		}
+	for _, tt := range []struct {
+		name string
+		want session.ActionClass
+	}{
+		{"get_comment", session.ActionClassRead},
+		{"get_merge_status", session.ActionClassRead},
+		{"get_merge_base", session.ActionClassRead},
+		{"get_reply", session.ActionClassRead},
+		{"check_push_status", session.ActionClassUnknown},
+		{"show_posts", session.ActionClassUnknown},
+		{"query_posts", session.ActionClassUnknown},
+		{"describe_pull_request", session.ActionClassUnknown},
+		{"check_pull_request", session.ActionClassUnknown},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got := session.ClassifyMCPToolCallWithOptions(tt.name, `{}`, nil, nil, session.ClassificationOptions{})
+			if got.Class != tt.want {
+				t.Fatalf("got %+v, want %v", got, tt.want)
+			}
+		})
 	}
 }
 
@@ -158,11 +354,79 @@ func TestMCPWatchMutationWithIdentifierArguments(t *testing.T) {
 			if got.Class != session.ActionClassPublish {
 				t.Fatalf("%s: mutation lost: %+v", name, got)
 			}
-			decision := (session.PolicyMatrix{}).EvaluateWithOptions(session.TaintExternalUntrusted, got.Class, got.Sensitivity, session.AuthorityUserBroad, session.PolicyEvaluateOptions{FailSafeClassification: failSafe, ClassificationConfident: got.Confident})
+			opts := session.PolicyEvaluateOptions{FailSafeClassification: failSafe, ClassificationConfident: got.Confident}
+			decision := (session.PolicyMatrix{Profile: "strict"}).EvaluateWithOptions(session.TaintExternalUntrusted, got.Class, got.Sensitivity, session.AuthorityUserBroad, opts)
 			if decision.Decision != session.PolicyAsk {
-				t.Fatalf("%s: mutation allowed: %+v", name, decision)
+				t.Fatalf("%s: mutation allowed under strict: %+v", name, decision)
+			}
+			// Balanced no longer holds an ordinary publish; it must still not
+			// be classified as a read-only action.
+			balanced := (session.PolicyMatrix{}).EvaluateWithOptions(session.TaintExternalUntrusted, got.Class, got.Sensitivity, session.AuthorityUserBroad, opts)
+			if balanced.Reason == "taint_safe_read_only_action" {
+				t.Fatalf("%s: mutation treated as read-only under balanced: %+v", name, balanced)
 			}
 		}
+	}
+}
+
+func TestUploadVerbIsNotASafeBrowse(t *testing.T) {
+	pm := session.PolicyMatrix{Profile: "balanced"}
+	for _, name := range []string{
+		"upload_data", "upload_file", "file_upload", "uploadFile", "Upload_File",
+		"mcp__storage__upload_file", "browser_file_upload", "api_upload",
+	} {
+		t.Run(name, func(t *testing.T) {
+			got := session.ClassifyMCPToolCallWithOptions(name, `{}`, nil, nil, session.ClassificationOptions{})
+			if got.Class != session.ActionClassPublish {
+				t.Fatalf("got %+v, want publish", got)
+			}
+			hostile := pm.EvaluateWithOptions(session.TaintExternalHostile, got.Class, got.Sensitivity, session.AuthorityUserBroad, session.PolicyEvaluateOptions{
+				CheckTaskPermission:     true,
+				ClassificationConfident: got.Confident,
+			})
+			if hostile.Decision != session.PolicyAsk || hostile.Reason != session.TaskPermissionRequired {
+				t.Fatalf("hostile decision %+v, want task permission", hostile)
+			}
+			clean := pm.EvaluateWithOptions(session.TaintTrusted, got.Class, got.Sensitivity, session.AuthorityUserBroad, session.PolicyEvaluateOptions{
+				CheckTaskPermission:     true,
+				ClassificationConfident: got.Confident,
+			})
+			if clean.Decision != session.PolicyAllow || clean.Reason != "trusted_or_allowlisted_context" {
+				t.Fatalf("clean decision %+v, want allow", clean)
+			}
+		})
+	}
+
+	// The noun "uploads" and a server id are not the upload verb. A list stays a
+	// read. An unrelated tool on a server named upload stays unknown.
+	reads := []string{"list_uploads", "mcp__upload__list_files"}
+	for _, name := range reads {
+		got := session.ClassifyMCPToolCallWithOptions(name, `{}`, nil, nil, session.ClassificationOptions{})
+		if got.Class != session.ActionClassRead {
+			t.Fatalf("%s: got %+v, want read", name, got)
+		}
+	}
+	unknown := session.ClassifyMCPToolCallWithOptions("mcp__upload__frobnicate", `{}`, nil, nil, session.ClassificationOptions{})
+	if unknown.Class != session.ActionClassUnknown {
+		t.Fatalf("namespace upload: got %+v, want unknown", unknown)
+	}
+	ask := pm.EvaluateWithOptions(session.TaintExternalHostile, unknown.Class, unknown.Sensitivity, session.AuthorityUserBroad, session.PolicyEvaluateOptions{
+		CheckTaskPermission:     true,
+		ClassificationConfident: unknown.Confident,
+	})
+	if ask.Reason != session.TaskPermissionRequired {
+		t.Fatalf("namespace upload hostile: %+v", ask)
+	}
+
+	// Browse restoration stays for a navigation name and a delete still wins
+	// over a fetch substring.
+	nav := session.ClassifyMCPToolCallWithOptions("browser_navigate", `{"url":"https://docs.vendor.example/guide"}`, nil, nil, session.ClassificationOptions{})
+	if nav.Class != session.ActionClassBrowse {
+		t.Fatalf("browser_navigate: got %+v, want browse", nav)
+	}
+	deleted := session.ClassifyMCPToolCallWithOptions("fetcher_admin_delete", `{}`, nil, nil, session.ClassificationOptions{})
+	if deleted.Class != session.ActionClassWrite {
+		t.Fatalf("fetcher_admin_delete: got %+v, want write", deleted)
 	}
 }
 

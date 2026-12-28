@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/luckyPipewrench/pipelock/enterprise/conductor"
+	"github.com/luckyPipewrench/pipelock/internal/evidence/receiptinput"
 	"github.com/luckyPipewrench/pipelock/internal/jsonscan"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
@@ -166,6 +167,9 @@ func (h *Handler) handleIngest(w http.ResponseWriter, r *http.Request) {
 	if result.Duplicate {
 		status = "duplicate"
 	}
+	// Wire contract: followers strictly decode this reply in auditbatcher
+	// (rejecting unknown fields and responses larger than maxAuditAckBytes).
+	// Keep this JSON field set fixed for compatibility with shipped followers.
 	writeJSON(w, http.StatusAccepted, map[string]any{
 		"status":         status,
 		"batch_id":       result.Summary.BatchID,
@@ -385,6 +389,8 @@ func statusForError(err error) int {
 		return http.StatusForbidden
 	case errors.Is(err, ErrBatchConflict), errors.Is(err, ErrForkDetected):
 		return http.StatusConflict
+	case errors.Is(err, receiptinput.ErrUnsupported):
+		return http.StatusUnprocessableEntity
 	default:
 		return http.StatusInternalServerError
 	}

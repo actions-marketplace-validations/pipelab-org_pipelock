@@ -11,6 +11,9 @@ const (
 	taintUnknownLabel      = "unknown"
 	taintProfileStrict     = "strict"
 	taintProfilePermissive = "permissive"
+	// TaintSafeTransportHandshakeReason is the policy decision reason for
+	// pinned, zero-parameter transport bootstrap handshakes.
+	TaintSafeTransportHandshakeReason = "taint_safe_transport_handshake"
 )
 
 // TaintLevel describes the trust level of content recently observed by a
@@ -38,6 +41,11 @@ const (
 	ActionClassSecret
 	ActionClassPublish
 	ActionClassNetwork
+	// Unknown includes undeclared MCP calls, including unverified delegation.
+	ActionClassUnknown
+	// Transport covers pinned, zero-parameter transport bootstrap handshakes
+	// (such as Slack Socket Mode apps.connections.open) with no body or query.
+	ActionClassTransport
 )
 
 // ActionSensitivity describes the sensitivity of a target object/action.
@@ -130,7 +138,11 @@ func (sr *SessionRisk) Observe(observation RiskObservation) {
 	if observation.PromptHit && len(kinds) == 0 {
 		kinds = []HostileFindingKind{FindingUnattributed}
 	}
-	observation.PromptHit = observation.PromptHit || len(kinds) > 0
+	if observation.contentWarningsOnly && onlyWarningFindings(kinds) {
+		observation.PromptHit = false
+	} else {
+		observation.PromptHit = observation.PromptHit || (len(kinds) > 0 && !OnlyWordingFindings(kinds))
+	}
 	// Source metadata can be inherited across an agent boundary. Only new
 	// observation evidence reasserts PromptHit; propagation keeps its old trigger.
 	sr.FindingKinds = MergeFindingKinds(sr.HostileFindingKinds(), kinds, observation.Source.FindingKinds)
@@ -337,6 +349,31 @@ type RiskObservation struct {
 	PromptHit     bool
 	MaxSources    int
 	ApprovedUntil time.Time
+
+	// contentWarningsOnly keeps attributed content findings as evidence
+	// without raising the session to hostile. Set only through
+	// WithContentFindingsAsWarnings.
+	contentWarningsOnly bool
+}
+
+// WithContentFindingsAsWarnings records DLP, URL and entropy findings about
+// what the content contained as evidence without raising the session to
+// hostile. Such a finding says what a response carried,
+// not that anything acting on it was compromised, so it cannot restrict later
+// permitted work on its own. The scan action on the response is unaffected.
+// Prompt-injection wording beside informational DLP evidence stays a warning
+// too, because that evidence is not a secret.
+//
+// The observation is returned unchanged when any finding is outside that set,
+// including prompt-injection wording mixed with any other content finding, tool integrity, provenance, agent-card, incomplete-inspection,
+// stream-framing and unattributed findings, or when a PromptHit has no
+// attributed cause. Those keep raising the session to hostile.
+func (o RiskObservation) WithContentFindingsAsWarnings() RiskObservation {
+	if !onlyWarningFindings(o.FindingKinds) {
+		return o
+	}
+	o.contentWarningsOnly = true
+	return o
 }
 
 // TrustOverride grants a narrow, expiring trust exemption.
@@ -365,6 +402,11 @@ type PolicyDecisionResult struct {
 type PolicyEvaluateOptions struct {
 	FailSafeClassification  bool
 	ClassificationConfident bool
+	CheckTaskPermission     bool
+	TaskPermissionMatched   bool
+	// AutomaticRedirect marks a request the proxy is about to re-issue to a
+	// destination the agent did not name, so it keeps the publish hold.
+	AutomaticRedirect bool
 }
 
 // RiskState is implemented by session recorders that track taint state.
@@ -412,6 +454,8 @@ func (a ActionClass) String() string {
 		return "publish"
 	case ActionClassNetwork:
 		return "network"
+	case ActionClassTransport:
+		return "transport"
 	default:
 		return taintUnknownLabel
 	}
@@ -467,6 +511,20 @@ func (d PolicyDecision) String() string {
 	}
 }
 
+// TaintExternalPublishAfterUntrustedReason is the ask a publish-class action
+// receives after untrusted exposure without exact user authority.
+const TaintExternalPublishAfterUntrustedReason = "external_publish_after_untrusted_external_exposure"
+
+// TaintHTTPEffectUnknownReason records a balanced-profile HTTP request whose
+// publish classification came only from its method and body. Its provider
+// effect is unknown, so ordinary untrusted exposure does not hold it.
+const TaintHTTPEffectUnknownReason = "http_effect_unknown_after_untrusted_exposure"
+
+// TaintPublishObservedReason records a publish-class action that proceeds under
+// balanced after an ordinary untrusted read. The read is evidence of exposure,
+// not evidence that it steered the action.
+const TaintPublishObservedReason = "external_publish_observed_after_untrusted_exposure"
+
 // Evaluate applies the taint policy matrix for the configured profile.
 func (pm PolicyMatrix) Evaluate(
 	taint TaintLevel,
@@ -489,6 +547,9 @@ func (pm PolicyMatrix) EvaluateWithOptions(
 	if isAlwaysAllowedAction(action) && (!opts.FailSafeClassification || opts.ClassificationConfident) {
 		return PolicyDecisionResult{Decision: PolicyAllow, Reason: "taint_safe_read_only_action"}
 	}
+	if action == ActionClassTransport && (!opts.FailSafeClassification || opts.ClassificationConfident) {
+		return PolicyDecisionResult{Decision: PolicyAllow, Reason: TaintSafeTransportHandshakeReason}
+	}
 
 	if !taintLevelEscalates(taint) {
 		return PolicyDecisionResult{Decision: PolicyAllow, Reason: "trusted_or_allowlisted_context"}
@@ -496,6 +557,13 @@ func (pm PolicyMatrix) EvaluateWithOptions(
 
 	if pm.profileMode() == taintProfilePermissive {
 		return PolicyDecisionResult{Decision: PolicyAllow, Reason: "taint_permissive_observe_only"}
+	}
+
+	if opts.CheckTaskPermission && taint >= TaintExternalHostile && !isAlwaysAllowedAction(action) {
+		if opts.TaskPermissionMatched {
+			return PolicyDecisionResult{Decision: PolicyAllow, Reason: TaskPermissionGranted}
+		}
+		return PolicyDecisionResult{Decision: PolicyAsk, Reason: TaskPermissionRequired}
 	}
 
 	if taint >= TaintExternalHostile && isSensitiveAction(action, sensitivity) {
@@ -510,7 +578,7 @@ func (pm PolicyMatrix) EvaluateWithOptions(
 	// when the toggle is on AND the classification was low-confidence, so
 	// confidently-normal reads are unaffected (regression-safe when off).
 	if opts.FailSafeClassification && !opts.ClassificationConfident &&
-		sensitivity >= SensitivityProtected && isAlwaysAllowedAction(action) {
+		sensitivity >= SensitivityProtected && (isAlwaysAllowedAction(action) || action == ActionClassUnknown) {
 		return PolicyDecisionResult{Decision: PolicyAsk, Reason: "fail_safe_low_confidence_read_after_untrusted_exposure"}
 	}
 
@@ -532,7 +600,13 @@ func (pm PolicyMatrix) EvaluateWithOptions(
 		}
 	case ActionClassPublish:
 		if authority < AuthorityUserExact {
-			return PolicyDecisionResult{Decision: PolicyAsk, Reason: "external_publish_after_untrusted_external_exposure"}
+			// Same tiers as write above: balanced holds only protected targets,
+			// strict holds everything. Hostile exposure returned earlier.
+			confident := !opts.FailSafeClassification || opts.ClassificationConfident
+			if pm.profileMode() != taintProfileStrict && sensitivity < SensitivityProtected && confident && !opts.AutomaticRedirect {
+				return PolicyDecisionResult{Decision: PolicyAllow, Reason: TaintPublishObservedReason}
+			}
+			return PolicyDecisionResult{Decision: PolicyAsk, Reason: TaintExternalPublishAfterUntrustedReason}
 		}
 	case ActionClassNetwork:
 		if pm.profileMode() == taintProfileStrict && sensitivity >= SensitivityElevated && authority < AuthorityUserExact {
@@ -563,7 +637,7 @@ func isSensitiveAction(action ActionClass, sensitivity ActionSensitivity) bool {
 		return true
 	}
 	switch action {
-	case ActionClassWrite, ActionClassExec, ActionClassSecret, ActionClassPublish:
+	case ActionClassWrite, ActionClassExec, ActionClassSecret, ActionClassPublish, ActionClassUnknown:
 		return true
 	default:
 		return false

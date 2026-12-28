@@ -5,6 +5,7 @@
 
 import io
 import json
+import os
 import subprocess
 import tempfile
 import unittest
@@ -27,6 +28,28 @@ class ChangedTestsTest(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         cls.capture.cleanup()
+
+    def test_implementation_change_selects_external_test(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            def git(*args):
+                return subprocess.run(["git", "-c", "user.email=ci@example.invalid", "-c", "user.name=ci", *args],
+                                      cwd=root, check=True, capture_output=True, text=True).stdout.strip()
+            git("init", "-q")
+            (root / "go.mod").write_text("module example.test/fixture\n\ngo 1.26\n")
+            (root / "lib.go").write_text("package fixture\nfunc Value() int { return 1 }\n")
+            (root / "lib_test.go").write_text('package fixture_test\nimport ("testing"; fixture "example.test/fixture")\nfunc TestValue(t *testing.T) { _ = fixture.Value() }\n')
+            git("add", ".")
+            git("commit", "-m", "base")
+            (root / "lib.go").write_text("package fixture\nfunc Value() int { return 2 }\n")
+            git("add", ".")
+            git("commit", "-m", "head")
+            result = subprocess.run([str(self.binary), "--base", "HEAD~1", "--include-impacted"],
+                                    cwd=root, check=True, capture_output=True, text=True)
+            selection = json.loads(result.stdout)
+            self.assertEqual(selection["direct"], [])
+            self.assertEqual([(x["name"], x["reason"]) for x in selection["impacted"]],
+                             [("TestValue", "impl_impact")])
 
     def test_git_selection_and_build_constraints(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -83,6 +106,8 @@ func Testhelper() {}
                 'package fixture\nimport "testing"\nfunc TestPlatform(t *testing.T) { t.Log("linux") }\n')
             (root / "race_test.go").write_text(
                 '//go:build race\n\npackage fixture\nimport "testing"\nfunc TestRace(t *testing.T) {}\n')
+            (root / "norace_test.go").write_text(
+                '//go:build !race\n\npackage fixture\nimport "testing"\nfunc TestNoRace(t *testing.T) {}\n')
             (root / "testdata").mkdir()
             (root / "testdata" / "fixture_test.go").write_text("intentionally invalid fixture")
             (root / "_ignored_test.go").write_text("intentionally invalid fixture")
@@ -97,6 +122,10 @@ func Testhelper() {}
             # and the enterprise-tagged file only under -tags enterprise.
             self.assertEqual({test["name"] for test in oss_tests}, common)
             self.assertEqual({test["name"] for test in enterprise_tests}, common | {"TestEnterprise"})
+            no_race = subprocess.run([str(self.binary), "--no-race", "--base", base, "--head", head],
+                                     cwd=root, check=True, capture_output=True, text=True)
+            self.assertEqual({test["name"] for test in json.loads(no_race.stdout)},
+                             (common - {"TestRace"}) | {"TestNoRace"})
             # A body edit or a move to another file of the same package is not new;
             # a name only another platform's base file declared is.
             self.assertEqual({test["name"] for test in oss_tests if not test["new"]}, {"TestBody", "TestMoved"})
@@ -120,6 +149,8 @@ func Testhelper() {}
             self.assertIn("parse", result.stderr)
 
     def test_race_measurement_end_to_end(self):
+        if os.environ.get("PIPELOCK_SKIP_SCRIPT_RACE_TESTS") == "1":
+            self.skipTest("skipping indirect go test -race integration test")
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             def git(*args):
@@ -478,6 +509,8 @@ class ChangedTestRunnerTest(unittest.TestCase):
             self.assertEqual(overrides["trees"]["proxy"]["TestChanged"], recorded)
 
     def test_unrecorded_skip_cannot_stand_in_for_a_race_shard_measurement(self):
+        if os.environ.get("PIPELOCK_SKIP_SCRIPT_RACE_TESTS") == "1":
+            self.skipTest("skipping indirect go test -race integration test")
         # The CI race jobs set TEST_SHARD; changed-test measurement does not.
         # Use real Go output to show why an unrecorded skip is not a zero-cost
         # measurement of what the shard will run.
@@ -509,6 +542,8 @@ func TestChanged(t *testing.T) {
             self.assertTrue(any(e.get("Test") == "TestChanged" and e["Action"] == "pass" for e in events))
 
     def test_skipped_subtest_charges_unmeasured_floor_and_cannot_bypass_the_gate(self):
+        if os.environ.get("PIPELOCK_SKIP_SCRIPT_RACE_TESTS") == "1":
+            self.skipTest("skipping indirect go test -race integration test")
         # Measurement accepts a platform subtest skip. An unrecorded parent must
         # still cost the unmeasured floor, or a zero weight passes the budget
         # gate that refuses an unmeasured new test.
@@ -724,6 +759,114 @@ func TestParent(t *testing.T) {
                                               deadline_seconds=deadline,
                                               clock=lambda: next(readings, deadline - 30))
         self.assertEqual(commands, [])
+
+    def deadline_killed_run(self, new_second, kill_root):
+        """Like paired_deadline_run, but the second package's run on kill_root hits the deadline."""
+        first, second, tests, resolve, now, commands, run, _ = self.paired_deadline_run(new_second=new_second)
+
+        def killing(command, stream, root, remaining):
+            if command[-1] == second and root == kill_root:
+                commands.append((command[-1], root))
+                now[0] += remaining
+                raise planner.MeasurementDeadline("changed-test measurement timeout")
+            return run(command, stream, root, remaining)
+        return first, second, tests, resolve, now, commands, killing
+
+    def measure_with(self, tests, resolve, run, now, deadline, directory):
+        first, second = "example.test/internal/proxy", "example.test/internal/scanner"
+        with patch.object(planner, "measurement_base", return_value=nullcontext(Path("base"))), \
+             patch.object(planner, "runnable_changed_tests", side_effect=resolve), \
+             patch.object(planner, "prediction_plan", return_value={}), \
+             patch.object(planner, "list_packages", return_value=[first, second]), \
+             patch.object(planner, "exact_names_regex", side_effect=lambda names: "^(?:" + "|".join(names) + ")$"), \
+             patch.object(planner, "run_measurement", side_effect=run), \
+             patch.object(planner, "base_pair_needed", return_value=True), \
+             patch.object(planner, "check_budget", return_value=0) as budget, \
+             redirect_stdout(io.StringIO()) as out:
+            status = planner.measure_changed_tests(tests, "", Path(directory) / "changed.json", "base-sha",
+                                                   deadline_seconds=deadline, clock=lambda: now[0])
+        return status, budget, out.getvalue()
+
+    def test_deadline_mid_run_skips_an_edited_head_like_an_unstarted_one(self):
+        # The second package starts with time left and is still running at the
+        # deadline. It keeps its recorded weight with a warning instead of
+        # failing the whole gate.
+        first, second, tests, resolve, now, commands, run = self.deadline_killed_run(False, planner.ROOT)
+        with tempfile.TemporaryDirectory() as directory:
+            status, budget, out = self.measure_with(tests, resolve, run, now, 1000.0, directory)
+            target = Path(directory) / "changed.json"
+            selection = json.loads(target.with_suffix(".selection.json").read_text(encoding="utf-8"))
+        self.assertEqual(status, 0)
+        self.assertEqual(selection["skipped"], [second])
+        self.assertIn("Changed test not re-measured::" + second, out)
+        self.assertEqual(budget.call_args.args[2]["trees"].get("proxy"), {"TestFirst": 1})
+        self.assertNotIn("scanner", budget.call_args.args[2]["trees"])
+
+    def test_deadline_mid_run_still_fails_a_new_test_head(self):
+        # A new test has no recorded weight to fall back on.
+        first, second, tests, resolve, now, commands, run = self.deadline_killed_run(True, planner.ROOT)
+        with tempfile.TemporaryDirectory() as directory, \
+             self.assertRaisesRegex(ValueError, "changed-test measurement timeout"):
+            self.measure_with(tests, resolve, run, now, 1000.0, directory)
+
+    def test_deadline_mid_run_still_fails_when_the_killed_stream_recorded_a_failure(self):
+        # The shared deadline SIGKILLs the process, so there is no exit code.
+        # A fail event already flushed is the same failed measurement as a
+        # nonzero exit and must not fall through to the recorded-weight skip.
+        first, second, tests, resolve, now, commands, plain, _ = self.paired_deadline_run(new_second=False)
+
+        def killing(command, stream, root, remaining):
+            if command[-1] == second and root == planner.ROOT:
+                commands.append((command[-1], root))
+                stream.write(json.dumps({
+                    "Package": command[-1], "Action": "fail", "Test": "TestSecond", "Elapsed": 1,
+                }) + "\n")
+                stream.flush()
+                now[0] += remaining
+                raise planner.MeasurementDeadline("changed-test measurement timeout")
+            return plain(command, stream, root, remaining)
+
+        with tempfile.TemporaryDirectory() as directory, \
+             self.assertRaisesRegex(ValueError, "changed-test race run failed"):
+            self.measure_with(tests, resolve, killing, now, 1000.0, directory)
+
+    def test_deadline_mid_run_still_fails_after_a_recorded_build_failure(self):
+        # go test -json reports a compile failure as build-fail, with no fail
+        # event for the test. It is still a recorded failure.
+        first, second, tests, resolve, now, commands, plain, _ = self.paired_deadline_run(new_second=False)
+
+        def killing(command, stream, root, remaining):
+            if command[-1] == second and root == planner.ROOT:
+                stream.write(json.dumps({"ImportPath": command[-1] + ".test", "Action": "build-fail"}) + "\n")
+                stream.flush()
+                now[0] += remaining
+                raise planner.MeasurementDeadline("changed-test measurement timeout")
+            return plain(command, stream, root, remaining)
+
+        with tempfile.TemporaryDirectory() as directory, \
+             self.assertRaisesRegex(ValueError, "changed-test race run failed"):
+            self.measure_with(tests, resolve, killing, now, 1000.0, directory)
+
+    def test_deadline_mid_run_keeps_the_head_when_its_base_is_killed(self):
+        first, second, tests, resolve, now, commands, run = self.deadline_killed_run(False, Path("base"))
+        with tempfile.TemporaryDirectory() as directory:
+            status, budget, out = self.measure_with(tests, resolve, run, now, 1000.0, directory)
+            base = (Path(directory) / "changed.json").with_suffix(".base.json")
+            base_selection = json.loads(base.with_suffix(".selection.json").read_text(encoding="utf-8"))
+        self.assertEqual(status, 0)
+        self.assertIn(second, base_selection["skipped"])
+        self.assertIn("Changed test base not re-measured::" + second, out)
+        self.assertEqual(budget.call_args.args[2]["trees"].get("scanner"), {"TestSecond": 1})
+
+    def test_a_failing_measurement_still_fails_the_gate(self):
+        first, second, tests, resolve, now, commands, run, _ = self.paired_deadline_run(new_second=False)
+
+        def failing(command, stream, root, remaining):
+            run(command, stream, root, remaining)
+            return 1 if command[-1] == second else 0
+        with tempfile.TemporaryDirectory() as directory, \
+             self.assertRaisesRegex(ValueError, "changed-test race run failed"):
+            self.measure_with(tests, resolve, failing, now, 1000.0, directory)
 
     def test_deadline_keeps_a_measured_head_when_no_base_can_start(self):
         first, second, tests, resolve, now, commands, run, deadline = self.paired_deadline_run(
@@ -1008,6 +1151,54 @@ func TestParent(t *testing.T) {
                                      {"trees": {}, "packages": {}})
                     self.assertEqual(status, expected, output.getvalue())
 
+    def test_discovery_timeout_fallback_still_charges_new_rest_work(self):
+        package = "example.test/internal/rest"
+        tests = [{"package": "./internal/rest", "file": "internal/rest/lib_test.go",
+                  "name": "TestChanged", "new": True}]
+        impacted = [{"package": "./internal/rest", "file": "internal/rest/other_test.go",
+                     "name": "TestImpacted", "reason": "impl_impact"}]
+        for recorded, head, expected in ((900.0, 1000.0, 1), (1000.0, 900.0, 0)):
+            with self.subTest(recorded=recorded, head=head), tempfile.TemporaryDirectory() as directory:
+                plan = {"trees": {}, "names": {tree: [] for tree in planner.TEST_SPLITS},
+                        "packages": {package: recorded}, "inventory": [package]}
+
+                def resolve(items, tags, import_paths=None):
+                    if import_paths is not None:
+                        for item in items:
+                            import_paths[item["package"]] = package
+                    return {package: sorted({item["name"] for item in items})}
+
+                def run(command, stream, root, remaining):
+                    if any("TestImpacted" in arg for arg in command):
+                        events = (
+                            {"Action": "run", "Test": "TestImpacted"},
+                            {"Action": "pass", "Test": "TestImpacted", "Elapsed": 1.0},
+                            {"Action": "pass", "Elapsed": 1.0},
+                        )
+                    else:
+                        events = (
+                            {"Action": "run", "Test": "TestChanged"},
+                            {"Action": "pass", "Test": "TestChanged", "Elapsed": 100.0},
+                            {"Action": "pass", "Elapsed": head},
+                        )
+                    for event in events:
+                        stream.write(json.dumps({"Package": package, **event}) + "\n")
+                    return 0
+
+                with patch.object(planner, "measurement_base", return_value=nullcontext(Path("base"))), \
+                     patch.object(planner, "runnable_changed_tests", side_effect=resolve), \
+                     patch.object(planner, "prediction_plan", return_value=plan), \
+                     patch.object(planner, "list_packages", side_effect=ValueError("changed-test measurement timeout: package discovery")), \
+                     patch.object(planner, "run_measurement", side_effect=run), \
+                     redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()):
+                    status = planner.measure_changed_tests(
+                        tests, "", Path(directory) / "changed.json", "base-sha",
+                        deadline_seconds=planner.IMPACTED_RESERVE_SECONDS + 100.0,
+                        clock=lambda: 0.0,
+                        impacted=impacted, truncated=[],
+                    )
+                self.assertEqual(status, expected, output.getvalue())
+
     def test_deadline_refuses_edited_and_new_tests(self):
         for new in (False, True):
             with self.subTest(new=new), tempfile.TemporaryDirectory() as directory, \
@@ -1034,6 +1225,2106 @@ func TestParent(t *testing.T) {
             with self.assertRaisesRegex(ValueError, "measurement timeout"):
                 planner.run_measurement(["go", "test"], io.StringIO(), planner.ROOT, 1)
             kill.assert_called_once_with(process.pid, planner.signal.SIGKILL)
+
+
+class ImpactedTestsTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.capture = tempfile.TemporaryDirectory()
+        cls.binary = Path(cls.capture.name) / "select-tests"
+        subprocess.run(
+            ["go", "build", "-o", str(cls.binary), str(planner.ROOT / "scripts/ci_changed_tests.go")],
+            check=True,
+        )
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.capture.cleanup()
+
+    def _init_repo(self, root: Path, files: dict[str, str]):
+        def git(*args):
+            return subprocess.run(
+                ["git", "-c", "user.email=ci@example.invalid", "-c", "user.name=ci", *args],
+                cwd=root, check=True, capture_output=True, text=True,
+            ).stdout.strip()
+
+        git("init", "-q")
+        for rel, content in files.items():
+            path = root / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content, encoding="utf-8")
+        git("add", ".")
+        git("commit", "-m", "base")
+        return git
+
+    def _select(self, root: Path, *extra_args: str, check: bool = True):
+        return subprocess.run(
+            [str(self.binary), "--base", "HEAD~1", "--include-impacted", *extra_args],
+            cwd=root, check=check, capture_output=True, text=True,
+        )
+
+    def test_direct_test_excluded_from_impacted_and_legacy_preserved(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            git = self._init_repo(root, {
+                "go.mod": "module example.test/fixture\n\ngo 1.26\n",
+                "lib.go": "package fixture\nfunc Value() int { return 1 }\n",
+                "lib_test.go": (
+                    "package fixture\nimport \"testing\"\n"
+                    "func TestDirect(t *testing.T) { _ = Value() }\n"
+                    "func TestImpacted(t *testing.T) { _ = Value() }\n"
+                ),
+            })
+            (root / "lib.go").write_text("package fixture\nfunc Value() int { return 2 }\n")
+            (root / "lib_test.go").write_text(
+                "package fixture\nimport \"testing\"\n"
+                "func TestDirect(t *testing.T) { if Value() != 2 { t.Fail() } }\n"
+                "func TestImpacted(t *testing.T) { _ = Value() }\n"
+            )
+            git("add", ".")
+            git("commit", "-m", "head")
+
+            legacy = json.loads(subprocess.run(
+                [str(self.binary), "--base", "HEAD~1"], cwd=root, check=True, capture_output=True, text=True
+            ).stdout)
+            self.assertEqual([x["name"] for x in legacy], ["TestDirect"])
+
+            selection = json.loads(self._select(root).stdout)
+            self.assertEqual([x["name"] for x in selection["direct"]], ["TestDirect"])
+            self.assertEqual([(x["name"], x["reason"]) for x in selection["impacted"]], [("TestImpacted", "impl_impact")])
+
+    def test_build_tags_enterprise_and_norace(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            git = self._init_repo(root, {
+                "go.mod": "module example.test/fixture\n\ngo 1.26\n",
+                "ent.go": "//go:build enterprise\n\npackage fixture\nfunc EntValue() int { return 1 }\n",
+                "ent_test.go": "//go:build enterprise\n\npackage fixture\nimport \"testing\"\nfunc TestEnt(t *testing.T) { _ = EntValue() }\n",
+                "norace.go": "//go:build !race\n\npackage fixture\nfunc NoRaceValue() int { return 1 }\n",
+                "norace_test.go": "//go:build !race\n\npackage fixture\nimport \"testing\"\nfunc TestNoRace(t *testing.T) { _ = NoRaceValue() }\n",
+            })
+            (root / "ent.go").write_text("//go:build enterprise\n\npackage fixture\nfunc EntValue() int { return 2 }\n")
+            (root / "norace.go").write_text("//go:build !race\n\npackage fixture\nfunc NoRaceValue() int { return 2 }\n")
+            git("add", ".")
+            git("commit", "-m", "head")
+
+            oss = json.loads(self._select(root).stdout)
+            self.assertEqual(oss["impacted"], [])
+
+            ent = json.loads(self._select(root, "--tags", "enterprise").stdout)
+            self.assertEqual([(x["name"], x["reason"]) for x in ent["impacted"]], [("TestEnt", "impl_impact")])
+
+            norace = json.loads(self._select(root, "--no-race").stdout)
+            self.assertEqual([(x["name"], x["reason"]) for x in norace["impacted"]], [("TestNoRace", "impl_impact")])
+
+    def test_companion_fallback_for_embedded_method_and_unexported_helper(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            git = self._init_repo(root, {
+                "go.mod": "module example.test/fixture\n\ngo 1.26\n",
+                "server.go": (
+                    "package fixture\n"
+                    "type base struct{}\n"
+                    "func (base) Serve() int { return 1 }\n"
+                    "type Server struct{ base }\n"
+                ),
+                "server_test.go": (
+                    "package fixture_test\nimport \"testing\"\n"
+                    "func TestServerBehavior(t *testing.T) {}\n"
+                ),
+                "other_test.go": (
+                    "package fixture_test\nimport \"testing\"\n"
+                    "func TestUnrelated(t *testing.T) {}\n"
+                ),
+            })
+            (root / "server.go").write_text(
+                "package fixture\n"
+                "type base struct{}\n"
+                "func (base) Serve() int { return 2 }\n"
+                "type Server struct{ base }\n"
+            )
+            git("add", ".")
+            git("commit", "-m", "head")
+
+            selection = json.loads(self._select(root).stdout)
+            self.assertEqual(
+                [(x["name"], x["reason"]) for x in selection["impacted"]],
+                [("TestServerBehavior", "companion_impact")],
+            )
+
+    def test_mixed_matched_and_unmatched_funcs_in_same_file_keep_companion(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            git = self._init_repo(root, {
+                "go.mod": "module example.test/fixture\n\ngo 1.26\n",
+                "server.go": (
+                    "package fixture\n"
+                    "func Value() int { return 1 }\n"
+                    "type base struct{}\n"
+                    "func (base) Serve() int { return 1 }\n"
+                ),
+                "value_test.go": (
+                    "package fixture_test\nimport (\"testing\"; fixture \"example.test/fixture\")\n"
+                    "func TestValue(t *testing.T) { _ = fixture.Value() }\n"
+                ),
+                "server_test.go": (
+                    "package fixture_test\nimport \"testing\"\n"
+                    "func TestServerBehavior(t *testing.T) {}\n"
+                ),
+            })
+            (root / "server.go").write_text(
+                "package fixture\n"
+                "func Value() int { return 2 }\n"
+                "type base struct{}\n"
+                "func (base) Serve() int { return 2 }\n"
+            )
+            git("add", ".")
+            git("commit", "-m", "head")
+            selection = json.loads(self._select(root).stdout)
+            self.assertEqual(
+                sorted((x["name"], x["reason"]) for x in selection["impacted"]),
+                [("TestServerBehavior", "companion_impact"), ("TestValue", "impl_impact")],
+            )
+
+    def test_equal_hop_shared_helper_selection_is_deterministic_across_runs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            git = self._init_repo(root, {
+                "go.mod": "module example.test/fixture\n\ngo 1.26\n",
+                "a.go": "package fixture\nfunc A() int { return 1 }\n",
+                "b.go": "package fixture\nfunc B() int { return 1 }\n",
+                "shared_test.go": "package fixture\nfunc sharedHelper() int { return A() + B() }\n",
+                "a_test.go": "package fixture\nimport \"testing\"\nfunc TestA(t *testing.T) { _ = sharedHelper() }\n",
+                "b_test.go": "package fixture\nimport \"testing\"\nfunc TestB(t *testing.T) { _ = sharedHelper() }\n",
+            })
+            (root / "a.go").write_text("package fixture\nfunc A() int { return 2 }\n")
+            (root / "b.go").write_text("package fixture\nfunc B() int { return 2 }\n")
+            git("add", ".")
+            git("commit", "-m", "head")
+
+            winners = set()
+            for _ in range(15):
+                selection = json.loads(self._select(
+                    root, "--max-impacted-per-package", "1", "--max-impacted-total", "1",
+                ).stdout)
+                winners.add(tuple(x["name"] for x in selection["impacted"]))
+            self.assertEqual(winners, {("TestA",)})
+
+    def test_hop_ceiling_stops_deep_helper_chain(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            git = self._init_repo(root, {
+                "go.mod": "module example.test/fixture\n\ngo 1.26\n",
+                "lib.go": "package fixture\nfunc Root() int { return 1 }\n",
+                "helpers_test.go": (
+                    "package fixture\n"
+                    "func h1() int { return Root() }\n"
+                    "func h2() int { return h1() }\n"
+                    "func h3() int { return h2() }\n"
+                ),
+                "other_test.go": (
+                    "package fixture\nimport \"testing\"\n"
+                    "func TestAtHop2(t *testing.T) { _ = h2() }\n"
+                    "func TestAtHop3(t *testing.T) { _ = h3() }\n"
+                ),
+            })
+            (root / "lib.go").write_text("package fixture\nfunc Root() int { return 2 }\n")
+            git("add", ".")
+            git("commit", "-m", "head")
+            selection = json.loads(self._select(root).stdout)
+            self.assertEqual([x["name"] for x in selection["impacted"]], ["TestAtHop2"])
+
+    def test_deleted_helper_and_transitive_helper_impact(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            git = self._init_repo(root, {
+                "go.mod": "module example.test/fixture\n\ngo 1.26\n",
+                "lib.go": "package fixture\nfunc Work() int { return 1 }\n",
+                "helpers_test.go": (
+                    "package fixture\n"
+                    "func deletedHelper() int { return 1 }\n"
+                    "func leafHelper() int { return Work() }\n"
+                    "func midHelper() int { return leafHelper() }\n"
+                ),
+                "lib_test.go": (
+                    "package fixture\nimport \"testing\"\n"
+                    "func TestUsesMid(t *testing.T) { _ = midHelper() }\n"
+                    "func TestOther(t *testing.T) {}\n"
+                ),
+            })
+            (root / "helpers_test.go").write_text(
+                "package fixture\n"
+                "func leafHelper() int { return Work() + 1 }\n"
+                "func midHelper() int { return leafHelper() }\n"
+            )
+            git("add", ".")
+            git("commit", "-m", "head")
+
+            selection = json.loads(self._select(root).stdout)
+            self.assertEqual(selection["direct"], [])
+            self.assertEqual(
+                [(x["name"], x["reason"]) for x in selection["impacted"]],
+                [("TestUsesMid", "helper_impact")],
+            )
+
+            # Now delete leafHelper while midHelper still references a shared name in another file.
+            (root / "helpers_test.go").write_text("package fixture\n")
+            (root / "helpers2_test.go").write_text(
+                "package fixture\nfunc midHelper() int { return 0 }\n"
+            )
+            git("add", ".")
+            git("commit", "-m", "delete-helper")
+            selection2 = json.loads(self._select(root).stdout)
+            self.assertEqual(
+                [(x["name"], x["reason"]) for x in selection2["impacted"]],
+                [("TestUsesMid", "helper_impact")],
+            )
+
+    def test_moving_initialization_between_file_local_aliases(self):
+        for suffix, body, reason in (
+            (".go", "func init() { local.Setup() }", "init_impact"),
+            ("_test.go", "func TestMain(m *testing.M) { local.Setup(); m.Run() }", "testmain_impact"),
+            (".go", 'import _ "example.test/fixture/internal/side"', "init_impact"),
+        ):
+            with self.subTest(body=body), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                files = {
+                    "go.mod": "module example.test/fixture\n\ngo 1.26\n",
+                    "internal/lib/lib.go": "package lib\n",
+                    "internal/lib/lib_test.go": 'package lib\nimport "testing"\nfunc TestLocal(t *testing.T) {}\n',
+                    "internal/mcp/consumer_test.go": (
+                        'package mcp\nimport "testing"\nimport _ "example.test/fixture/internal/lib"\n'
+                        'func TestSlowConsumer(t *testing.T) {}\n'
+                    ),
+                    "internal/side/side.go": "package side\n",
+                }
+                paths = []
+                for name in ("a", "b"):
+                    files[f"internal/{name}/lib.go"] = f"package {name}\nfunc Setup() {{}}\n"
+                    path = f"internal/lib/{name}{suffix}"
+                    paths.append(path)
+                    files[path] = f'package lib\nimport local "example.test/fixture/internal/{name}"\n'
+                    if suffix == "_test.go":
+                        files[path] += 'import "testing"\nvar _ *testing.M\n'
+                    files[path] += "var _ = local.Setup\n"
+                a, b = paths
+                def with_body(source):
+                    if body.startswith("import"):
+                        return source.replace("package lib\n", f"package lib\n{body}\n")
+                    return source + body + "\n"
+
+                git = self._init_repo(root, {**files, a: with_body(files[a])})
+                (root / a).write_text(files[a])
+                (root / b).write_text(with_body(files[b]))
+                git("add", ".")
+                git("commit", "-m", "move initialization")
+                durations = root / "durations.json"
+                durations.write_text(json.dumps({"trees": {"mcp": {"TestSlowConsumer": 220}}}))
+                selected = json.loads(self._select(root, "--durations-file", str(durations)).stdout)
+                expected = [("TestLocal", reason)]
+                if suffix == ".go":
+                    expected.append(("TestSlowConsumer", "near_ceiling_consumer"))
+                self.assertCountEqual([(x["name"], x["reason"]) for x in selected["impacted"]], expected)
+
+    def test_repointing_same_file_import_selects_init_and_testmain(self):
+        for suffix, body, reason in (
+            (".go", "func init() { local.Setup() }", "init_impact"),
+            ("_test.go", "func TestMain(m *testing.M) { local.Setup(); m.Run() }", "testmain_impact"),
+        ):
+            with self.subTest(body=body), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                target = f"internal/lib/init{suffix}"
+                base_src = 'package lib\nimport local "example.test/fixture/internal/a"\n'
+                head_src = 'package lib\nimport local "example.test/fixture/internal/b"\n'
+                if suffix == "_test.go":
+                    base_src += 'import "testing"\n'
+                    head_src += 'import "testing"\n'
+                base_src += body + "\n"
+                head_src += body + "\n"
+                files = {
+                    "go.mod": "module example.test/fixture\n\ngo 1.26\n",
+                    "internal/a/lib.go": "package a\nfunc Setup() {}\n",
+                    "internal/b/lib.go": "package b\nfunc Setup() {}\n",
+                    "internal/lib/lib.go": "package lib\n",
+                    "internal/lib/lib_test.go": 'package lib\nimport "testing"\nfunc TestLocal(t *testing.T) {}\n',
+                    "internal/mcp/consumer_test.go": (
+                        'package mcp\nimport "testing"\nimport _ "example.test/fixture/internal/lib"\n'
+                        'func TestSlowConsumer(t *testing.T) {}\n'
+                    ),
+                    target: base_src,
+                }
+                git = self._init_repo(root, files)
+                (root / target).write_text(head_src)
+                git("add", ".")
+                git("commit", "-m", "repoint import")
+                durations = root / "durations.json"
+                durations.write_text(json.dumps({"trees": {"mcp": {"TestSlowConsumer": 220}}}))
+                selected = json.loads(self._select(root, "--durations-file", str(durations)).stdout)
+                expected = [("TestLocal", reason)]
+                if suffix == ".go":
+                    expected.append(("TestSlowConsumer", "near_ceiling_consumer"))
+                self.assertCountEqual([(x["name"], x["reason"]) for x in selected["impacted"]], expected)
+
+    def test_unrelated_helper_alias_rename_does_not_flood_init_or_testmain(self):
+        for name, suffix, init_decl, expected_reason in (
+            ("init_plain", ".go", "func init() { ready = true }", "impl_impact"),
+            ("testmain_plain", "_test.go", "func TestMain(m *testing.M) { ready = true; m.Run() }", "helper_impact"),
+            ("init_shadowed_local", ".go", "func init() { out := struct{ X bool }{X: true}; ready = out.X }", "impl_impact"),
+            (
+                "testmain_shadowed_local",
+                "_test.go",
+                "func TestMain(m *testing.M) { out := struct{ X bool }{X: true}; ready = out.X; m.Run() }",
+                "helper_impact",
+            ),
+        ):
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                target = f"internal/lib/init{suffix}"
+                base_src = 'package lib\nimport "fmt"\n'
+                head_src = 'package lib\nimport out "fmt"\n'
+                if suffix == "_test.go":
+                    base_src += 'import "testing"\n'
+                    head_src += 'import "testing"\n'
+                base_src += f"{init_decl}\nfunc Helper() string {{ return fmt.Sprint(1) }}\n"
+                head_src += f"{init_decl}\nfunc Helper() string {{ return out.Sprint(1) }}\n"
+                many_tests = "\n".join(
+                    f"func TestA{i:02d}(t *testing.T) {{}}" for i in range(25)
+                )
+                files = {
+                    "go.mod": "module example.test/fixture\n\ngo 1.26\n",
+                    "internal/lib/lib.go": "package lib\nvar ready bool\n",
+                    "internal/lib/lib_test.go": (
+                        'package lib\nimport "testing"\n'
+                        f"{many_tests}\n"
+                        "func TestZ(t *testing.T) { _ = Helper() }\n"
+                    ),
+                    target: base_src,
+                }
+                git = self._init_repo(root, files)
+                (root / target).write_text(head_src)
+                git("add", ".")
+                git("commit", "-m", "rename helper import alias")
+                selected = json.loads(self._select(root).stdout)
+                self.assertEqual([(x["name"], x["reason"]) for x in selected["impacted"]], [("TestZ", expected_reason)])
+                self.assertEqual(selected["truncated"], [])
+
+        # Swapping two aliases used by init() must still trigger init_impact even
+        # when the set of imported paths in the file is unchanged.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            files = {
+                "go.mod": "module example.test/fixture\n\ngo 1.26\n",
+                "internal/a/lib.go": "package a\nfunc Setup() {}\n",
+                "internal/b/lib.go": "package b\nfunc Setup() {}\n",
+                "internal/lib/init.go": (
+                    'package lib\n'
+                    'import (\n\tfirst "example.test/fixture/internal/a"\n\tsecond "example.test/fixture/internal/b"\n)\n'
+                    'func init() { first.Setup() }\nfunc Other() { second.Setup() }\n'
+                ),
+                "internal/lib/lib_test.go": 'package lib\nimport "testing"\nfunc TestLocal(t *testing.T) {}\n',
+            }
+            git = self._init_repo(root, files)
+            (root / "internal/lib/init.go").write_text(
+                'package lib\n'
+                'import (\n\tsecond "example.test/fixture/internal/a"\n\tfirst "example.test/fixture/internal/b"\n)\n'
+                'func init() { first.Setup() }\nfunc Other() { second.Setup() }\n'
+            )
+            git("add", ".")
+            git("commit", "-m", "swap aliases")
+            selected = json.loads(self._select(root).stdout)
+            self.assertEqual([(x["name"], x["reason"]) for x in selected["impacted"]], [("TestLocal", "init_impact")])
+
+        # Swapping a default import whose declared package name differs from its
+        # path basename against an aliased import of the same package name must
+        # still trigger init_impact and testmain_impact.
+        for suffix, init_decl, expected_reason in (
+            (".go", "func init() { ready = dep.Value() }", "init_impact"),
+            ("_test.go", "func TestMain(m *testing.M) { ready = dep.Value(); m.Run() }", "testmain_impact"),
+        ):
+            with self.subTest(mismatched_default=suffix), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                target = f"internal/lib/init{suffix}"
+                extra_import = '\t"testing"\n' if suffix == "_test.go" else ""
+                base_src = (
+                    "package lib\nimport (\n"
+                    f"{extra_import}"
+                    '\t"example.test/fixture/internal/a"\n'
+                    '\tother "example.test/fixture/internal/b"\n'
+                    f")\n{init_decl}\nfunc Other() bool {{ return other.Value() }}\n"
+                )
+                head_src = (
+                    "package lib\nimport (\n"
+                    f"{extra_import}"
+                    '\tother "example.test/fixture/internal/a"\n'
+                    '\t"example.test/fixture/internal/b"\n'
+                    f")\n{init_decl}\nfunc Other() bool {{ return other.Value() }}\n"
+                )
+                files = {
+                    "go.mod": "module example.test/fixture\n\ngo 1.26\n",
+                    "internal/a/dep.go": "package dep\nfunc Value() bool { return true }\n",
+                    "internal/b/dep.go": "package dep\nfunc Value() bool { return false }\n",
+                    "internal/lib/lib.go": "package lib\nvar ready bool\n",
+                    "internal/lib/lib_test.go": 'package lib\nimport "testing"\nfunc TestLocal(t *testing.T) {}\n',
+                    target: base_src,
+                }
+                git = self._init_repo(root, files)
+                (root / target).write_text(head_src)
+                git("add", ".")
+                git("commit", "-m", "swap mismatched-basename default import")
+                selected = json.loads(self._select(root).stdout)
+                self.assertEqual([(x["name"], x["reason"]) for x in selected["impacted"]], [("TestLocal", expected_reason)])
+
+        # Type-switch guard variables only shadow inside case bodies, not in
+        # case type expressions (`switch dep := x.(type) { case dep.T: _ = dep }`).
+        for suffix, init_decl, expected_reason in (
+            (".go", "func init() { switch dep := any(1).(type) { case dep.T: _ = dep } }", "init_impact"),
+            (
+                "_test.go",
+                "func TestMain(m *testing.M) { switch dep := any(1).(type) { case dep.T: _ = dep }; m.Run() }",
+                "testmain_impact",
+            ),
+        ):
+            with self.subTest(type_switch_guard=suffix), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                target = f"internal/lib/init{suffix}"
+                extra_import = '\t"testing"\n' if suffix == "_test.go" else ""
+                base_src = (
+                    "package lib\nimport (\n"
+                    f"{extra_import}"
+                    '\tdep "example.test/fixture/internal/a"\n'
+                    '\tother "example.test/fixture/internal/b"\n'
+                    f")\n{init_decl}\nfunc Other() other.T {{ return 0 }}\n"
+                )
+                head_src = (
+                    "package lib\nimport (\n"
+                    f"{extra_import}"
+                    '\tother "example.test/fixture/internal/a"\n'
+                    '\tdep "example.test/fixture/internal/b"\n'
+                    f")\n{init_decl}\nfunc Other() other.T {{ return 0 }}\n"
+                )
+                files = {
+                    "go.mod": "module example.test/fixture\n\ngo 1.26\n",
+                    "internal/a/dep.go": "package a\ntype T int\n",
+                    "internal/b/dep.go": "package b\ntype T int\n",
+                    "internal/lib/lib.go": "package lib\n",
+                    "internal/lib/lib_test.go": 'package lib\nimport "testing"\nfunc TestLocal(t *testing.T) {}\n',
+                    target: base_src,
+                }
+                git = self._init_repo(root, files)
+                (root / target).write_text(head_src)
+                git("add", ".")
+                git("commit", "-m", "swap type-switch case package")
+                selected = json.loads(self._select(root).stdout)
+                self.assertEqual([(x["name"], x["reason"]) for x in selected["impacted"]], [("TestLocal", expected_reason)])
+
+        # Resolved in-repo package names prevent both: (1) flooding init_impact
+        # when init uses a mismatched-basename package and a helper renames an
+        # unrelated stdlib import, and (2) suppressing swap detection when a
+        # third import happens to share the path basename `dep` (`package odd`).
+        for suffix, init_decl, expected_reason in (
+            (".go", "func init() { ready = dep.Value() }", "impl_impact"),
+            ("_test.go", "func TestMain(m *testing.M) { ready = dep.Value(); m.Run() }", "helper_impact"),
+        ):
+            with self.subTest(mismatched_no_flood=suffix), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                target = f"internal/lib/init{suffix}"
+                extra_import = '\t"testing"\n' if suffix == "_test.go" else ""
+                base_src = (
+                    "package lib\nimport (\n"
+                    f"{extra_import}"
+                    '\t"fmt"\n'
+                    '\t"example.test/fixture/internal/a"\n'
+                    f")\n{init_decl}\nfunc Helper() string {{ return fmt.Sprint(1) }}\n"
+                )
+                head_src = (
+                    "package lib\nimport (\n"
+                    f"{extra_import}"
+                    '\tout "fmt"\n'
+                    '\t"example.test/fixture/internal/a"\n'
+                    f")\n{init_decl}\nfunc Helper() string {{ return out.Sprint(1) }}\n"
+                )
+                many_tests = "\n".join(f"func TestA{i:02d}(t *testing.T) {{}}" for i in range(25))
+                files = {
+                    "go.mod": "module example.test/fixture\n\ngo 1.26\n",
+                    "internal/a/dep.go": "package dep\nfunc Value() bool { return true }\n",
+                    "internal/lib/lib.go": "package lib\nvar ready bool\n",
+                    "internal/lib/lib_test.go": (
+                        'package lib\nimport "testing"\n'
+                        f"{many_tests}\n"
+                        "func TestZ(t *testing.T) { _ = Helper() }\n"
+                    ),
+                    target: base_src,
+                }
+                git = self._init_repo(root, files)
+                (root / target).write_text(head_src)
+                git("add", ".")
+                git("commit", "-m", "rename helper stdlib alias with mismatched init import")
+                selected = json.loads(self._select(root).stdout)
+                self.assertEqual([(x["name"], x["reason"]) for x in selected["impacted"]], [("TestZ", expected_reason)])
+                self.assertEqual(selected["truncated"], [])
+
+        for suffix, init_decl, expected_reason in (
+            (".go", "func init() { ready = dep.Value() }", "init_impact"),
+            ("_test.go", "func TestMain(m *testing.M) { ready = dep.Value(); m.Run() }", "testmain_impact"),
+        ):
+            with self.subTest(coincidental_basename_swap=suffix), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                target = f"internal/lib/init{suffix}"
+                extra_import = '\t"testing"\n' if suffix == "_test.go" else ""
+                base_src = (
+                    "package lib\nimport (\n"
+                    f"{extra_import}"
+                    '\t"example.test/fixture/internal/a"\n'
+                    '\tother "example.test/fixture/internal/b"\n'
+                    '\t"example.test/fixture/internal/dep"\n'
+                    f")\n{init_decl}\nfunc Other() bool {{ return other.Value() && odd.Value() }}\n"
+                )
+                head_src = (
+                    "package lib\nimport (\n"
+                    f"{extra_import}"
+                    '\tother "example.test/fixture/internal/a"\n'
+                    '\t"example.test/fixture/internal/b"\n'
+                    '\t"example.test/fixture/internal/dep"\n'
+                    f")\n{init_decl}\nfunc Other() bool {{ return other.Value() && odd.Value() }}\n"
+                )
+                files = {
+                    "go.mod": "module example.test/fixture\n\ngo 1.26\n",
+                    "internal/a/dep.go": "package dep\nfunc Value() bool { return true }\n",
+                    "internal/b/dep.go": "package dep\nfunc Value() bool { return false }\n",
+                    "internal/dep/odd.go": "package odd\nfunc Value() bool { return true }\n",
+                    "internal/lib/lib.go": "package lib\nvar ready bool\n",
+                    "internal/lib/lib_test.go": 'package lib\nimport "testing"\nfunc TestLocal(t *testing.T) {}\n',
+                    target: base_src,
+                }
+                git = self._init_repo(root, files)
+                (root / target).write_text(head_src)
+                git("add", ".")
+                git("commit", "-m", "swap default import with coincidental basename sibling")
+                selected = json.loads(self._select(root).stdout)
+                self.assertEqual([(x["name"], x["reason"]) for x in selected["impacted"]], [("TestLocal", expected_reason)])
+
+        # Standard library packages whose declared name differs from their path
+        # basename (such as math/rand/v2 declaring package rand, not v2) must
+        # not falsely match a `v2` selector root and suppress external swap
+        # detection.
+        for suffix, init_decl, expected_reason in (
+            (".go", "func init() { ready = v2.Value() }", "init_impact"),
+            ("_test.go", "func TestMain(m *testing.M) { ready = v2.Value(); m.Run() }", "testmain_impact"),
+        ):
+            with self.subTest(stdlib_v2_collision=suffix), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                target = f"internal/lib/init{suffix}"
+                extra_import = '\t"testing"\n' if suffix == "_test.go" else ""
+                base_src = (
+                    "package lib\nimport (\n"
+                    f"{extra_import}"
+                    '\t"math/rand/v2"\n'
+                    '\t"outside.test/pkg/a"\n'
+                    '\tother "outside.test/pkg/b"\n'
+                    f")\n{init_decl}\nfunc Helper() int {{ return other.Value() + rand.IntN(2) }}\n"
+                )
+                head_src = (
+                    "package lib\nimport (\n"
+                    f"{extra_import}"
+                    '\t"math/rand/v2"\n'
+                    '\tother "outside.test/pkg/a"\n'
+                    '\t"outside.test/pkg/b"\n'
+                    f")\n{init_decl}\nfunc Helper() int {{ return other.Value() + rand.IntN(2) }}\n"
+                )
+                files = {
+                    "go.mod": "module example.test/fixture\n\ngo 1.26\n",
+                    "internal/lib/lib.go": "package lib\nvar ready int\n",
+                    "internal/lib/lib_test.go": 'package lib\nimport "testing"\nfunc TestLocal(t *testing.T) {}\n',
+                    target: base_src,
+                }
+                git = self._init_repo(root, files)
+                (root / target).write_text(head_src)
+                git("add", ".")
+                git("commit", "-m", "swap external v2 packages alongside math/rand/v2")
+                selected = json.loads(self._select(root).stdout)
+                self.assertEqual([(x["name"], x["reason"]) for x in selected["impacted"]], [("TestLocal", expected_reason)])
+
+        # A dotless non-stdlib module present in the current checkout must never
+        # be treated as a stdlib package when comparing earlier Git revisions.
+        for suffix, init_decl, expected_reason in (
+            (".go", "func init() { ready = v2.Value() }", "init_impact"),
+            ("_test.go", "func TestMain(m *testing.M) { ready = v2.Value(); m.Run() }", "testmain_impact"),
+        ):
+            with self.subTest(dotless_non_goroot_checkout=suffix), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                target = f"internal/lib/init{suffix}"
+                extra_import = '\t"testing"\n' if suffix == "_test.go" else ""
+                base_src = (
+                    "package lib\nimport (\n"
+                    f"{extra_import}"
+                    '\t"localdep"\n'
+                    '\t"outside.test/pkg/a"\n'
+                    '\tother "outside.test/pkg/b"\n'
+                    f")\n{init_decl}\nfunc Helper() int {{ return other.Value() + odd.Value() }}\n"
+                )
+                head_src = (
+                    "package lib\nimport (\n"
+                    f"{extra_import}"
+                    '\t"localdep"\n'
+                    '\tother "outside.test/pkg/a"\n'
+                    '\t"outside.test/pkg/b"\n'
+                    f")\n{init_decl}\nfunc Helper() int {{ return other.Value() + odd.Value() }}\n"
+                )
+                files = {
+                    "go.mod": (
+                        "module example.test/fixture\n\ngo 1.26\n\n"
+                        "require localdep v0.0.0\n\nreplace localdep => ./thirdparty/localdep\n"
+                    ),
+                    "thirdparty/localdep/go.mod": "module localdep\n\ngo 1.26\n",
+                    "thirdparty/localdep/dep.go": "package odd\nfunc Value() int { return 1 }\n",
+                    "internal/lib/lib.go": "package lib\nvar ready int\n",
+                    "internal/lib/lib_test.go": 'package lib\nimport "testing"\nfunc TestLocal(t *testing.T) {}\n',
+                    target: base_src,
+                }
+                git = self._init_repo(root, files)
+                rev_base = git("rev-parse", "HEAD").strip()
+                (root / target).write_text(head_src)
+                git("add", ".")
+                git("commit", "-m", "swap external v2 packages alongside dotless localdep")
+                rev_head = git("rev-parse", "HEAD").strip()
+                # Advance the working checkout so localdep now declares package v2.
+                (root / "thirdparty/localdep/dep.go").write_text("package v2\nfunc Value() int { return 9 }\n")
+                git("add", ".")
+                git("commit", "-m", "change localdep package name to v2 in later checkout")
+                selected = json.loads(
+                    self._select(root, "--base", rev_base, "--head", rev_head).stdout
+                )
+                self.assertEqual([(x["name"], x["reason"]) for x in selected["impacted"]], [("TestLocal", expected_reason)])
+
+    def test_testmain_and_init_changes_select_package_tests(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            git = self._init_repo(root, {
+                "go.mod": "module example.test/fixture\n\ngo 1.26\n",
+                "lib.go": "package fixture\nvar v = 1\nfunc init() { v = 2 }\n",
+                "main_test.go": (
+                    "package fixture\nimport \"testing\"\n"
+                    "func TestMain(m *testing.M) { m.Run() }\n"
+                    "func TestOne(t *testing.T) {}\n"
+                ),
+                "ext_test.go": "package fixture_test\nimport \"testing\"\nfunc TestExt(t *testing.T) {}\n",
+            })
+            (root / "main_test.go").write_text(
+                "package fixture\nimport \"testing\"\n"
+                "func TestMain(m *testing.M) { _ = v; m.Run() }\n"
+                "func TestOne(t *testing.T) {}\n"
+            )
+            git("add", ".")
+            git("commit", "-m", "edit-testmain")
+            tm = json.loads(self._select(root).stdout)
+            self.assertEqual(
+                [(x["name"], x["reason"]) for x in tm["impacted"]],
+                [("TestExt", "testmain_impact"), ("TestOne", "testmain_impact")],
+            )
+
+            (root / "lib.go").write_text("package fixture\nvar v = 1\nfunc init() { v = 3 }\n")
+            git("add", ".")
+            git("commit", "-m", "edit-init")
+            ini = json.loads(self._select(root).stdout)
+            self.assertEqual(
+                [(x["name"], x["reason"]) for x in ini["impacted"]],
+                [("TestExt", "init_impact"), ("TestOne", "init_impact")],
+            )
+
+    def test_comment_only_and_unused_const_select_nothing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            git = self._init_repo(root, {
+                "go.mod": "module example.test/fixture\n\ngo 1.26\n",
+                "lib.go": "package fixture\nconst (\n\tUsed = 1\n)\nfunc F() int { return Used }\n",
+                "lib_test.go": "package fixture\nimport \"testing\"\nfunc TestF(t *testing.T) { _ = F() }\n",
+            })
+            (root / "lib.go").write_text(
+                "package fixture\n// comment-only addition\nconst (\n\tUsed = 1\n\tUnused = 2\n)\n"
+                "func F() int { return Used }\n"
+            )
+            git("add", ".")
+            git("commit", "-m", "head")
+            selection = json.loads(self._select(root).stdout)
+            self.assertEqual(selection["direct"], [])
+            self.assertEqual(selection["impacted"], [])
+
+    def test_file_rename_ignored_paths_and_nested_module(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            git = self._init_repo(root, {
+                "go.mod": "module example.test/fixture\n\ngo 1.26\n",
+                "a.go": "package fixture\nfunc Renamed() int { return 1 }\n",
+                "a_test.go": "package fixture\nimport \"testing\"\nfunc TestRenamed(t *testing.T) { _ = Renamed() }\n",
+                "scripts/tool.go": "//go:build ignore\n\npackage main\nfunc main() {}\n",
+                "testdata/fixture.go": "package testdata\nfunc Fixture() {}\n",
+                "submod/go.mod": "module example.test/submod\n\ngo 1.26\n",
+                "submod/sub.go": "package submod\nfunc Sub() int { return 1 }\n",
+                "submod/sub_test.go": "package submod\nimport \"testing\"\nfunc TestSub(t *testing.T) { _ = Sub() }\n",
+            })
+            git("mv", "a.go", "b.go")
+            (root / "scripts/tool.go").write_text("//go:build ignore\n\npackage main\nfunc main() { _ = 1 }\n")
+            (root / "testdata/fixture.go").write_text("package testdata\nfunc Fixture() { _ = 1 }\n")
+            (root / "submod/sub.go").write_text("package submod\nfunc Sub() int { return 2 }\n")
+            git("add", ".")
+            git("commit", "-m", "pure-rename-and-ignored")
+            pure = json.loads(self._select(root).stdout)
+            self.assertEqual(pure["direct"], [])
+            self.assertEqual(pure["impacted"], [])
+
+            (root / "b.go").write_text("package fixture\nfunc Renamed() int { return 2 }\n")
+            git("add", ".")
+            git("commit", "-m", "edit-renamed")
+            edited = json.loads(self._select(root).stdout)
+            self.assertEqual(
+                [(x["name"], x["reason"]) for x in edited["impacted"]],
+                [("TestRenamed", "impl_impact")],
+            )
+
+    def test_parse_error_fails_closed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            git = self._init_repo(root, {
+                "go.mod": "module example.test/fixture\n\ngo 1.26\n",
+                "lib.go": "package fixture\nfunc Value() int { return 1 }\n",
+                "lib_test.go": "package fixture\nimport \"testing\"\nfunc TestValue(t *testing.T) { _ = Value() }\n",
+            })
+            (root / "lib.go").write_text("package fixture\nfunc Value( { broken\n")
+            git("add", ".")
+            git("commit", "-m", "broken")
+            proc = self._select(root, check=False)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("parse", proc.stderr)
+
+    def test_cap_truncations_are_deterministic_and_reported(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            files = {"go.mod": "module example.test/fixture\n\ngo 1.26\n"}
+            for pkg in ("p1", "p2", "p3"):
+                files[f"{pkg}/lib.go"] = f"package {pkg}\nfunc V() int {{ return 1 }}\n"
+                tests = "\n".join(f"func Test{i}(t *testing.T) {{ _ = V() }}" for i in range(4))
+                files[f"{pkg}/lib_test.go"] = f"package {pkg}\nimport \"testing\"\n{tests}\n"
+            git = self._init_repo(root, files)
+            for pkg in ("p1", "p2", "p3"):
+                (root / f"{pkg}/lib.go").write_text(f"package {pkg}\nfunc V() int {{ return 2 }}\n")
+            git("add", ".")
+            git("commit", "-m", "head")
+
+            # Round-robin total cap gives every admitted package a fair share before
+            # giving any package a second slot, and drops packages past maxPackages.
+            selection = json.loads(self._select(
+                root,
+                "--max-impacted-per-package", "2",
+                "--max-impacted-packages", "2",
+                "--max-impacted-total", "3",
+            ).stdout)
+            self.assertEqual(len(selection["impacted"]), 3)
+            self.assertEqual(
+                selection["truncated"],
+                [
+                    {"package": "./p1", "reason": "per_package_cap", "total_candidates": 4, "selected": 2},
+                    {"package": "./p2", "reason": "total_cap", "total_candidates": 4, "selected": 1},
+                    {"package": "./p3", "reason": "package_cap", "total_candidates": 4, "selected": 0},
+                ],
+            )
+
+            # Across 3 admitted packages with total cap 3, each package receives 1 test.
+            fair = json.loads(self._select(
+                root,
+                "--max-impacted-per-package", "2",
+                "--max-impacted-packages", "3",
+                "--max-impacted-total", "3",
+            ).stdout)
+            self.assertEqual([x["package"] for x in fair["impacted"]], ["./p1", "./p2", "./p3"])
+            self.assertEqual(
+                fair["truncated"],
+                [
+                    {"package": "./p1", "reason": "total_cap", "total_candidates": 4, "selected": 1},
+                    {"package": "./p2", "reason": "total_cap", "total_candidates": 4, "selected": 1},
+                    {"package": "./p3", "reason": "total_cap", "total_candidates": 4, "selected": 1},
+                ],
+            )
+
+    def test_ranking_prefers_companion_file_and_direct_symbol_hits(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            git = self._init_repo(root, {
+                "go.mod": "module example.test/fixture\n\ngo 1.26\n",
+                "zeta.go": "package fixture\nfunc Target() int { return 1 }\n",
+                "alpha_test.go": (
+                    "package fixture\nimport \"testing\"\n"
+                    "func wrapHelper() int { return Target() }\n"
+                    "func TestAlphaIndirect(t *testing.T) { _ = wrapHelper() }\n"
+                    "func TestAlphaDirect(t *testing.T) { _ = Target() }\n"
+                ),
+                "zeta_test.go": (
+                    "package fixture\nimport \"testing\"\n"
+                    "func TestZetaCompanion(t *testing.T) { _ = Target() }\n"
+                ),
+            })
+            (root / "zeta.go").write_text("package fixture\nfunc Target() int { return 2 }\n")
+            git("add", ".")
+            git("commit", "-m", "head")
+
+            selection = json.loads(self._select(root, "--max-impacted-per-package", "2").stdout)
+            self.assertEqual(
+                [x["name"] for x in selection["impacted"]],
+                ["TestZetaCompanion", "TestAlphaDirect"],
+            )
+
+    def test_asymmetric_nested_module_is_skipped_symmetrically(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            git = self._init_repo(root, {
+                "go.mod": "module example.test/fixture\n\ngo 1.26\n",
+                "submod/sub.go": "package submod\nfunc Sub() int { return 1 }\n",
+                "submod/sub_test.go": "package submod\nimport \"testing\"\nfunc TestSub(t *testing.T) { _ = Sub() }\n",
+            })
+            (root / "submod/go.mod").write_text("module example.test/submod\n\ngo 1.26\n")
+            (root / "submod/sub.go").write_text("package submod\nfunc Sub() int { return 2 }\n")
+            git("add", ".")
+            git("commit", "-m", "add-nested-go-mod")
+            selection = json.loads(self._select(root).stdout)
+            self.assertEqual(selection["direct"], [])
+            self.assertEqual(selection["impacted"], [])
+
+    def test_inherited_const_expression_and_reordered_init_and_competing_origin(self):
+        # 1. Inherited constant expression: changing A changes B even though B has no explicit value.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            git = self._init_repo(root, {
+                "go.mod": "module example.test/fixture\n\ngo 1.26\n",
+                "consts.go": "package fixture\nconst (\n\tA = 1\n\tB\n\tExplicit = 9\n)\n",
+                "consts_test.go": (
+                    "package fixture\nimport \"testing\"\n"
+                    "func TestB(t *testing.T) { _ = B }\n"
+                    "func TestExplicit(t *testing.T) { _ = Explicit }\n"
+                ),
+            })
+            (root / "consts.go").write_text("package fixture\nconst (\n\tA = 2\n\tB\n\tExplicit = 9\n)\n")
+            git("add", ".")
+            git("commit", "-m", "change-inherited-const")
+            sel = json.loads(self._select(root).stdout)
+            self.assertEqual([x["name"] for x in sel["impacted"]], ["TestB"])
+
+        # 2. Reordered init functions change execution order and must trigger init_impact.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            git = self._init_repo(root, {
+                "go.mod": "module example.test/fixture\n\ngo 1.26\n",
+                "init.go": "package fixture\nvar mode int\nfunc init() { mode = 1 }\nfunc init() { mode = 2 }\n",
+                "init_test.go": "package fixture\nimport \"testing\"\nfunc TestMode(t *testing.T) { _ = mode }\n",
+            })
+            (root / "init.go").write_text("package fixture\nvar mode int\nfunc init() { mode = 2 }\nfunc init() { mode = 1 }\n")
+            git("add", ".")
+            git("commit", "-m", "reorder-init")
+            sel = json.loads(self._select(root).stdout)
+            self.assertEqual([(x["name"], x["reason"]) for x in sel["impacted"]], [("TestMode", "init_impact")])
+
+        # 3. Competing reference paths: zero-hop helper edit must not erase companion credit from zeta.go.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            git = self._init_repo(root, {
+                "go.mod": "module example.test/fixture\n\ngo 1.26\n",
+                "zeta.go": "package fixture\nfunc Value() int { return 1 }\n",
+                "shared_test.go": "package fixture\nfunc shared() int { return Value() }\n",
+                "alpha_test.go": "package fixture\nimport \"testing\"\nfunc TestAlpha(t *testing.T) { _ = shared() }\n",
+                "zeta_test.go": "package fixture\nimport \"testing\"\nfunc TestZeta(t *testing.T) { _ = shared() }\n",
+            })
+            (root / "zeta.go").write_text("package fixture\nfunc Value() int { return 2 }\n")
+            (root / "shared_test.go").write_text("package fixture\nfunc shared() int { return Value() + 1 }\n")
+            git("add", ".")
+            git("commit", "-m", "competing-paths")
+            sel = json.loads(self._select(root, "--max-impacted-per-package", "1", "--max-impacted-total", "1").stdout)
+            self.assertEqual([x["name"] for x in sel["impacted"]], ["TestZeta"])
+
+    def test_measure_changed_tests_runs_impacted_without_direct_and_handles_summary(self):
+        impacted = [{"package": "./internal/foo", "file": "internal/foo/a_test.go", "name": "TestImpacted", "reason": "impl_impact"}]
+        truncated = [{"package": "./internal/foo", "reason": "per_package_cap", "total_candidates": 25, "selected": 20}]
+        resolved = {"example.test/internal/foo": ["TestImpacted"]}
+
+        def write_pass_events(command, stream, root, remaining):
+            pkg = command[-1]
+            for event in (
+                {"Action": "run", "Test": "TestImpacted"},
+                {"Action": "pass", "Test": "TestImpacted", "Elapsed": 0.1},
+                {"Action": "pass", "Elapsed": 0.1},
+            ):
+                stream.write(json.dumps({"Package": pkg, **event}) + "\n")
+            return 0
+
+        with tempfile.TemporaryDirectory() as directory:
+            summary_file = Path(directory) / "summary.md"
+            calls = []
+            def fake_run(command, stream, root, remaining):
+                calls.append(command)
+                return write_pass_events(command, stream, root, remaining)
+            with patch.object(planner, "measurement_base", return_value=nullcontext(Path("base"))), \
+                 patch.object(planner, "runnable_changed_tests", return_value=resolved), \
+                 patch.object(planner, "run_measurement", side_effect=fake_run), \
+                 patch.object(planner, "check_budget") as budget, \
+                 redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()):
+                status = planner.measure_changed_tests(
+                    [], "", Path(directory) / "changed.json", "base-sha",
+                    impacted=impacted, truncated=truncated, summary_path=summary_file,
+                )
+            self.assertEqual(status, 0)
+            budget.assert_not_called()
+            self.assertEqual(len(calls), 1)
+            self.assertIn("-race", calls[0])
+            self.assertIn("-json", calls[0])
+            self.assertIn("-run=^(?:TestImpacted)$", calls[0])
+            self.assertIn("::notice title=Impacted race selection capped::", out.getvalue())
+            summary_text = summary_file.read_text(encoding="utf-8")
+            self.assertIn("Intra-package impacted race", summary_text)
+            self.assertIn("per_package_cap", summary_text)
+
+        # Unset GITHUB_STEP_SUMMARY skips writing cleanly.
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.dict(planner.os.environ, {"GITHUB_STEP_SUMMARY": ""}, clear=False), \
+                 patch.object(planner, "measurement_base", return_value=nullcontext(Path("base"))), \
+                 patch.object(planner, "runnable_changed_tests", return_value=resolved), \
+                 patch.object(planner, "run_measurement", side_effect=write_pass_events), \
+                 redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                status = planner.measure_changed_tests(
+                    [], "", Path(directory) / "changed.json", "base-sha",
+                    impacted=impacted, truncated=[],
+                )
+            self.assertEqual(status, 0)
+
+        # Exit 0 without terminal test events (e.g. TestMain skipping m.Run) fails closed as incomplete.
+        with tempfile.TemporaryDirectory() as directory:
+            summary_file = Path(directory) / "unexecuted-summary.md"
+            with patch.object(planner, "run_measurement", return_value=0), \
+                 redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as err:
+                status = planner.run_impacted_race_tests(
+                    resolved, [], "", lambda: 300.0, summary_path=summary_file,
+                )
+            self.assertEqual(status, 1)
+            self.assertIn("without terminal test results", err.getvalue())
+            self.assertIn("incomplete", summary_file.read_text(encoding="utf-8"))
+
+    def test_impacted_race_failure_and_deadline_fail_closed(self):
+        resolved = {"example.test/internal/foo": ["TestImpacted"]}
+        # Non-zero exit code fails closed.
+        with tempfile.TemporaryDirectory() as directory:
+            summary_file = Path(directory) / "fail-summary.md"
+            with patch.object(planner, "run_measurement", return_value=1), \
+                 redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as err:
+                status = planner.run_impacted_race_tests(
+                    resolved, [], "", lambda: 300.0, summary_path=summary_file,
+                )
+            self.assertEqual(status, 1)
+            self.assertIn("Impacted race test failed", err.getvalue())
+            self.assertIn("failed", summary_file.read_text(encoding="utf-8"))
+
+        # Insufficient remaining deadline fails closed.
+        with tempfile.TemporaryDirectory() as directory:
+            summary_file = Path(directory) / "deadline-summary.md"
+            with patch.object(planner, "run_measurement") as run, \
+                 redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as err:
+                status = planner.run_impacted_race_tests(
+                    resolved, [], "", lambda: 10.0, summary_path=summary_file,
+                )
+            self.assertEqual(status, 1)
+            run.assert_not_called()
+            self.assertIn("Impacted race pass incomplete", err.getvalue())
+            self.assertIn("incomplete", summary_file.read_text(encoding="utf-8"))
+
+        # MeasurementDeadline mid-run fails closed.
+        with tempfile.TemporaryDirectory() as directory:
+            summary_file = Path(directory) / "midrun-summary.md"
+            with patch.object(planner, "run_measurement", side_effect=planner.MeasurementDeadline("timeout")), \
+                 redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as err:
+                status = planner.run_impacted_race_tests(
+                    resolved, [], "", lambda: 300.0, summary_path=summary_file,
+                )
+            self.assertEqual(status, 1)
+            self.assertIn("Impacted race pass incomplete", err.getvalue())
+            self.assertIn("Split the pull request", err.getvalue())
+            self.assertIn("incomplete", summary_file.read_text(encoding="utf-8"))
+            self.assertGreater(planner.IMPACTED_RESERVE_SECONDS, planner.IMPACTED_PACKAGE_TIMEOUT_SECONDS)
+
+    def test_paired_base_respects_impacted_reserve_so_impacted_still_runs(self):
+        package = "example.test/internal/proxy"
+        direct = [{"package": "./internal/proxy", "file": "internal/proxy/a_test.go", "name": "TestNew", "new": True}]
+        impacted = [{"package": "./internal/proxy", "file": "internal/proxy/b_test.go", "name": "TestImpacted", "reason": "impl_impact"}]
+        plan = {
+            "trees": {"proxy": {"TestOld": 850.0}},
+            "names": {tree: ([] if tree != "proxy" else ["TestOld", "TestNew"]) for tree in planner.TEST_SPLITS},
+            "packages": {},
+            "inventory": [package],
+        }
+        now = [0.0]
+        deadline = planner.IMPACTED_RESERVE_SECONDS + 200.0
+        commands = []
+
+        def fake_run(command, stream, root, remaining):
+            commands.append((list(command), root, remaining))
+            if any("TestNew" in arg for arg in command):
+                # Direct head run consumes 170s, leaving IMPACTED_RESERVE_SECONDS + 30s
+                # (< IMPACTED_RESERVE_SECONDS + MEASURE_MIN_START_SECONDS), so paired base
+                # must wait until after impacted gets the full reserve.
+                for event in (
+                    {"Action": "run", "Test": "TestNew"},
+                    {"Action": "pass", "Test": "TestNew", "Elapsed": 10.0},
+                    {"Action": "pass", "Elapsed": 10.0},
+                ):
+                    stream.write(json.dumps({"Package": package, **event}) + "\n")
+                now[0] += 170.0
+            else:
+                for event in (
+                    {"Action": "run", "Test": "TestImpacted"},
+                    {"Action": "pass", "Test": "TestImpacted", "Elapsed": 1.0},
+                    {"Action": "pass", "Elapsed": 1.0},
+                ):
+                    stream.write(json.dumps({"Package": package, **event}) + "\n")
+                now[0] += 10.0
+            return 0
+
+        def fake_resolve(items, tags, import_paths=None):
+            if import_paths is not None:
+                for item in items:
+                    import_paths[item["package"]] = package
+            return {package: sorted({item["name"] for item in items})}
+
+        with tempfile.TemporaryDirectory() as directory:
+            summary_file = Path(directory) / "summary.md"
+            with patch.object(planner, "measurement_base", return_value=nullcontext(Path("base"))), \
+                 patch.object(planner, "runnable_changed_tests", side_effect=fake_resolve), \
+                 patch.object(planner, "prediction_plan", return_value=plan), \
+                 patch.object(planner, "list_packages", return_value=[package]), \
+                 patch.object(planner, "run_measurement", side_effect=fake_run), \
+                 patch.object(planner, "base_pair_needed", return_value=True), \
+                 patch.object(planner, "check_budget", return_value=0), \
+                 redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                status = planner.measure_changed_tests(
+                    direct, "", Path(directory) / "changed.json", "base-sha",
+                    deadline_seconds=deadline, clock=lambda: now[0],
+                    impacted=impacted, truncated=[], summary_path=summary_file,
+                )
+            self.assertEqual(status, 0)
+            # A new tree test has no existing base test to measure.
+            self.assertEqual(len(commands), 2)
+            self.assertEqual(commands[0][1], planner.ROOT)
+            self.assertIn("-run=^(?:TestNew)$", commands[0][0])
+            self.assertIn("-run=^(?:TestImpacted)$", commands[1][0])
+            self.assertGreaterEqual(commands[1][2], planner.IMPACTED_RESERVE_SECONDS)
+            summary_text = summary_file.read_text(encoding="utf-8")
+            self.assertIn("| Direct changed tests | 1 | 1 | passed |", summary_text)
+            self.assertIn("| Intra-package impacted race | 1 | 1 | passed |", summary_text)
+
+    def test_escaping_and_include_impacted_cli_guard(self):
+        with tempfile.TemporaryDirectory() as directory:
+            summary_file = Path(directory) / "esc.md"
+            with redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()):
+                status = planner.run_impacted_race_tests(
+                    {},
+                    [{"package": "./pkg|bad\n%evil", "reason": "per_package_cap", "selected": 1, "total_candidates": 2}],
+                    "",
+                    lambda: 300.0,
+                    summary_path=summary_file,
+                )
+            self.assertEqual(status, 0)
+            self.assertIn("%0A%25evil", out.getvalue())
+            self.assertNotIn("\n%evil", out.getvalue())
+            summary_text = summary_file.read_text(encoding="utf-8")
+            self.assertIn("\\|bad", summary_text)
+            self.assertIn("| Direct changed tests | 0 | 0 | none |", summary_text)
+            self.assertIn("| Intra-package impacted race | 0 | 0 | capped (0 runnable) |", summary_text)
+
+    def test_edited_only_head_respects_impacted_reserve(self):
+        package = "example.test/internal/proxy"
+        direct = [{"package": "./internal/proxy", "file": "internal/proxy/a_test.go", "name": "TestEdited", "new": False}]
+        impacted = [{"package": "./internal/proxy", "file": "internal/proxy/b_test.go", "name": "TestImpacted", "reason": "impl_impact"}]
+        plan = {
+            "trees": {"proxy": {"TestEdited": 10.0}},
+            "names": {tree: ([] if tree != "proxy" else ["TestEdited"]) for tree in planner.TEST_SPLITS},
+            "packages": {},
+            "inventory": [package],
+        }
+        commands = []
+
+        def fake_run(command, stream, root, remaining):
+            commands.append(list(command))
+            name = "TestImpacted" if any("TestImpacted" in arg for arg in command) else "TestEdited"
+            for event in (
+                {"Action": "run", "Test": name},
+                {"Action": "pass", "Test": name, "Elapsed": 1.0},
+                {"Action": "pass", "Elapsed": 1.0},
+            ):
+                stream.write(json.dumps({"Package": package, **event}) + "\n")
+            return 0
+
+        def fake_resolve(items, tags, import_paths=None):
+            if import_paths is not None:
+                for item in items:
+                    import_paths[item["package"]] = package
+            return {package: sorted({item["name"] for item in items})}
+
+        with tempfile.TemporaryDirectory() as directory:
+            summary_file = Path(directory) / "edited-reserve.md"
+            with patch.object(planner, "measurement_base", return_value=nullcontext(Path("base"))), \
+                 patch.object(planner, "runnable_changed_tests", side_effect=fake_resolve), \
+                 patch.object(planner, "prediction_plan", return_value=plan), \
+                 patch.object(planner, "list_packages", return_value=[package]) as list_pkgs, \
+                 patch.object(planner, "run_measurement", side_effect=fake_run), \
+                 patch.object(planner, "base_pair_needed", return_value=False), \
+                 patch.object(planner, "check_budget", return_value=0), \
+                 redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                # Remaining time equals IMPACTED_RESERVE_SECONDS + 10s, so edited-only
+                # direct head waits until impacted has run with the full reserve.
+                status = planner.measure_changed_tests(
+                    direct, "", Path(directory) / "changed.json", "base-sha",
+                    deadline_seconds=planner.IMPACTED_RESERVE_SECONDS + 10.0,
+                    clock=lambda: 0.0,
+                    impacted=impacted, truncated=[], summary_path=summary_file,
+                )
+            self.assertEqual(status, 0)
+            self.assertEqual(len(commands), 2)
+            self.assertIn("-run=^(?:TestEdited)$", commands[1])
+            self.assertIn("-run=^(?:TestImpacted)$", commands[0])
+            self.assertLessEqual(list_pkgs.call_args.kwargs["timeout"], 10.0)
+            self.assertIn("| Direct changed tests | 1 | 1 | passed |", summary_file.read_text(encoding="utf-8"))
+
+        # Base discovery timeout with impacted tests falls back to recorded weights
+        # and still runs impacted tests cleanly.
+        commands.clear()
+        with tempfile.TemporaryDirectory() as directory:
+            summary_file = Path(directory) / "discovery-timeout.md"
+            with patch.object(planner, "measurement_base", return_value=nullcontext(Path("base"))), \
+                 patch.object(planner, "runnable_changed_tests", side_effect=fake_resolve), \
+                 patch.object(planner, "prediction_plan", return_value=plan), \
+                 patch.object(planner, "list_packages", side_effect=ValueError("changed-test measurement timeout: package discovery")), \
+                 patch.object(planner, "run_measurement", side_effect=fake_run), \
+                 patch.object(planner, "base_pair_needed", return_value=False), \
+                 patch.object(planner, "check_budget", return_value=0), \
+                 redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                status = planner.measure_changed_tests(
+                    direct, "", Path(directory) / "changed.json", "base-sha",
+                    deadline_seconds=planner.IMPACTED_RESERVE_SECONDS + 10.0,
+                    clock=lambda: 0.0,
+                    impacted=impacted, truncated=[], summary_path=summary_file,
+                )
+            self.assertEqual(status, 0)
+            self.assertEqual(len(commands), 2)
+            self.assertIn("-run=^(?:TestEdited)$", commands[1])
+            self.assertIn("-run=^(?:TestImpacted)$", commands[0])
+
+        # Crossing the start floor between the outer check and measured_selection defers
+        # optional edited-only measurements rather than failing the job.
+        commands.clear()
+        ticks = iter([0.0, 0.0, 0.0, 5.0, 15.0, 15.0, 15.0, 15.0, 15.0])
+        with tempfile.TemporaryDirectory() as directory:
+            summary_file = Path(directory) / "clock-cross.md"
+            with patch.object(planner, "measurement_base", return_value=nullcontext(Path("base"))), \
+                 patch.object(planner, "runnable_changed_tests", side_effect=fake_resolve), \
+                 patch.object(planner, "prediction_plan", return_value=plan), \
+                 patch.object(planner, "list_packages", return_value=[package]), \
+                 patch.object(planner, "run_measurement", side_effect=fake_run), \
+                 patch.object(planner, "base_pair_needed", return_value=False), \
+                 patch.object(planner, "check_budget", return_value=0), \
+                 redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                status = planner.measure_changed_tests(
+                    direct, "", Path(directory) / "changed.json", "base-sha",
+                    deadline_seconds=planner.IMPACTED_RESERVE_SECONDS + planner.MEASURE_MIN_START_SECONDS + 10.0,
+                    clock=lambda: next(ticks, 15.0),
+                    impacted=impacted, truncated=[], summary_path=summary_file,
+                )
+            self.assertEqual(status, 0)
+            self.assertEqual(len(commands), 2)
+            self.assertIn("-run=^(?:TestEdited)$", commands[1])
+            self.assertIn("-run=^(?:TestImpacted)$", commands[0])
+
+        with patch.object(planner.sys, "argv", ["ci_test_packages.py", "--include-impacted"]), \
+             redirect_stderr(io.StringIO()) as err:
+            with self.assertRaises(SystemExit) as ctx:
+                planner.main()
+            self.assertEqual(ctx.exception.code, 2)
+            self.assertIn("--include-impacted needs --changed-tests-base", err.getvalue())
+
+    def test_workflow_wires_go_diff_and_include_impacted(self):
+        workflow = (planner.ROOT / ".github/workflows/ci.yaml").read_text(encoding="utf-8")
+        self.assertIn("-- '*.go'", workflow)
+        self.assertIn("--include-impacted --measure-changed-tests", workflow)
+        self.assertIn('--max-test-seconds "$TEST_CEILING_SECONDS"', workflow)
+        self.assertIn('--warn-test-seconds "$EARLY_CEILING_SECONDS"', workflow)
+        self.assertIn("EARLY_CEILING_SECONDS: '180'", workflow)
+        shard_script = (planner.ROOT / "scripts/ci_race_shard.sh").read_text(encoding="utf-8")
+        self.assertIn('early_ceiling="${EARLY_CEILING_SECONDS:-180}"', shard_script)
+        self.assertIn('--warn-test-seconds "$early_ceiling"', shard_script)
+
+    def test_near_ceiling_heavy_tree_map_matches_planner(self):
+        source = (planner.ROOT / "scripts/ci_changed_tests.go").read_text(encoding="utf-8")
+        for tree, root_dir in planner.HEAVY_TREES.items():
+            scope = planner.TREE_SCOPE.get(tree, "tree")
+            pattern = f'"{tree}":'
+            self.assertIn(pattern, source)
+            self.assertIn(f'root: "{root_dir}", scope: "{scope}"', source)
+
+    def test_near_ceiling_consumer_selected_only_for_semantic_dep_changes_and_capped(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            durations_path = root / "durations.json"
+            durations_path.write_text(json.dumps({
+                "trees": {
+                    "mcp": {
+                        "TestSlowestConsumer": 271.9,
+                        "TestSecondSlowConsumer": 220.0,
+                        "TestBelowThreshold": 179.9,
+                    },
+                    "proxy": {
+                        "TestProxySlowConsumer": 205.0,
+                    },
+                    "runtime": {
+                        "TestRuntimeSlowConsumer": 190.0,
+                    },
+                }
+            }), encoding="utf-8")
+            git = self._init_repo(root, {
+                "go.mod": "module example.test/fixture\n\ngo 1.26\n",
+                "internal/scanner/scan.go": "package scanner\nfunc Scan() int { return 1 }\n",
+                "internal/scanner/scan_test.go": "package scanner\nimport \"testing\"\nfunc TestScan(t *testing.T) { _ = Scan() }\n",
+                "internal/unrelated/other.go": "package unrelated\nfunc Other() int { return 1 }\n",
+                "internal/mcp/a2a_test.go": (
+                    "package mcp\nimport (\n\t\"testing\"\n\t\"example.test/fixture/internal/scanner\"\n)\n"
+                    "func TestSlowestConsumer(t *testing.T) { _ = scanner.Scan() }\n"
+                    "func TestSecondSlowConsumer(t *testing.T) { _ = scanner.Scan() }\n"
+                    "func TestBelowThreshold(t *testing.T) { _ = scanner.Scan() }\n"
+                ),
+                "internal/proxy/proxy_test.go": (
+                    "package proxy\nimport (\n\t\"testing\"\n\t\"example.test/fixture/internal/scanner\"\n)\n"
+                    "func TestProxySlowConsumer(t *testing.T) { _ = scanner.Scan() }\n"
+                ),
+                "internal/cli/runtime/rt_test.go": (
+                    "package runtime\nimport (\n\t\"testing\"\n\t\"example.test/fixture/internal/scanner\"\n)\n"
+                    "func TestRuntimeSlowConsumer(t *testing.T) { _ = scanner.Scan() }\n"
+                ),
+            })
+
+            # 1. Comment-only edit in dependency selects no near-ceiling consumer.
+            (root / "internal/scanner/scan.go").write_text("package scanner\n// comment only\nfunc Scan() int { return 1 }\n")
+            git("add", ".")
+            git("commit", "-m", "comment-only")
+            sel = json.loads(self._select(root, "--durations-file", str(durations_path)).stdout)
+            self.assertEqual([x for x in sel["impacted"] if x["reason"] == "near_ceiling_consumer"], [])
+
+            # 2. Test-only edit in dependency selects no near-ceiling consumer.
+            (root / "internal/scanner/scan_test.go").write_text(
+                "package scanner\nimport \"testing\"\nfunc TestScan(t *testing.T) { if Scan() != 1 { t.Fail() } }\n"
+            )
+            git("add", ".")
+            git("commit", "-m", "test-only")
+            sel = json.loads(self._select(root, "--durations-file", str(durations_path)).stdout)
+            self.assertEqual([x for x in sel["impacted"] if x["reason"] == "near_ceiling_consumer"], [])
+
+            # 3. Unrelated package impl edit selects no near-ceiling consumer.
+            (root / "internal/unrelated/other.go").write_text("package unrelated\nfunc Other() int { return 2 }\n")
+            git("add", ".")
+            git("commit", "-m", "unrelated")
+            sel = json.loads(self._select(root, "--durations-file", str(durations_path)).stdout)
+            self.assertEqual([x for x in sel["impacted"] if x["reason"] == "near_ceiling_consumer"], [])
+
+            # 4. Semantic impl edit in scanner selects slowest near-ceiling consumers
+            # respecting per-package (1) and total (2) caps and reporting near_ceiling_cap.
+            (root / "internal/scanner/scan.go").write_text("package scanner\nfunc Scan() int { return 2 }\n")
+            git("add", ".")
+            git("commit", "-m", "scanner-impl")
+            sel = json.loads(self._select(root, "--durations-file", str(durations_path)).stdout)
+            near = [x for x in sel["impacted"] if x["reason"] == "near_ceiling_consumer"]
+            self.assertEqual(
+                [(x["package"], x["name"]) for x in near],
+                [("./internal/mcp", "TestSlowestConsumer"), ("./internal/proxy", "TestProxySlowConsumer")],
+            )
+            near_trunc = [x for x in sel["truncated"] if x["reason"] == "near_ceiling_cap"]
+            self.assertEqual(
+                [(x["package"], x["selected"], x["total_candidates"]) for x in near_trunc],
+                [("./internal/cli/runtime", 0, 1), ("./internal/mcp", 1, 2)],
+            )
+
+            # 5. Malformed or negative weights fail closed.
+            bad_path = root / "bad.json"
+            bad_path.write_text('{"trees": {"mcp": {"TestSlowestConsumer": -5}}}', encoding="utf-8")
+            bad = self._select(root, "--durations-file", str(bad_path), check=False)
+            self.assertNotEqual(bad.returncode, 0)
+
+    def test_near_ceiling_consumer_respects_build_tags_and_dedupes_direct(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            durations_path = root / "durations.json"
+            durations_path.write_text(json.dumps({
+                "trees": {
+                    "mcp": {
+                        "TestEnterpriseSlow": 250.0,
+                        "TestSharedSlow": 240.0,
+                    },
+                }
+            }), encoding="utf-8")
+            git = self._init_repo(root, {
+                "go.mod": "module example.test/fixture\n\ngo 1.26\n",
+                "internal/scanner/scan.go": "package scanner\nfunc Scan() int { return 1 }\n",
+                "internal/mcp/ent_test.go": (
+                    "//go:build enterprise\n\npackage mcp\nimport (\n\t\"testing\"\n\t\"example.test/fixture/internal/scanner\"\n)\n"
+                    "func TestEnterpriseSlow(t *testing.T) { _ = scanner.Scan() }\n"
+                ),
+                "internal/mcp/oss_test.go": (
+                    "package mcp\nimport (\n\t\"testing\"\n\t\"example.test/fixture/internal/scanner\"\n)\n"
+                    "func TestSharedSlow(t *testing.T) { _ = scanner.Scan() }\n"
+                ),
+            })
+            (root / "internal/scanner/scan.go").write_text("package scanner\nfunc Scan() int { return 2 }\n")
+            (root / "internal/mcp/oss_test.go").write_text(
+                "package mcp\nimport (\n\t\"testing\"\n\t\"example.test/fixture/internal/scanner\"\n)\n"
+                "func TestSharedSlow(t *testing.T) { if scanner.Scan() != 2 { t.Fail() } }\n"
+            )
+            git("add", ".")
+            git("commit", "-m", "scanner-and-direct")
+
+            # OSS excludes enterprise test and does not duplicate direct TestSharedSlow.
+            oss = json.loads(self._select(root, "--durations-file", str(durations_path)).stdout)
+            self.assertEqual([x["name"] for x in oss["direct"]], ["TestSharedSlow"])
+            self.assertEqual([x for x in oss["impacted"] if x["reason"] == "near_ceiling_consumer"], [])
+
+            # Enterprise selects TestEnterpriseSlow without duplicating TestSharedSlow.
+            ent = json.loads(self._select(root, "--tags", "enterprise", "--durations-file", str(durations_path)).stdout)
+            self.assertEqual(
+                [(x["name"], x["reason"]) for x in ent["impacted"] if x["reason"] == "near_ceiling_consumer"],
+                [("TestEnterpriseSlow", "near_ceiling_consumer")],
+            )
+
+    def test_near_ceiling_consumer_detects_blank_import_and_initializer_changes(self):
+        for changed_source in (
+            "package lib\nimport _ \"example.test/fixture/internal/side\"\nfunc F() int { return 1 }\n",
+            "package lib\nimport \"example.test/fixture/internal/side\"\nvar _ = side.Init()\nfunc F() int { return 1 }\n",
+        ):
+            with self.subTest(changed_source=changed_source), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                durations_path = root / "durations.json"
+                durations_path.write_text(json.dumps({
+                    "trees": {"mcp": {"TestSlowConsumer": 220.0}},
+                }), encoding="utf-8")
+                git = self._init_repo(root, {
+                    "go.mod": "module example.test/fixture\n\ngo 1.26\n",
+                    "internal/lib/lib.go": "package lib\nfunc F() int { return 1 }\n",
+                    "internal/side/side.go": "package side\nfunc Init() int { return 1 }\n",
+                    "internal/mcp/consumer_test.go": (
+                        "package mcp\nimport (\n\t\"testing\"\n"
+                        "\t\"example.test/fixture/internal/lib\"\n)\n"
+                        "func TestSlowConsumer(t *testing.T) { if lib.F() != 1 { t.Fatal(\"bad\") } }\n"
+                    ),
+                })
+                (root / "internal/lib/lib.go").write_text(changed_source, encoding="utf-8")
+                git("add", ".")
+                git("commit", "-m", "package initialization changed")
+                selected = json.loads(
+                    self._select(root, "--durations-file", str(durations_path)).stdout
+                )
+                self.assertEqual(
+                    [(item["package"], item["name"], item["reason"])
+                     for item in selected["impacted"]],
+                    [("./internal/mcp", "TestSlowConsumer", "near_ceiling_consumer")],
+                )
+
+    def test_compile_time_blank_var_assertion_does_not_flood_init_impact_and_runtime_blank_vars_trigger_consumers(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            durations_path = root / "durations.json"
+            durations_path.write_text(json.dumps({
+                "trees": {"mcp": {"TestSlowConsumer": 220.0}},
+            }), encoding="utf-8")
+            git = self._init_repo(root, {
+                "go.mod": "module example.test/fixture\n\ngo 1.26\n",
+                "internal/lib/lib.go": (
+                    "package lib\ntype I interface{ F() int }\ntype T struct{}\n"
+                    "var fn = func(*int) int { return 9 }\n"
+                    "var ptr = &fn\n"
+                    "func (*T) F() int { return 1 }\n"
+                ),
+                "internal/lib/lib_test.go": (
+                    "package lib\nimport \"testing\"\nfunc TestUnrelated(t *testing.T) {}\n"
+                ),
+                "internal/mcp/consumer_test.go": (
+                    "package mcp\nimport (\n\t\"testing\"\n"
+                    "\t\"example.test/fixture/internal/lib\"\n)\n"
+                    "func TestSlowConsumer(t *testing.T) { var x lib.T; _ = x.F() }\n"
+                ),
+            })
+            # Adding `var _ I = (*T)(nil)` must NEVER flood intra-package init_impact.
+            (root / "internal/lib/lib.go").write_text(
+                "package lib\ntype I interface{ F() int }\ntype T struct{}\n"
+                "var fn = func(*int) int { return 9 }\n"
+                "var ptr = &fn\n"
+                "var _ I = (*T)(nil)\nfunc (*T) F() int { return 1 }\n"
+            )
+            git("add", ".")
+            git("commit", "-m", "add compile-time interface check")
+            selected = json.loads(
+                self._select(root, "--durations-file", str(durations_path)).stdout
+            )
+            self.assertEqual(selected["direct"], [])
+            self.assertEqual(
+                [x for x in selected["impacted"] if x["package"] == "./internal/lib"],
+                [],
+            )
+
+            # Adding ONLY `var _ int = (*ptr)(nil)` (with ptr already declared in base)
+            # must trigger near_ceiling_consumer without flooding intra-package init_impact.
+            (root / "internal/lib/lib.go").write_text(
+                "package lib\ntype I interface{ F() int }\ntype T struct{}\n"
+                "var fn = func(*int) int { return 9 }\n"
+                "var ptr = &fn\n"
+                "var _ I = (*T)(nil)\nvar _ int = (*ptr)(nil)\nfunc (*T) F() int { return 1 }\n"
+            )
+            git("add", ".")
+            git("commit", "-m", "add typed deref runtime blank var only")
+            selected = json.loads(
+                self._select(root, "--durations-file", str(durations_path)).stdout
+            )
+            self.assertEqual(
+                [x for x in selected["impacted"] if x["package"] == "./internal/lib"],
+                [],
+            )
+            self.assertEqual(
+                [(item["package"], item["name"], item["reason"])
+                 for item in selected["impacted"] if item["reason"] == "near_ceiling_consumer"],
+                [("./internal/mcp", "TestSlowConsumer", "near_ceiling_consumer")],
+            )
+
+            # Swapping declaration order of package-level blank and named initializers
+            # changes Go init execution order and must trigger near_ceiling_consumer.
+            (root / "internal/lib/lib.go").write_text(
+                "package lib\ntype I interface{ F() int }\ntype T struct{}\n"
+                "var state int\n"
+                "func set(v int) int { state = v; return v }\n"
+                "var _ = set(1)\n"
+                "var other = set(2)\n"
+                "func (*T) F() int { return state }\n"
+            )
+            git("add", ".")
+            git("commit", "-m", "ordered initializers base")
+            (root / "internal/lib/lib.go").write_text(
+                "package lib\ntype I interface{ F() int }\ntype T struct{}\n"
+                "var state int\n"
+                "func set(v int) int { state = v; return v }\n"
+                "var other = set(2)\n"
+                "var _ = set(1)\n"
+                "func (*T) F() int { return state }\n"
+            )
+            git("add", ".")
+            git("commit", "-m", "swap blank and named initializer order")
+            selected = json.loads(
+                self._select(root, "--durations-file", str(durations_path)).stdout
+            )
+            self.assertEqual(
+                [(item["package"], item["name"], item["reason"])
+                 for item in selected["impacted"] if item["reason"] == "near_ceiling_consumer"],
+                [("./internal/mcp", "TestSlowConsumer", "near_ceiling_consumer")],
+            )
+
+    def test_named_import_retargeting_triggers_near_ceiling_without_init_flood(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            durations_path = root / "durations.json"
+            durations_path.write_text(json.dumps({
+                "trees": {"mcp": {"TestSlowConsumer": 220.0}},
+            }), encoding="utf-8")
+            git = self._init_repo(root, {
+                "go.mod": "module example.test/fixture\n\ngo 1.26\n",
+                "internal/v1/b.go": "package backend\nfunc F() int { return 1 }\n",
+                "internal/v2/b.go": "package backend\nfunc F() int { return 2 }\n",
+                "internal/lib/lib.go": (
+                    "package lib\nimport backend \"example.test/fixture/internal/v1\"\n"
+                    "func F() int { return backend.F() }\n"
+                ),
+                "internal/lib/other.go": (
+                    "package lib\nimport backend \"example.test/fixture/internal/v2\"\n"
+                    "func G() int { return backend.F() }\n"
+                ),
+                "internal/lib/lib_test.go": (
+                    "package lib\nimport \"testing\"\nfunc TestUnrelated(t *testing.T) {}\n"
+                ),
+                "internal/mcp/consumer_test.go": (
+                    "package mcp\nimport (\n\t\"testing\"\n"
+                    "\t\"example.test/fixture/internal/lib\"\n)\n"
+                    "func TestSlowConsumer(t *testing.T) { _ = lib.F() }\n"
+                ),
+            })
+            # Swapping file-local imports preserves the package-wide multiset but changes F()/G().
+            (root / "internal/lib/lib.go").write_text(
+                "package lib\nimport backend \"example.test/fixture/internal/v2\"\n"
+                "func F() int { return backend.F() }\n"
+            )
+            (root / "internal/lib/other.go").write_text(
+                "package lib\nimport backend \"example.test/fixture/internal/v1\"\n"
+                "func G() int { return backend.F() }\n"
+            )
+            git("add", ".")
+            git("commit", "-m", "swap file-local named imports")
+            selected = json.loads(
+                self._select(root, "--durations-file", str(durations_path)).stdout
+            )
+            self.assertEqual(
+                [(item["package"], item["name"], item["reason"])
+                 for item in selected["impacted"]],
+                [("./internal/mcp", "TestSlowConsumer", "near_ceiling_consumer")],
+            )
+
+    def test_deadline_killed_partial_head_stream_still_enforces_per_test_ceiling(self):
+        pkg = "example.test/internal/mcp"
+        direct = [
+            {"package": "./internal/mcp", "file": "internal/mcp/a_test.go", "name": "TestOver", "new": False},
+            {"package": "./internal/mcp", "file": "internal/mcp/a_test.go", "name": "TestStillRunning", "new": False},
+        ]
+        plan = {
+            "trees": {"mcp": {"TestOver": 100.0, "TestStillRunning": 10.0}},
+            "names": {tree: (["TestOver", "TestStillRunning"] if tree == "mcp" else []) for tree in planner.TEST_SPLITS},
+            "packages": {},
+            "inventory": [pkg],
+        }
+
+        def resolve_direct(tests, tags, import_paths):
+            import_paths["./internal/mcp"] = pkg
+            return {pkg: ["TestOver", "TestStillRunning"]}
+
+        def run_partial_then_timeout(command, stream, root, remaining):
+            # TestOver completes over 300s before SIGKILL truncates the stream mid-UTF-8.
+            for event in (
+                {"Action": "run", "Test": "TestOver"},
+                {"Action": "pass", "Test": "TestOver", "Elapsed": 325.0},
+                {"Action": "run", "Test": "TestStillRunning"},
+            ):
+                stream.write(json.dumps({"Package": pkg, **event}) + "\n")
+            stream.flush()
+            with open(stream.name, "ab") as raw:
+                raw.write(b'{"Action":"output","Output":"\xe2\x82')
+            raise planner.MeasurementDeadline("changed-test measurement timeout")
+
+        with tempfile.TemporaryDirectory() as directory:
+            summary_file = Path(directory) / "partial-summary.md"
+            with patch.object(planner, "measurement_base", return_value=nullcontext(Path("base"))), \
+                 patch.object(planner, "runnable_changed_tests", side_effect=resolve_direct), \
+                 patch.object(planner, "prediction_plan", return_value=plan), \
+                 patch.object(planner, "list_packages", return_value=[pkg]), \
+                 patch.object(planner, "run_measurement", side_effect=run_partial_then_timeout), \
+                 redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()):
+                status = planner.measure_changed_tests(
+                    direct, "", Path(directory) / "changed.json", "base-sha",
+                    summary_path=summary_file,
+                    max_test_seconds=300.0,
+                    warn_test_seconds=180.0,
+                )
+            self.assertEqual(status, 3)
+            self.assertIn("::error title=Test over its time ceiling::", out.getvalue())
+            self.assertIn("over test ceiling", summary_file.read_text(encoding="utf-8"))
+
+        # Impacted-run deadline kill mid-UTF-8 still emits incomplete diagnosis cleanly.
+        def run_impacted_utf8_timeout(command, stream, root, remaining):
+            stream.write(json.dumps({"Package": pkg, "Action": "run", "Test": "TestOver"}) + "\n")
+            stream.flush()
+            with open(stream.fileno(), "ab", closefd=False) as raw:
+                raw.write(b'{"Action":"output","Output":"\xe2\x82')
+            raise planner.MeasurementDeadline("changed-test measurement timeout")
+
+        with tempfile.TemporaryDirectory() as directory:
+            summary_file = Path(directory) / "impacted-utf8-summary.md"
+            with patch.object(planner, "run_measurement", side_effect=run_impacted_utf8_timeout), \
+                 redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as err:
+                status = planner.run_impacted_race_tests(
+                    {pkg: ["TestOver"]}, [], "", lambda: 300.0,
+                    summary_path=summary_file,
+                    max_test_seconds=300.0,
+                    warn_test_seconds=180.0,
+                )
+            self.assertEqual(status, 1)
+            self.assertIn("Impacted race pass incomplete", err.getvalue())
+            self.assertIn("incomplete", summary_file.read_text(encoding="utf-8"))
+
+    def test_measure_and_impacted_enforce_per_test_ceiling_and_early_warning(self):
+        # Impacted test over 300s fails closed; 210s warns and passes.
+        resolved = {"example.test/internal/mcp": ["TestSlowConsumer"]}
+        for elapsed, expected_status, expected_marker in (
+            (327.3, 1, "::error title=Test over its time ceiling::"),
+            (210.0, 0, "::warning title=Test nearing its time ceiling::"),
+        ):
+            def write_events(command, stream, root, remaining, elapsed=elapsed):
+                pkg = command[-1]
+                for event in (
+                    {"Action": "run", "Test": "TestSlowConsumer"},
+                    {"Action": "pass", "Test": "TestSlowConsumer", "Elapsed": elapsed},
+                    {"Action": "pass", "Elapsed": elapsed},
+                ):
+                    stream.write(json.dumps({"Package": pkg, **event}) + "\n")
+                return 0
+
+            with tempfile.TemporaryDirectory() as directory:
+                summary_file = Path(directory) / "summary.md"
+                with patch.object(planner, "run_measurement", side_effect=write_events), \
+                     redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()):
+                    status = planner.run_impacted_race_tests(
+                        resolved, [], "", lambda: 400.0,
+                        summary_path=summary_file,
+                        max_test_seconds=300.0,
+                        warn_test_seconds=180.0,
+                    )
+                self.assertEqual(status, expected_status)
+                self.assertIn(expected_marker, out.getvalue())
+
+        # Direct head test over 300s fails closed even when shard budget fits.
+        pkg = "example.test/internal/mcp"
+        direct = [{"package": "./internal/mcp", "file": "internal/mcp/a_test.go", "name": "TestDirectSlow", "new": False}]
+        plan = {
+            "trees": {"mcp": {"TestDirectSlow": 350.0}},
+            "names": {tree: (["TestDirectSlow"] if tree == "mcp" else []) for tree in planner.TEST_SPLITS},
+            "packages": {},
+            "inventory": [pkg],
+        }
+
+        def resolve_direct(tests, tags, import_paths):
+            import_paths["./internal/mcp"] = pkg
+            return {pkg: ["TestDirectSlow"]}
+
+        def run_direct(command, stream, root, remaining):
+            for event in (
+                {"Action": "run", "Test": "TestDirectSlow"},
+                {"Action": "pass", "Test": "TestDirectSlow", "Elapsed": 325.0},
+                {"Action": "pass", "Elapsed": 325.0},
+            ):
+                stream.write(json.dumps({"Package": pkg, **event}) + "\n")
+            return 0
+
+        with tempfile.TemporaryDirectory() as directory:
+            summary_file = Path(directory) / "direct-summary.md"
+            with patch.object(planner, "measurement_base", return_value=nullcontext(Path("base"))), \
+                 patch.object(planner, "runnable_changed_tests", side_effect=resolve_direct), \
+                 patch.object(planner, "prediction_plan", return_value=plan), \
+                 patch.object(planner, "list_packages", return_value=[pkg]), \
+                 patch.object(planner, "run_measurement", side_effect=run_direct), \
+                 redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()):
+                status = planner.measure_changed_tests(
+                    direct, "", Path(directory) / "changed.json", "base-sha",
+                    summary_path=summary_file,
+                    max_test_seconds=300.0,
+                    warn_test_seconds=180.0,
+                )
+            self.assertEqual(status, 3)
+            self.assertIn("::error title=Test over its time ceiling::", out.getvalue())
+            self.assertIn("over test ceiling", summary_file.read_text(encoding="utf-8"))
+
+    def test_deadline_killed_started_head_test_enforces_ceiling_without_blocking_fast_timeout(self):
+        pkg = "example.test/internal/mcp"
+        direct = [
+            {"package": "./internal/mcp", "file": "internal/mcp/a_test.go", "name": "TestHung", "new": False},
+            {"package": "./internal/mcp", "file": "internal/mcp/a_test.go", "name": "TestPaused", "new": False},
+        ]
+        plan = {
+            "trees": {"mcp": {"TestHung": 100.0, "TestPaused": 10.0}},
+            "names": {tree: (["TestHung", "TestPaused"] if tree == "mcp" else []) for tree in planner.TEST_SPLITS},
+            "packages": {},
+            "inventory": [pkg],
+        }
+
+        def resolve_direct(tests, tags, import_paths):
+            import_paths["./internal/mcp"] = pkg
+            return {pkg: ["TestHung", "TestPaused"]}
+
+        # Case 1: started test killed after >300s monotonic subprocess lifetime fails closed
+        # (including when parallel grandchildren or parent cleanup are still active).
+        now = [0.0]
+
+        def run_hung_clock(command, stream, root, remaining):
+            for event in (
+                {"Action": "run", "Test": "TestHung"},
+                {"Action": "run", "Test": "TestHung/serial"},
+                {"Action": "run", "Test": "TestHung/serial/grandchild"},
+                {"Action": "pause", "Test": "TestHung/serial/grandchild"},
+                {"Action": "cont", "Test": "TestHung/serial/grandchild"},
+            ):
+                stream.write(json.dumps({"Package": pkg, **event}) + "\n")
+            stream.flush()
+            now[0] += 325.0
+            raise planner.MeasurementDeadline("changed-test measurement timeout")
+
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(planner, "measurement_base", return_value=nullcontext(Path("base"))), \
+                 patch.object(planner, "runnable_changed_tests", side_effect=resolve_direct), \
+                 patch.object(planner, "prediction_plan", return_value=plan), \
+                 patch.object(planner, "list_packages", return_value=[pkg]), \
+                 patch.object(planner, "run_measurement", side_effect=run_hung_clock), \
+                 redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()):
+                status = planner.measure_changed_tests(
+                    direct, "", Path(directory) / "changed.json", "base-sha",
+                    clock=lambda: now[0],
+                    max_test_seconds=300.0,
+                    warn_test_seconds=180.0,
+                )
+            self.assertEqual(status, 3)
+            self.assertIn("::error title=Unfinished test killed after package deadline::", out.getvalue())
+            self.assertIn("TestHung", out.getvalue())
+
+        # Case 2: compilation-only deadline (>300s, no test started) preserves recorded-weight fallback.
+        compile_now = [0.0]
+
+        def run_compile_timeout(command, stream, root, remaining):
+            stream.write(json.dumps({"Package": pkg, "Action": "start"}) + "\n")
+            stream.flush()
+            compile_now[0] += 325.0
+            raise planner.MeasurementDeadline("changed-test measurement timeout")
+
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(planner, "measurement_base", return_value=nullcontext(Path("base"))), \
+                 patch.object(planner, "runnable_changed_tests", side_effect=resolve_direct), \
+                 patch.object(planner, "prediction_plan", return_value=plan), \
+                 patch.object(planner, "list_packages", return_value=[pkg]), \
+                 patch.object(planner, "run_measurement", side_effect=run_compile_timeout), \
+                 redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()):
+                status = planner.measure_changed_tests(
+                    direct, "", Path(directory) / "changed.json", "base-sha",
+                    clock=lambda: compile_now[0],
+                    max_test_seconds=300.0,
+                    warn_test_seconds=180.0,
+                )
+            self.assertEqual(status, 0)
+            self.assertNotIn("Unfinished test killed after package deadline", out.getvalue())
+
+        # Case 3 (R8 F4): pre-launch work + 298s subprocess lifetime + forward JSON Time jump
+        # stays <= 300s and preserves recorded-weight fallback.
+        jump_now = [0.0]
+
+        def run_under_ceiling_with_clock_jump(command, stream, root, remaining):
+            for event in (
+                {"Action": "run", "Test": "TestHung", "Time": "2026-01-01T00:00:00.000000000Z"},
+                {"Action": "output", "Test": "TestHung", "Time": "2026-01-01T00:08:24.000000000Z", "Output": "clock jumped\n"},
+            ):
+                stream.write(json.dumps({"Package": pkg, **event}) + "\n")
+            stream.flush()
+            jump_now[0] += 298.0
+            raise planner.MeasurementDeadline("changed-test measurement timeout", elapsed=298.0)
+
+        def slow_prelaunch_clock():
+            # Simulate pre-launch work consuming 4s before run_measurement starts.
+            if jump_now[0] < 4.0:
+                jump_now[0] += 2.0
+            return jump_now[0]
+
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(planner, "measurement_base", return_value=nullcontext(Path("base"))), \
+                 patch.object(planner, "runnable_changed_tests", side_effect=resolve_direct), \
+                 patch.object(planner, "prediction_plan", return_value=plan), \
+                 patch.object(planner, "list_packages", return_value=[pkg]), \
+                 patch.object(planner, "run_measurement", side_effect=run_under_ceiling_with_clock_jump), \
+                 redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()):
+                status = planner.measure_changed_tests(
+                    direct, "", Path(directory) / "changed.json", "base-sha",
+                    clock=slow_prelaunch_clock,
+                    max_test_seconds=300.0,
+                    warn_test_seconds=180.0,
+                )
+            self.assertEqual(status, 0)
+            self.assertNotIn("Unfinished test killed after package deadline", out.getvalue())
+
+        # Case 4 (R8 F3): an earlier direct head package completing over 300s emits its ceiling
+        # error immediately even when a later direct head package fails.
+        pkg2 = "example.test/internal/proxy"
+        two_direct = [
+            {"package": "./internal/mcp", "file": "internal/mcp/a_test.go", "name": "TestHung", "new": False},
+            {"package": "./internal/proxy", "file": "internal/proxy/b_test.go", "name": "TestLaterFail", "new": False},
+        ]
+        two_plan = {
+            "trees": {"mcp": {"TestHung": 100.0}, "proxy": {"TestLaterFail": 10.0}},
+            "names": {
+                tree: (["TestHung"] if tree == "mcp" else (["TestLaterFail"] if tree == "proxy" else []))
+                for tree in planner.TEST_SPLITS
+            },
+            "packages": {},
+            "inventory": [pkg, pkg2],
+        }
+
+        def resolve_two(tests, tags, import_paths):
+            import_paths["./internal/mcp"] = pkg
+            import_paths["./internal/proxy"] = pkg2
+            return {pkg: ["TestHung"], pkg2: ["TestLaterFail"]}
+
+        def run_first_slow_second_fail(command, stream, root, remaining):
+            target = command[-1]
+            if target == pkg:
+                for event in (
+                    {"Action": "run", "Test": "TestHung"},
+                    {"Action": "pass", "Test": "TestHung", "Elapsed": 325.0},
+                    {"Action": "pass", "Elapsed": 325.0},
+                ):
+                    stream.write(json.dumps({"Package": pkg, **event}) + "\n")
+                return 0
+            stream.write(json.dumps({"Package": pkg2, "Action": "fail", "Test": "TestLaterFail", "Elapsed": 1.0}) + "\n")
+            stream.write(json.dumps({"Package": pkg2, "Action": "fail", "Elapsed": 1.0}) + "\n")
+            return 1
+
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(planner, "measurement_base", return_value=nullcontext(Path("base"))), \
+                 patch.object(planner, "runnable_changed_tests", side_effect=resolve_two), \
+                 patch.object(planner, "prediction_plan", return_value=two_plan), \
+                 patch.object(planner, "list_packages", return_value=[pkg, pkg2]), \
+                 patch.object(planner, "run_measurement", side_effect=run_first_slow_second_fail), \
+                 redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()):
+                with self.assertRaises(ValueError):
+                    planner.measure_changed_tests(
+                        two_direct, "", Path(directory) / "changed.json", "base-sha",
+                        max_test_seconds=300.0,
+                        warn_test_seconds=180.0,
+                    )
+            self.assertIn("::error title=Test over its time ceiling::", out.getvalue())
+            self.assertIn("TestHung", out.getvalue())
+
+        # Case 5 (R9 F1): unfinished test killed between 180s warning and 300s ceiling warns and preserves fallback.
+        warn_now = [0.0]
+
+        def run_warn_timeout(command, stream, root, remaining):
+            stream.write(json.dumps({"Package": pkg, "Action": "run", "Test": "TestHung"}) + "\n")
+            stream.flush()
+            warn_now[0] += 240.0
+            raise planner.MeasurementDeadline("changed-test measurement timeout", elapsed=240.0)
+
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(planner, "measurement_base", return_value=nullcontext(Path("base"))), \
+                 patch.object(planner, "runnable_changed_tests", side_effect=resolve_direct), \
+                 patch.object(planner, "prediction_plan", return_value=plan), \
+                 patch.object(planner, "list_packages", return_value=[pkg]), \
+                 patch.object(planner, "run_measurement", side_effect=run_warn_timeout), \
+                 redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()):
+                status = planner.measure_changed_tests(
+                    direct, "", Path(directory) / "changed.json", "base-sha",
+                    clock=lambda: warn_now[0],
+                    max_test_seconds=300.0,
+                    warn_test_seconds=180.0,
+                )
+            self.assertEqual(status, 0)
+            self.assertIn("::warning title=Unfinished test killed after package early warning::", out.getvalue())
+            self.assertIn("TestHung", out.getvalue())
+            self.assertNotIn("Unfinished test killed after package deadline", out.getvalue())
+
+        # Case 6 (R9 F2): run_measurement captures elapsed at SIGKILL before process.wait() reap latency.
+        clock_ticks = iter([100.0, 398.0, 402.0])
+
+        class _FakeProc:
+            pid = 424242
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def wait(self, timeout=None):
+                if timeout is not None:
+                    raise subprocess.TimeoutExpired(["go", "test"], timeout)
+                # Simulate reap wait consuming extra time after SIGKILL.
+                next(clock_ticks)
+                return -9
+
+        with patch.object(planner.subprocess, "Popen", return_value=_FakeProc()), \
+             patch.object(planner.os, "killpg") as mock_killpg, \
+             patch.object(planner.time, "monotonic", side_effect=lambda: next(clock_ticks)):
+            with self.assertRaises(planner.MeasurementDeadline) as raised:
+                planner.run_measurement(["go", "test"], io.StringIO(), Path("."), 298.0)
+        mock_killpg.assert_called_once_with(424242, planner.signal.SIGKILL)
+        self.assertEqual(raised.exception.elapsed, 298.0)
+
+    def test_direct_head_failure_and_new_test_deadline_still_emit_timing_annotations(self):
+        pkg = "example.test/internal/mcp"
+        direct_edited = [
+            {"package": "./internal/mcp", "file": "internal/mcp/a_test.go", "name": "TestNearCeiling", "new": False},
+            {"package": "./internal/mcp", "file": "internal/mcp/a_test.go", "name": "TestBroken", "new": False},
+        ]
+        plan = {
+            "trees": {"mcp": {"TestNearCeiling": 100.0, "TestBroken": 10.0}},
+            "names": {tree: (["TestNearCeiling", "TestBroken"] if tree == "mcp" else []) for tree in planner.TEST_SPLITS},
+            "packages": {},
+            "inventory": [pkg],
+        }
+
+        def resolve_edited(tests, tags, import_paths):
+            import_paths["./internal/mcp"] = pkg
+            return {pkg: ["TestNearCeiling", "TestBroken"]}
+
+        # Nonzero exit still emits early warning for completed 210s test before raising.
+        def run_nonzero(command, stream, root, remaining):
+            for event in (
+                {"Action": "run", "Test": "TestNearCeiling"},
+                {"Action": "pass", "Test": "TestNearCeiling", "Elapsed": 210.0},
+                {"Action": "run", "Test": "TestBroken"},
+                {"Action": "fail", "Test": "TestBroken", "Elapsed": 1.0},
+                {"Action": "fail", "Elapsed": 211.0},
+            ):
+                stream.write(json.dumps({"Package": pkg, **event}) + "\n")
+            return 1
+
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(planner, "measurement_base", return_value=nullcontext(Path("base"))), \
+                 patch.object(planner, "runnable_changed_tests", side_effect=resolve_edited), \
+                 patch.object(planner, "prediction_plan", return_value=plan), \
+                 patch.object(planner, "list_packages", return_value=[pkg]), \
+                 patch.object(planner, "run_measurement", side_effect=run_nonzero), \
+                 redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()):
+                with self.assertRaises(ValueError):
+                    planner.measure_changed_tests(
+                        direct_edited, "", Path(directory) / "changed.json", "base-sha",
+                        max_test_seconds=300.0,
+                        warn_test_seconds=180.0,
+                    )
+            self.assertIn("::warning title=Test nearing its time ceiling::", out.getvalue())
+            self.assertIn("TestNearCeiling", out.getvalue())
+
+        # Exit-0 missing package terminal still emits ceiling annotation for completed 325s test.
+        def run_missing_pkg_terminal(command, stream, root, remaining):
+            for event in (
+                {"Action": "run", "Test": "TestNearCeiling"},
+                {"Action": "pass", "Test": "TestNearCeiling", "Elapsed": 325.0},
+                {"Action": "run", "Test": "TestBroken"},
+                {"Action": "pass", "Test": "TestBroken", "Elapsed": 1.0},
+            ):
+                stream.write(json.dumps({"Package": pkg, **event}) + "\n")
+            return 0
+
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(planner, "measurement_base", return_value=nullcontext(Path("base"))), \
+                 patch.object(planner, "runnable_changed_tests", side_effect=resolve_edited), \
+                 patch.object(planner, "prediction_plan", return_value=plan), \
+                 patch.object(planner, "list_packages", return_value=[pkg]), \
+                 patch.object(planner, "run_measurement", side_effect=run_missing_pkg_terminal), \
+                 redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()):
+                with self.assertRaises(ValueError):
+                    planner.measure_changed_tests(
+                        direct_edited, "", Path(directory) / "changed.json", "base-sha",
+                        max_test_seconds=300.0,
+                        warn_test_seconds=180.0,
+                    )
+            self.assertIn("::error title=Test over its time ceiling::", out.getvalue())
+            self.assertIn("TestNearCeiling", out.getvalue())
+
+        # Deadline after flushed failure still emits early warning before raising.
+        def run_flushed_fail_then_deadline(command, stream, root, remaining):
+            for event in (
+                {"Action": "run", "Test": "TestNearCeiling"},
+                {"Action": "pass", "Test": "TestNearCeiling", "Elapsed": 210.0},
+                {"Action": "run", "Test": "TestBroken"},
+                {"Action": "fail", "Test": "TestBroken", "Elapsed": 1.0},
+            ):
+                stream.write(json.dumps({"Package": pkg, **event}) + "\n")
+            stream.flush()
+            raise planner.MeasurementDeadline("changed-test measurement timeout")
+
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(planner, "measurement_base", return_value=nullcontext(Path("base"))), \
+                 patch.object(planner, "runnable_changed_tests", side_effect=resolve_edited), \
+                 patch.object(planner, "prediction_plan", return_value=plan), \
+                 patch.object(planner, "list_packages", return_value=[pkg]), \
+                 patch.object(planner, "run_measurement", side_effect=run_flushed_fail_then_deadline), \
+                 redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()):
+                with self.assertRaises(ValueError):
+                    planner.measure_changed_tests(
+                        direct_edited, "", Path(directory) / "changed.json", "base-sha",
+                        max_test_seconds=300.0,
+                        warn_test_seconds=180.0,
+                    )
+            self.assertIn("::warning title=Test nearing its time ceiling::", out.getvalue())
+
+        # New-test deadline still emits ceiling annotation for started >300s test before propagating.
+        direct_new = [{"package": "./internal/mcp", "file": "internal/mcp/a_test.go", "name": "TestNewSlow", "new": True}]
+        new_now = [0.0]
+
+        def resolve_new(tests, tags, import_paths):
+            import_paths["./internal/mcp"] = pkg
+            return {pkg: ["TestNewSlow"]}
+
+        def run_new_deadline(command, stream, root, remaining):
+            stream.write(json.dumps({"Package": pkg, "Action": "run", "Test": "TestNewSlow"}) + "\n")
+            stream.flush()
+            new_now[0] += 325.0
+            raise planner.MeasurementDeadline("changed-test measurement timeout")
+
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(planner, "measurement_base", return_value=nullcontext(Path("base"))), \
+                 patch.object(planner, "runnable_changed_tests", side_effect=resolve_new), \
+                 patch.object(planner, "prediction_plan", return_value=plan), \
+                 patch.object(planner, "list_packages", return_value=[pkg]), \
+                 patch.object(planner, "run_measurement", side_effect=run_new_deadline), \
+                 redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()):
+                with self.assertRaises(planner.MeasurementDeadline):
+                    planner.measure_changed_tests(
+                        direct_new, "", Path(directory) / "changed.json", "base-sha",
+                        clock=lambda: new_now[0],
+                        max_test_seconds=300.0,
+                        warn_test_seconds=180.0,
+                    )
+            self.assertIn("::error title=Unfinished test killed after package deadline::", out.getvalue())
+            self.assertIn("TestNewSlow", out.getvalue())
+
+    def test_impacted_failure_deadline_and_skip_paths_enforce_duration_checks(self):
+        pkg = "example.test/internal/mcp"
+
+        # Failure exit still emits early warning for a completed 210s test.
+        def run_fail_with_slow_pass(command, stream, root, remaining):
+            for event in (
+                {"Action": "run", "Test": "TestNearCeiling"},
+                {"Action": "pass", "Test": "TestNearCeiling", "Elapsed": 210.0},
+                {"Action": "run", "Test": "TestBroken"},
+                {"Action": "fail", "Test": "TestBroken", "Elapsed": 1.0},
+                {"Action": "fail", "Elapsed": 211.0},
+            ):
+                stream.write(json.dumps({"Package": pkg, **event}) + "\n")
+            return 1
+
+        with patch.object(planner, "run_measurement", side_effect=run_fail_with_slow_pass), \
+             redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()):
+            status = planner.run_impacted_race_tests(
+                {pkg: ["TestNearCeiling", "TestBroken"]}, [], "", lambda: 400.0,
+                max_test_seconds=300.0,
+                warn_test_seconds=180.0,
+            )
+        self.assertEqual(status, 1)
+        self.assertIn("::warning title=Test nearing its time ceiling::", out.getvalue())
+        self.assertIn("TestNearCeiling", out.getvalue())
+
+        # Deadline exit still emits early warning for a completed 210s test.
+        def run_deadline_with_slow_pass(command, stream, root, remaining):
+            for event in (
+                {"Action": "run", "Test": "TestNearCeiling"},
+                {"Action": "pass", "Test": "TestNearCeiling", "Elapsed": 210.0},
+                {"Action": "run", "Test": "TestStillRunning"},
+            ):
+                stream.write(json.dumps({"Package": pkg, **event}) + "\n")
+            raise planner.MeasurementDeadline("changed-test measurement timeout")
+
+        with patch.object(planner, "run_measurement", side_effect=run_deadline_with_slow_pass), \
+             redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
+            status = planner.run_impacted_race_tests(
+                {pkg: ["TestNearCeiling", "TestStillRunning"]}, [], "", lambda: 400.0,
+                max_test_seconds=300.0,
+                warn_test_seconds=180.0,
+            )
+        self.assertEqual(status, 1)
+        self.assertIn("::warning title=Test nearing its time ceiling::", out.getvalue())
+        self.assertIn("Impacted race pass incomplete", err.getvalue())
+
+        # Skipped top-level impacted test over 300s still fails the ceiling.
+        def run_slow_skip(command, stream, root, remaining):
+            for event in (
+                {"Action": "run", "Test": "TestSlowSkip"},
+                {"Action": "skip", "Test": "TestSlowSkip", "Elapsed": 325.0},
+                {"Action": "pass", "Elapsed": 325.0},
+            ):
+                stream.write(json.dumps({"Package": pkg, **event}) + "\n")
+            return 0
+
+        with patch.object(planner, "run_measurement", side_effect=run_slow_skip), \
+             redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()):
+            status = planner.run_impacted_race_tests(
+                {pkg: ["TestSlowSkip"]}, [], "", lambda: 400.0,
+                max_test_seconds=300.0,
+                warn_test_seconds=180.0,
+            )
+        self.assertEqual(status, 1)
+        self.assertIn("::error title=Test over its time ceiling::", out.getvalue())
+        self.assertIn("TestSlowSkip", out.getvalue())
 
 
 if __name__ == "__main__":

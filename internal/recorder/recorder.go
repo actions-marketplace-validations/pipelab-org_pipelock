@@ -9,6 +9,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -18,6 +19,8 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -32,6 +35,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/jsonscan"
 	"github.com/luckyPipewrench/pipelock/internal/receiptcontent"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
+	"github.com/luckyPipewrench/pipelock/internal/signing"
 )
 
 var recorderCreateWritabilityProbe = os.CreateTemp
@@ -88,6 +92,9 @@ type Config struct {
 	RawEscrow          bool
 	EscrowPublicKey    string
 	Metrics            MetricsSink
+	// AppendLockWait bounds the wait for the directory's shared append lock. A
+	// timeout loses the entry. Zero means defaultAppendLockWait.
+	AppendLockWait time.Duration
 }
 
 func safeEvidenceFileMode(mode os.FileMode) bool {
@@ -116,16 +123,29 @@ func (r *Recorder) ReceiptRedactor() RedactFunc {
 	return r.redactFn
 }
 
-// EntryObserver receives entries after they are durably flushed to the
-// recorder. Observer failures must be handled internally; recorder writes
-// cannot depend on optional downstream transports.
+// EntryObserver receives buffered entries after the writer flushes them
+// to the file, and durable entries only after a successful sync. A flush
+// alone does not establish durability. Recorder writes cannot depend on
+// optional downstream transports.
 type EntryObserver interface {
 	ObserveRecorderEntry(Entry)
+}
+
+// Each session has its own observed span. The size of a checkpoint depends
+// on the session name, the signer and the widths of its sequence numbers.
+type checkpointSpan struct {
+	storage            storageWindow
+	observedBytes      int
+	maxCheckpointBytes int
 }
 
 type MetricsSink interface {
 	RecordFsyncError(gated bool, n int)
 }
+
+// ErrBufferedRemainder means a prior record still occupies the write buffer.
+// The recorder refuses another append to preserve those bytes.
+var ErrBufferedRemainder = errors.New("recorder: evidence writer buffer is not empty before record")
 
 // ErrDurability means a durable recorder write reached the userspace flush
 // stage but could not be confirmed with File.Sync.
@@ -142,12 +162,7 @@ type durableBatch struct {
 	// inherited marks a batch failed because an earlier sync on its stream
 	// failed; it was never synced and is not a new storage failure.
 	inherited bool
-	entries   []durableBatchEntry
-}
-
-type durableBatchEntry struct {
-	seq    uint64
-	offset int64
+	sequences []uint64
 }
 
 type durableReservation struct {
@@ -163,20 +178,28 @@ type Recorder struct {
 	contentDetector receiptcontent.Detector
 	// contentCache is set only when contentDetector is a cached scanner
 	// generation (NewWithScanner).
-	contentCache *receiptcontent.CachedDetector
-	privKey      ed25519.PrivateKey
-	escrowPub    *[x25519KeySize]byte
-	observer     EntryObserver
-	metrics      MetricsSink
+	contentCache     *receiptcontent.CachedDetector
+	contentScanSlots chan struct{}
+	// contentScanWait, when set by a test, runs when a receipt content scan
+	// finds every slot taken and is about to wait for one.
+	contentScanWait atomic.Pointer[func()]
+	// contentScanHold, when set by a test, runs while a receipt content scan
+	// holds its inspection slot, so a test can make scans slow.
+	contentScanHold atomic.Pointer[func()]
+	privKey         ed25519.PrivateKey
+	escrowPub       *[x25519KeySize]byte
+	observer        EntryObserver
+	metrics         MetricsSink
 
 	mu      sync.Mutex
 	groupMu sync.Mutex
 	// recordLockHook is a test seam for proving Record entered the ownership lock.
-	recordLockHook   func()
-	groupSessions    map[string]*SessionState
-	activeGroupState *SessionState
-	groupClosing     bool
-	groupWrites      sync.WaitGroup
+	recordLockHook            func()
+	receiptAppendGuardForTest func(Entry) error
+	groupSessions             map[string]*SessionState
+	activeGroupState          *SessionState
+	groupClosing              bool
+	groupWrites               sync.WaitGroup
 	// legacyTickets counts single-session durable tickets not yet finished.
 	legacyTickets   sync.WaitGroup
 	groupOrder      []string
@@ -207,13 +230,17 @@ type Recorder struct {
 	checkpointThreshold uint64
 	sinceCheckpoint     uint64
 	firstSeqInSpan      uint64
+	span                checkpointSpan
+	checkpointByteLimit int
 	closed              bool
+	shutdownDone        bool
 	closeOnce           sync.Once
 	closeErr            error
 	nop                 bool
 
 	fileSync       func(*os.File) error
 	dirSync        func(string) error
+	reserveSpace   func(*os.File, int64, int64) error
 	durableCond    *sync.Cond
 	durableBatch   *durableBatch
 	durableSyncing bool
@@ -225,6 +252,9 @@ type Recorder struct {
 	// rotationWaitHook, when set by tests, runs each time a caller starts
 	// waiting for a rotation. Callers hold mu.
 	rotationWaitHook func()
+	// durableWaitHook, when set by tests, runs each time a caller starts
+	// waiting for current-file durability syncs. Callers hold mu.
+	durableWaitHook func()
 	// lastFileName and lastFileSize describe the session's evidence file
 	// when none is open: the file closed by the last rotation, or the file a
 	// resumed session continues from. SessionWriteEnd reports them so a
@@ -234,9 +264,16 @@ type Recorder struct {
 	// durableFailure is the first failed sync on the active stream. It is
 	// sticky: see ErrDurabilityInherited.
 	durableFailure error
+	// abandonedFailures retains the durability failure of sessions abandoned by
+	// RecoverTornRunSession so writers still completing maintenance for an
+	// earlier run cannot lose that error after recovery resets active state.
+	abandonedFailures map[string]error
 	// lastDurableTicket is the most recent ticket on the active stream; the
-	// next ticket finishes after it.
-	lastDurableTicket *DurableTicket
+	// next ticket finishes after it. firstUnnotifiedTicket is the oldest
+	// durable ticket on the active stream that has not yet been delivered to
+	// EntryObserver. Both are guarded by mu.
+	lastDurableTicket     *DurableTicket
+	firstUnnotifiedTicket *DurableTicket
 
 	fsyncErrorsGated atomic.Uint64
 }
@@ -245,6 +282,7 @@ type Recorder struct {
 // detail bytes that may be written by this recorder. Its fields are private so
 // callers cannot manufacture a clean result.
 type ReceiptScan struct {
+	Storage  StorageRequest
 	recorder *Recorder
 	detail   []byte
 	// outer is the mirror derived by the detail's registered producer; nil
@@ -345,8 +383,7 @@ func New(cfg Config, redactFn RedactFunc, privKey ed25519.PrivateKey) (*Recorder
 	lockTransferred := false
 	defer func() {
 		if !lockTransferred && ceremonyLock != nil {
-			_ = unlockEvidenceFile(ceremonyLock)
-			_ = ceremonyLock.Close()
+			_ = releaseEvidenceWriterLock(ceremonyLock)
 		}
 	}()
 
@@ -374,6 +411,7 @@ func New(cfg Config, redactFn RedactFunc, privKey ed25519.PrivateKey) (*Recorder
 		checkpointThreshold: safeUint64(cfg.CheckpointInterval, 1),
 		fileSync:            func(f *os.File) error { return f.Sync() },
 		dirSync:             directorysync.Sync,
+		reserveSpace:        ReserveFileSpace,
 		durablePending:      make(map[uint64]int),
 	}
 	r.durableCond = sync.NewCond(&r.mu)
@@ -385,6 +423,9 @@ func New(cfg Config, redactFn RedactFunc, privKey ed25519.PrivateKey) (*Recorder
 		}
 		if len(keyBytes) != x25519KeySize {
 			return nil, fmt.Errorf("escrow public key must be %d bytes, got %d", x25519KeySize, len(keyBytes))
+		}
+		if err := signing.ValidateX25519PublicKey(keyBytes); err != nil {
+			return nil, fmt.Errorf("invalid escrow public key: %w", err)
 		}
 		var pub [x25519KeySize]byte
 		copy(pub[:], keyBytes)
@@ -405,6 +446,37 @@ func New(cfg Config, redactFn RedactFunc, privKey ed25519.PrivateKey) (*Recorder
 	return r, nil
 }
 
+// SetContentScanWaitForTest installs fn to run whenever a receipt content
+// scan finds every inspection slot taken and is about to wait. Passing nil
+// removes it. Like SetSyncForTest it is exported for tests in other packages;
+// it is not wired to config or agent input.
+func (r *Recorder) SetContentScanWaitForTest(fn func()) {
+	if r == nil {
+		return
+	}
+	if fn == nil {
+		r.contentScanWait.Store(nil)
+		return
+	}
+	r.contentScanWait.Store(&fn)
+}
+
+// SetContentScanHoldForTest installs fn to run while a receipt content scan
+// holds its inspection slot, before it inspects anything. A blocking fn makes
+// the scan arbitrarily slow without touching the detector. Passing nil removes
+// it. It is exported for tests in other packages and is not wired to config
+// or agent input.
+func (r *Recorder) SetContentScanHoldForTest(fn func()) {
+	if r == nil {
+		return
+	}
+	if fn == nil {
+		r.contentScanHold.Store(nil)
+		return
+	}
+	r.contentScanHold.Store(&fn)
+}
+
 // SetSyncForTest replaces the File.Sync implementation used by RecordDurable.
 // Passing nil restores the production implementation. This hook is exported
 // because receipt package tests need to inject recorder durability failures
@@ -421,6 +493,21 @@ func (r *Recorder) SetSyncForTest(syncFn func(*os.File) error) {
 		return
 	}
 	r.fileSync = syncFn
+}
+
+// SetReserveForTest replaces physical allocation, like SetSyncForTest.
+func (r *Recorder) SetReserveForTest(reserve func(*os.File, int64, int64) error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.reserveSpace = reserve
+}
+
+// SetReceiptAppendGuardForTest injects a failure before a signed receipt
+// consumes a chain position. The guard runs under the recorder lock.
+func (r *Recorder) SetReceiptAppendGuardForTest(guard func(Entry) error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.receiptAppendGuardForTest = guard
 }
 
 // FsyncErrorsGated returns the cumulative count of failed durable sync batches.
@@ -475,9 +562,16 @@ func (r *Recorder) SetObserver(observer EntryObserver) {
 	if r == nil || r.nop {
 		return
 	}
+	// A bounded sink needs complete signed spans. Only the recorder can
+	// move the checkpoint before an entry takes its place on the chain.
+	var limit int
+	if bounded, ok := observer.(interface{ CheckpointByteLimit() int }); ok {
+		limit = bounded.CheckpointByteLimit()
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.observer = observer
+	r.checkpointByteLimit = limit
 }
 
 // Record writes an entry to the chain. Thread-safe. The caller provides the
@@ -503,6 +597,9 @@ func (r *Recorder) RecordWithReceiptScanPreAdvance(e Entry, scan *ReceiptScan, a
 
 func (r *Recorder) record(e Entry, scan *ReceiptScan, advance func()) error {
 	if r.nop {
+		if scan != nil && scan.Storage.required {
+			return ErrReservation
+		}
 		if advance != nil {
 			advance()
 		}
@@ -520,7 +617,7 @@ func (r *Recorder) record(e Entry, scan *ReceiptScan, advance func()) error {
 	if r.groupSessions == nil {
 		r.legacyStarted = true
 		r.groupMu.Unlock()
-		return r.recordPrepared(e, scan, advance)
+		return r.recordPrepared(e, scan, advance, true)
 	}
 	state := r.groupSessions[e.SessionID]
 	r.groupMu.Unlock()
@@ -534,11 +631,26 @@ func (r *Recorder) record(e Entry, scan *ReceiptScan, advance func()) error {
 	if r.groupClosing {
 		return errors.New("recorder: receipt group is closing")
 	}
-	return r.withGroupSessionLocked(e.SessionID, func() error { return r.recordPrepared(e, scan, advance) })
+	// Closing must also drain buffered writers waiting on a prior sync.
+	r.groupWrites.Add(1)
+	defer r.groupWrites.Done()
+	return r.withGroupSessionLocked(e.SessionID, func() error { return r.recordPrepared(e, scan, advance, false) })
 }
 
-func (r *Recorder) recordPrepared(e Entry, scan *ReceiptScan, advance func()) error {
+func (r *Recorder) recordPrepared(e Entry, scan *ReceiptScan, advance func(), legacy bool) error {
 	r.mu.Lock()
+	if legacy {
+		if r.closed {
+			r.mu.Unlock()
+			return errors.New("recorder is closed")
+		}
+		// Close sets r.closed under r.mu before waiting on legacyTickets, so
+		// registering here guarantees Close drains this write through the end
+		// of post-record maintenance before tearing down files and locks.
+		// Registered before defer r.mu.Unlock() so LIFO unlocks r.mu first.
+		r.legacyTickets.Add(1)
+		defer r.legacyTickets.Done()
+	}
 	defer r.mu.Unlock()
 
 	written, err := r.prepareAndWriteEntryWithScanAndAdvanceLocked(e, true, scan, advance)
@@ -554,7 +666,7 @@ func (r *Recorder) recordPrepared(e Entry, scan *ReceiptScan, advance func()) er
 
 	r.sinceCheckpoint++
 	r.fileEntryCount++
-	if err := r.runPostRecordMaintenanceLocked(); err != nil {
+	if err := r.runPostRecordMaintenanceLocked(written.SessionID); err != nil {
 		return err
 	}
 
@@ -608,7 +720,7 @@ func (r *Recorder) prepareDurableWriteLocked(e Entry, scan *ReceiptScan, advance
 	r.fileEntryCount++
 
 	generation := r.fileGeneration
-	reservation := r.enqueueDurabilityLocked(generation, written.Sequence, r.lastEntryOffsetLocked(written))
+	reservation := r.enqueueDurabilityLocked(generation, written.Sequence)
 	if reservation.leader {
 		go r.runDurabilitySync(reservation.batch)
 	}
@@ -619,18 +731,59 @@ func (r *Recorder) confirmDurableWrite(pending durableWrite) error {
 	return r.waitDurability(pending.reservation.batch, pending.generation, pending.written.Sequence)
 }
 
-func (r *Recorder) finishDurableWrite(written Entry) error {
+func (r *Recorder) finishDurableWrite(ticket *DurableTicket, err error) error {
+	written := ticket.pending.written
 	r.mu.Lock()
-	err := r.runPostRecordMaintenanceLocked()
-	r.mu.Unlock()
-	if err != nil {
-		return err
+	r.notifyDurableTicketLocked(ticket)
+	// Only run maintenance after a successful sync if this append reached
+	// a threshold, the session still owns the stream and the work is due.
+	// A later batch failure must not fail a confirmed below-threshold
+	// ticket or suppress its observer notification.
+	if err == nil && ticket.maintenanceDue && (written.SessionID == "" || r.sessionID == written.SessionID) &&
+		(r.sinceCheckpoint >= r.checkpointThreshold || r.fileEntryCount >= r.cfg.MaxEntriesPerFile) {
+		err = r.runPostRecordMaintenanceLocked(written.SessionID)
 	}
-
-	r.mu.Lock()
-	r.notifyObserver(written)
+	if r.lastDurableTicket == ticket {
+		r.lastDurableTicket = nil
+	}
 	r.mu.Unlock()
-	return nil
+	return err
+}
+
+func (r *Recorder) notifyDurableTicketLocked(ticket *DurableTicket) {
+	if ticket.notified {
+		return
+	}
+	ticket.notified = true
+	if r.firstUnnotifiedTicket == ticket {
+		r.firstUnnotifiedTicket = ticket.next
+	}
+	ticket.next = nil
+	// Only a settled ticket reaches here. A failed sync withholds the
+	// durable entry, but the buffered writes that followed it still need
+	// to be accounted for. A failed stream cannot sign a checkpoint.
+	if ticket.pending.reservation.batch.err == nil {
+		r.notifyObserver(ticket.pending.written)
+	}
+	for _, entry := range ticket.following {
+		r.notifyObserver(entry)
+	}
+	ticket.following = nil
+	if ticket.pending.reservation.batch.err != nil {
+		// No checkpoint can follow this sync failure. Retire buffered
+		// entries in order, including any behind later inherited failures.
+		r.notifyAbandonedSpan(ticket.pending.written.SessionID)
+	}
+}
+
+func (r *Recorder) flushSettledTicketsLocked() {
+	for r.firstUnnotifiedTicket != nil {
+		ticket := r.firstUnnotifiedTicket
+		if r.durablePending[ticket.pending.generation] > 0 {
+			break
+		}
+		r.notifyDurableTicketLocked(ticket)
+	}
 }
 
 // RecordDecision writes a signed decision record through the standard entry
@@ -799,24 +952,15 @@ func (r *Recorder) prepareAndWriteEntryWithScanAndAdvanceLocked(e Entry, notify 
 		}
 	}
 
-	// Raw escrow: encrypt detail before redaction. Escrow must succeed
-	// when enabled -- silent drops would lose raw evidence.
+	// Capture the original before redaction. The encrypted sidecar's name
+	// includes the final sequence, which can change at a checkpoint.
+	var rawJSON []byte
 	if r.cfg.RawEscrow && r.escrowPub != nil {
-		rawJSON, err := json.Marshal(e.Detail)
+		var err error
+		rawJSON, err = json.Marshal(e.Detail)
 		if err != nil {
 			return Entry{}, fmt.Errorf("marshal raw escrow: %w", err)
 		}
-		escrowPath, err := r.writeEscrow(rawJSON)
-		if err != nil {
-			// A storage failure here is not a deterministic input reject.
-			// Consume the signed chain position so a later retry cannot
-			// present a clean chain after uncertain escrow persistence.
-			if advance != nil {
-				advance()
-			}
-			return Entry{}, fmt.Errorf("write raw escrow: %w", err)
-		}
-		e.RawRef = filepath.Base(escrowPath)
 	}
 
 	// DLP redaction: receipt emitters sanitize target/pattern before signing
@@ -831,23 +975,64 @@ func (r *Recorder) prepareAndWriteEntryWithScanAndAdvanceLocked(e Entry, notify 
 		}
 	}
 
-	e.Hash = ComputeHash(e)
-	if advance != nil {
-		// Match writeEntryBounded's exact json.Marshal payload before the
-		// signed receipt chain consumes its next position. The callback does
-		// not change e, so the subsequent write serializes the same entry.
-		data, err := json.Marshal(e)
-		if err != nil {
-			return Entry{}, fmt.Errorf("marshaling entry: %w", err)
-		}
-		if len(data) > MaxEntryLineBytes {
-			return Entry{}, fmt.Errorf("%w: %w: serialized evidence entry exceeds %d-byte recorder entry limit", ErrEvidenceReadLimitExceeded, ErrSerializedEntryTooLarge, MaxEntryLineBytes)
-		}
-		advance()
+	var req StorageRequest
+	if scan != nil {
+		req = scan.Storage
+		req.key.family = e.Type
 	}
-
-	if err := r.writeEntryBounded(e, notify); err != nil {
+	var data []byte
+	var err error
+	if r.checkpointByteLimit > 0 && r.span.observedBytes > 0 {
+		if rawJSON != nil {
+			// Size the reference with a token of the same JSON width.
+			e.RawRef = r.escrowName(strings.Repeat("0", hex.EncodedLen(escrowNameTokenBytes)))
+		}
+		// A required admission or heartbeat has not attempted its own write.
+		// A failed checkpoint refuses it without consuming a receipt position.
+		// Already owed results and ordinary records still leave a visible gap
+		// on real storage errors, while non-outcome reservation refusals do not.
+		onFailure := advance
+		if req.advancesAfterReservation() {
+			onFailure = nil
+		}
+		data, err = r.fitCheckpointSpanLocked(&e, onFailure, !req.outcome)
+		if err != nil {
+			return Entry{}, err
+		}
+	}
+	if rawJSON != nil {
+		// A split may have changed the sequence. Size the final name before
+		// admission, but create no sidecar until storage is reserved.
+		if r.span.storage.needsReservation(req) {
+			e.RawRef = r.escrowName(strings.Repeat("0", hex.EncodedLen(escrowNameTokenBytes)))
+		} else {
+			if err := r.attachEscrow(&e, rawJSON); err != nil {
+				if advance != nil {
+					advance()
+				}
+				return Entry{}, err
+			}
+			rawJSON = nil
+		}
+		data = nil
+	}
+	if data == nil {
+		e.Hash = ComputeHash(e)
+		data, err = marshalBoundedEntry(e)
+		if err != nil {
+			return Entry{}, fmt.Errorf("writing entry: %w", err)
+		}
+	}
+	if advance != nil && r.receiptAppendGuardForTest != nil {
+		if err := r.receiptAppendGuardForTest(e); err != nil {
+			return Entry{}, err
+		}
+	}
+	if err := r.writeEncodedEntryLocked(data, &e, notify, advance, req, rawJSON); err != nil {
 		return Entry{}, fmt.Errorf("writing entry: %w", err)
+	}
+	if r.checkpointByteLimit > 0 {
+		r.span.observedBytes += len(data) + 1
 	}
 	return e, nil
 }
@@ -929,29 +1114,53 @@ func (r *Recorder) checkedReceiptDetail(detail any, scan *ReceiptScan) (any, err
 	return json.RawMessage(raw), nil
 }
 
+// checkMaintenanceSessionLocked reports whether sessionID still owns the active
+// stream and is free of durability failures or terminal shutdown. Callers hold
+// mu. A false return means the caller must stop maintenance and return err.
+func (r *Recorder) checkMaintenanceSessionLocked(sessionID string) (bool, error) {
+	if r.shutdownDone {
+		return false, errors.New("recorder is closed")
+	}
+	if sessionID != "" && r.sessionID != sessionID {
+		if prevErr := r.abandonedFailures[sessionID]; prevErr != nil {
+			return false, fmt.Errorf("maintenance refused: %w: %w", ErrDurabilityInherited, prevErr)
+		}
+		return false, nil
+	}
+	if r.durableFailure != nil {
+		return false, fmt.Errorf("maintenance refused: %w: %w", ErrDurabilityInherited, r.durableFailure)
+	}
+	return true, nil
+}
+
 // runPostRecordMaintenanceLocked applies checkpoint and rotation thresholds
 // after an entry has already advanced the chain state. The recorder mutex must
-// be held.
-func (r *Recorder) runPostRecordMaintenanceLocked() error {
+// be held. Below-threshold calls on a healthy stream return immediately without
+// blocking behind unrelated pending writes; any already-latched failure or
+// post-wait failure on sessionID fails closed with ErrDurabilityInherited.
+func (r *Recorder) runPostRecordMaintenanceLocked(sessionID string) error {
+	owned, err := r.checkMaintenanceSessionLocked(sessionID)
+	if !owned || err != nil {
+		return err
+	}
 	if r.sinceCheckpoint < r.checkpointThreshold && r.fileEntryCount < r.cfg.MaxEntriesPerFile {
 		return nil
 	}
 	// Cond.Wait releases r.mu. Another writer can complete the checkpoint or
-	// rotation while this caller waits, so every maintenance decision below
-	// must use the counters observed after the wait.
-	r.waitDurableForCurrentFileLocked()
+	// rotation, or recovery can switch sessions while this caller waits, so
+	// wait until rotation settles for sessionID and re-check ownership and
+	// failure before reading counters.
+	r.awaitMaintenanceReadyLocked(sessionID)
+	owned, err = r.checkMaintenanceSessionLocked(sessionID)
+	if !owned || err != nil {
+		return err
+	}
 	if r.sinceCheckpoint >= r.checkpointThreshold {
 		if err := r.checkpointLocked(); err != nil {
 			return fmt.Errorf("writing checkpoint: %w", err)
 		}
 	}
 	if r.fileEntryCount >= r.cfg.MaxEntriesPerFile {
-		// A size rotation in progress replaces the file; rotate only if the
-		// count still calls for it afterwards.
-		r.awaitRotationLocked()
-		if r.fileEntryCount < r.cfg.MaxEntriesPerFile {
-			return nil
-		}
 		if err := r.rotateFile(); err != nil {
 			return fmt.Errorf("rotating file: %w", err)
 		}
@@ -959,7 +1168,7 @@ func (r *Recorder) runPostRecordMaintenanceLocked() error {
 	return nil
 }
 
-func (r *Recorder) enqueueDurabilityLocked(generation, seq uint64, offset int64) durableReservation {
+func (r *Recorder) enqueueDurabilityLocked(generation, seq uint64) durableReservation {
 	batch := r.durableBatch
 	if batch == nil || batch.syncing || batch.generation != generation {
 		batch = &durableBatch{
@@ -975,7 +1184,7 @@ func (r *Recorder) enqueueDurabilityLocked(generation, seq uint64, offset int64)
 	// File.Sync, so a follower in this batch necessarily wrote before the
 	// leader could start syncing; once syncing is true, later entries must use
 	// a new batch.
-	batch.entries = append(batch.entries, durableBatchEntry{seq: seq, offset: offset})
+	batch.sequences = append(batch.sequences, seq)
 	r.durablePending[generation]++
 	if !batch.leaderAssigned {
 		batch.leaderAssigned = true
@@ -1001,7 +1210,7 @@ func (r *Recorder) runDurabilitySync(batch *durableBatch) {
 		if err != nil && !batch.inherited {
 			r.fsyncErrorsGated.Add(1)
 			if r.metrics != nil {
-				r.metrics.RecordFsyncError(true, len(batch.entries))
+				r.metrics.RecordFsyncError(true, len(batch.sequences))
 			}
 			r.setDurableFailureLocked(batch.owner, err)
 		}
@@ -1025,7 +1234,7 @@ func (r *Recorder) runDurabilitySync(batch *durableBatch) {
 		if batch.owner != nil && r.activeGroupState != batch.owner {
 			pending = batch.owner.durablePending
 		}
-		pending[batch.generation] -= len(batch.entries)
+		pending[batch.generation] -= len(batch.sequences)
 		if pending[batch.generation] <= 0 {
 			delete(pending, batch.generation)
 		}
@@ -1151,6 +1360,11 @@ func (r *Recorder) close() (retErr error) {
 
 	r.closed = true
 	defer func() {
+		r.span.storage.trim(0)
+		r.shutdownDone = true
+		if r.durableCond != nil {
+			r.durableCond.Broadcast()
+		}
 		if r.runPresence != nil {
 			retErr = errors.Join(retErr, unlockEvidenceFile(r.runPresence), r.runPresence.Close())
 			r.runPresence = nil
@@ -1181,26 +1395,34 @@ func (r *Recorder) close() (retErr error) {
 
 // checkpointLocked writes a signed checkpoint entry. Must be called with mu held.
 func (r *Recorder) checkpointLocked() error {
-	r.awaitRotationLocked()
+	origSession := r.sessionID
+	r.awaitMaintenanceReadyLocked(origSession)
+	if r.shutdownDone {
+		return errors.New("recorder is closed")
+	}
+	if origSession != "" && r.sessionID != origSession {
+		if prevErr := r.abandonedFailures[origSession]; prevErr != nil {
+			return fmt.Errorf("checkpoint refused: %w: %w", ErrDurabilityInherited, prevErr)
+		}
+		return nil
+	}
 	if r.durableFailure != nil {
 		// A signed checkpoint would attest entries whose sync failed.
 		return fmt.Errorf("checkpoint refused: %w: %w", ErrDurabilityInherited, r.durableFailure)
 	}
+	if r.sinceCheckpoint == 0 {
+		// Another caller can finish the checkpoint while Cond.Wait releases
+		// r.mu. Never append an empty checkpoint with an inverted span.
+		return nil
+	}
+	// All pending syncs for this generation have succeeded. Deliver any
+	// confirmed durable tickets that have not yet reached EntryObserver so the
+	// checkpoint covering their span never arrives ahead of them.
+	r.flushSettledTicketsLocked()
 	cpDetail := CheckpointDetail{
 		EntryCount: r.sinceCheckpoint,
 		FirstSeq:   r.firstSeqInSpan,
 		LastSeq:    r.seq - 1,
-	}
-
-	// Build the checkpoint entry
-	e := Entry{
-		Version:   CurrentWriteEntryVersion,
-		Sequence:  r.seq,
-		Timestamp: time.Now().UTC(),
-		SessionID: r.sessionID,
-		Type:      checkpointType,
-		EventKind: eventKindCheckpoint,
-		PrevHash:  r.prevHash,
 	}
 
 	// Sign if we have a key - sign the hash of the chain up to this point
@@ -1210,13 +1432,10 @@ func (r *Recorder) checkpointLocked() error {
 		cpDetail.Signature = hex.EncodeToString(sig)
 	}
 
-	e.Detail = cpDetail
-	e.Summary = fmt.Sprintf("checkpoint: %d entries [seq %d-%d]",
-		cpDetail.EntryCount, cpDetail.FirstSeq, cpDetail.LastSeq)
-	sanitizeEntryText(&e)
+	e := r.checkpointEntry(cpDetail, r.prevHash, time.Now().UTC())
 	e.Hash = ComputeHash(e)
 
-	if err := r.writeEntryBounded(e, true); err != nil {
+	if err := r.writeEntryBounded(e, true, nil); err != nil {
 		return err
 	}
 	r.fileEntryCount++
@@ -1226,8 +1445,112 @@ func (r *Recorder) checkpointLocked() error {
 	r.prevHash = e.Hash
 	r.seq++
 	r.sinceCheckpoint = 0
+	r.span.observedBytes = 0
 	r.firstSeqInSpan = r.seq
 	return nil
+}
+
+func (r *Recorder) checkpointEntry(detail CheckpointDetail, prev string, at time.Time) Entry {
+	e := Entry{
+		Version:   CurrentWriteEntryVersion,
+		Sequence:  detail.LastSeq + 1,
+		Timestamp: at,
+		SessionID: r.sessionID,
+		Type:      checkpointType,
+		EventKind: eventKindCheckpoint,
+		PrevHash:  prev,
+		Detail:    detail,
+		Summary:   fmt.Sprintf("checkpoint: %d entries [seq %d-%d]", detail.EntryCount, detail.FirstSeq, detail.LastSeq),
+	}
+	sanitizeEntryText(&e)
+	return e
+}
+
+// Size the proposed checkpoint without signing it. Reserve all nine
+// fractional digits. Hex signatures and hashes have fixed JSON width.
+func (r *Recorder) checkpointLineBytes(detail CheckpointDetail, hash string) (int, error) {
+	if r.cfg.SignCheckpoints && r.privKey != nil {
+		detail.Signature = strings.Repeat("0", hex.EncodedLen(ed25519.SignatureSize))
+	}
+	e := r.checkpointEntry(detail, hash, time.Unix(0, 1).UTC())
+	e.Hash = hash
+	checkpoint, err := json.Marshal(e)
+	if err != nil {
+		return 0, fmt.Errorf("sizing checkpoint: %w", err)
+	}
+	return len(checkpoint) + 1, nil
+}
+
+func (r *Recorder) ensureCheckpointBound() error {
+	if r.span.maxCheckpointBytes != 0 {
+		return nil
+	}
+	n, err := r.checkpointLineBytes(CheckpointDetail{
+		EntryCount: math.MaxUint64, FirstSeq: math.MaxUint64 - 1, LastSeq: math.MaxUint64 - 1,
+	}, strings.Repeat("0", hex.EncodedLen(sha256.Size)))
+	if err == nil {
+		r.span.maxCheckpointBytes = n
+	}
+	return err
+}
+
+// fitCheckpointSpanLocked runs only for a nonempty observed span. Keep an
+// entry that cannot fit even by itself on disk, isolated from its neighbors.
+// Reuse the encoded line on the common path without escrow or a split.
+func (r *Recorder) fitCheckpointSpanLocked(entry *Entry, advance func(), preserveOnReservation bool) ([]byte, error) {
+	entry.Hash = ComputeHash(*entry)
+	data, err := marshalBoundedEntry(*entry)
+	if err != nil {
+		return nil, fmt.Errorf("writing entry: %w", err)
+	}
+	// Measure the widest possible counters once per session. Only size a
+	// specific checkpoint on the slow path near the limit. LastSeq + 1
+	// is the checkpoint's own sequence number.
+	if err := r.ensureCheckpointBound(); err != nil {
+		return nil, err
+	}
+	remaining := r.checkpointByteLimit - r.span.observedBytes - len(data) - 1
+	if remaining >= r.span.maxCheckpointBytes {
+		return data, nil
+	}
+	if remaining > 0 {
+		n, err := r.checkpointLineBytes(CheckpointDetail{
+			EntryCount: r.sinceCheckpoint + 1, FirstSeq: r.firstSeqInSpan, LastSeq: entry.Sequence,
+		}, entry.Hash)
+		if err != nil {
+			return nil, err
+		}
+		if remaining >= n {
+			return data, nil
+		}
+	}
+
+	// The checkpoint waits for pending syncs, which can release mu. Rebind
+	// only after it flushes confirmed tickets and publishes the new tail.
+	// Never repeat escrow or split a signed record.
+	r.waitForGroupSpanLocked()
+	err = r.checkpointLocked()
+	if err == nil {
+		err = r.runPostRecordMaintenanceLocked(entry.SessionID)
+	}
+	if err != nil {
+		// The entry fits a line, so this is a storage failure. Consume the
+		// emitter's position to keep the lost entry detectable. An inherited
+		// sync failure already refuses the stream until a new run, and a
+		// pre-write reservation refusal for a non-outcome entry attempted no
+		// write and must not introduce a gap into a shared chain.
+		if advance != nil && !errors.Is(err, ErrDurabilityInherited) && (!preserveOnReservation || !errors.Is(err, ErrReservation)) {
+			advance()
+		}
+		return nil, fmt.Errorf("writing early checkpoint: %w", err)
+	}
+	if entry.SessionID != r.sessionID {
+		return nil, errors.New("recorder: session changed during checkpoint")
+	}
+	entry.Sequence = r.seq
+	entry.Timestamp = time.Now().UTC()
+	entry.PrevHash = r.prevHash
+	return nil, nil
 }
 
 // redactDetail marshals Detail to JSON, runs DLP, and if any patterns match,
@@ -1270,8 +1593,24 @@ func (r *Recorder) redactDetail(detail any) any {
 	}
 }
 
+func (r *Recorder) attachEscrow(e *Entry, rawJSON []byte) error {
+	path, err := r.writeEscrow(rawJSON)
+	if err != nil {
+		return fmt.Errorf("write raw escrow: %w", err)
+	}
+	e.RawRef = filepath.Base(path)
+	return nil
+}
+
 // writeEscrow encrypts raw detail JSON with X25519 NaCl box and writes to sidecar.
 func (r *Recorder) writeEscrow(rawJSON []byte) (string, error) {
+	if r.escrowPub == nil {
+		return "", fmt.Errorf("escrow public key is not configured")
+	}
+	if err := signing.ValidateX25519PublicKey(r.escrowPub[:]); err != nil {
+		return "", fmt.Errorf("invalid escrow public key: %w", err)
+	}
+
 	ephPub, ephPriv, err := box.GenerateKey(rand.Reader)
 	if err != nil {
 		return "", fmt.Errorf("generating ephemeral key: %w", err)
@@ -1301,6 +1640,10 @@ func (r *Recorder) writeEscrowPayloadWithReader(payload []byte, tokenReader io.R
 	return r.writeEscrowPayloadWithReaderAndWriter(payload, tokenReader, writeEscrowFile)
 }
 
+func (r *Recorder) escrowName(token string) string {
+	return fmt.Sprintf("evidence-%s-%d-raw-%s.raw.enc", filepath.Base(r.sessionID), r.seq, token)
+}
+
 func (r *Recorder) writeEscrowPayloadWithReaderAndWriter(
 	payload []byte,
 	tokenReader io.Reader,
@@ -1322,7 +1665,7 @@ func (r *Recorder) writeEscrowPayloadWithReaderAndWriter(
 		// The token distinguishes concurrent recorders that share a session and
 		// sequence. O_EXCL is still required because randomness alone never
 		// proves an existing payload will be preserved.
-		escrowName := fmt.Sprintf("evidence-%s-%d-raw-%s.raw.enc", filepath.Base(r.sessionID), r.seq, hex.EncodeToString(token[:]))
+		escrowName := r.escrowName(hex.EncodeToString(token[:]))
 		escrowPath := filepath.Join(filepath.Clean(r.cfg.Dir), escrowName)
 		file, openErr := root.OpenFile(escrowName, os.O_WRONLY|os.O_CREATE|os.O_EXCL, filePermissions)
 		if openErr != nil {
@@ -1446,12 +1789,15 @@ func (r *Recorder) resumeSessionLocked(sessionID string) error {
 	r.seq = resumedSeq
 	r.prevHash = resumedPrevHash
 	r.sinceCheckpoint = 0
+	r.span.storage.trim(0)
+	r.span = checkpointSpan{}
 	r.firstSeqInSpan = resumedFirstSeqInSpan
 	r.lastFileName, r.lastFileSize = resumedFile, resumedFileSize
 	// The stream now continues from what is on disk, as after a restart, so
 	// an earlier sync failure no longer leaves an unconfirmed prefix behind it.
 	r.durableFailure = nil
 	r.lastDurableTicket = nil
+	r.firstUnnotifiedTicket = nil
 	return nil
 }
 
@@ -1592,10 +1938,22 @@ func (r *Recorder) ensureFile(sessionID string, seqStart uint64) error {
 	dirReplaced := r.evidenceDir != nil && !os.SameFile(dirInfo, r.evidenceDir)
 	if dirReplaced && r.file != nil {
 		// An atomic directory swap never exposes a missing path. Close the
-		// stale file before refreshing the directory lock so the next write
-		// cannot continue through an fd in the old directory inode.
-		if err := r.closeFile(); err != nil {
+		// stale file while holding the rotation gate so no second writer can
+		// select a duplicate sequence while closeFile waits for old syncs.
+		r.rotating = true
+		err := r.closeFile()
+		r.rotating = false
+		if r.durableCond != nil {
+			r.durableCond.Broadcast()
+		}
+		if r.durableFailure != nil {
+			return errors.Join(fmt.Errorf("closing evidence file after directory replacement: %w: %w", ErrDurabilityInherited, r.durableFailure), err)
+		}
+		if err != nil {
 			return fmt.Errorf("closing evidence file after directory replacement: %w", err)
+		}
+		if r.sessionID != sessionID {
+			return fmt.Errorf("recorder: session changed during directory replacement (expected %q)", sessionID)
 		}
 		r.fileEntryCount = 0
 	}
@@ -1621,7 +1979,7 @@ func (r *Recorder) ensureFile(sessionID string, seqStart uint64) error {
 	if err := InspectEvidenceTail(path, nil); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	f, err := os.OpenFile(filepath.Clean(path), os.O_CREATE|os.O_WRONLY|os.O_APPEND, r.cfg.FileMode)
+	f, err := r.openSegment(path)
 	if err != nil {
 		return err
 	}
@@ -1654,20 +2012,43 @@ func (r *Recorder) ensureFile(sessionID string, seqStart uint64) error {
 // writeEntryBounded serializes and writes a single entry as a JSONL line,
 // rotating or rejecting before Pipelock can create a shard its bounded readers
 // refuse to resume, hash, or verify.
-func (r *Recorder) writeEntryBounded(e Entry, notify bool) error {
+func (r *Recorder) writeEntryBounded(e Entry, notify bool, advance func()) error {
+	data, err := marshalBoundedEntry(e)
+	if err != nil {
+		return err
+	}
+	return r.writeEncodedEntryLocked(data, &e, notify, advance, StorageRequest{}, nil)
+}
+
+func marshalBoundedEntry(e Entry) ([]byte, error) {
 	data, err := json.Marshal(e)
 	if err != nil {
-		return fmt.Errorf("marshaling entry: %w", err)
+		return nil, fmt.Errorf("marshaling entry: %w", err)
 	}
 	if len(data) > MaxEntryLineBytes {
-		return fmt.Errorf("%w: %w: serialized evidence entry exceeds %d-byte recorder entry limit", ErrEvidenceReadLimitExceeded, ErrSerializedEntryTooLarge, MaxEntryLineBytes)
+		return nil, fmt.Errorf("%w: %w: serialized evidence entry exceeds %d-byte recorder entry limit", ErrEvidenceReadLimitExceeded, ErrSerializedEntryTooLarge, MaxEntryLineBytes)
+	}
+	return data, nil
+}
+
+func (r *Recorder) writeEncodedEntryLocked(data []byte, e *Entry, notify bool, advance func(), req StorageRequest, rawJSON []byte) error {
+	// A deterministic reservation refusal has not attempted a signed write.
+	// Preserve advance-before-persist for other storage failures and for
+	// already-owed outcomes whose loss must remain visible in the chain.
+	advanceOnStorageErr := func() {
+		if advance != nil && !req.advancesAfterReservation() {
+			advance()
+			advance = nil
+		}
 	}
 	lineBytes := int64(len(data)) + int64(len("\n"))
 	if err := r.ensureFile(e.SessionID, e.Sequence); err != nil {
+		advanceOnStorageErr()
 		return fmt.Errorf("opening evidence file: %w", err)
 	}
-	unlock, err := acquireAppendLock(r.cfg.Dir)
+	unlock, err := acquireAppendLock(r.cfg.Dir, r.cfg.AppendLockWait)
 	if err != nil {
+		advanceOnStorageErr()
 		return err
 	}
 	defer unlock()
@@ -1681,12 +2062,44 @@ func (r *Recorder) writeEntryBounded(e Entry, notify bool) error {
 				sink.RecordEvidenceTornTail(torn.Path, torn.Offset)
 			}
 		}
+		advanceOnStorageErr()
 		return err
 	}
 	if err := r.ensureEntryCapacityLocked(e.SessionID, e.Sequence, lineBytes); err != nil {
+		advanceOnStorageErr()
 		return err
 	}
-	return r.writeEntryData(data, e, notify)
+	checkpoint := e.Type == checkpointType
+	if err := r.reserveAppendLocked(req, checkpoint, lineBytes); err != nil {
+		if req.outcome {
+			advanceOnStorageErr()
+		}
+		return fmt.Errorf("%w: %w", ErrReservation, err)
+	}
+	if advance != nil {
+		advance()
+	}
+	if rawJSON != nil {
+		// Escrow failures after admission leave the same detectable gap as
+		// other attempted writes. The real token and hash have fixed widths.
+		if err := r.attachEscrow(e, rawJSON); err != nil {
+			return err
+		}
+		e.Hash = ComputeHash(*e)
+		encoded, err := marshalBoundedEntry(*e)
+		if err != nil {
+			return err
+		}
+		if len(encoded) != len(data) {
+			return errors.New("escrow entry size changed after reservation")
+		}
+		data = encoded
+	}
+	if err := r.writeEntryData(data, *e, notify); err != nil {
+		return err
+	}
+	r.span.storage.appended(req, checkpoint)
+	return nil
 }
 
 func (r *Recorder) writeEntryData(data []byte, e Entry, notify bool) error {
@@ -1694,7 +2107,7 @@ func (r *Recorder) writeEntryData(data []byte, e Entry, notify bool) error {
 		return fmt.Errorf("%w: %w: serialized evidence entry exceeds %d-byte recorder entry limit", ErrEvidenceReadLimitExceeded, ErrSerializedEntryTooLarge, MaxEntryLineBytes)
 	}
 	if r.writer.Buffered() != 0 {
-		return errors.New("recorder: evidence writer buffer is not empty before record")
+		return ErrBufferedRemainder
 	}
 
 	// Emit the record and its terminating newline as ONE write. Concurrent
@@ -1717,7 +2130,14 @@ func (r *Recorder) writeEntryData(data []byte, e Entry, notify bool) error {
 		return err
 	}
 	if notify {
-		r.notifyObserver(e)
+		r.flushSettledTicketsLocked()
+		// Buffered writes can finish before a prior durable append. Keep
+		// the bounded span in chain order without blocking on its sync.
+		if t := r.lastDurableTicket; r.checkpointByteLimit > 0 && t != nil && !t.notified {
+			t.following = append(t.following, e)
+		} else {
+			r.notifyObserver(e)
+		}
 	}
 	return nil
 }
@@ -1748,6 +2168,9 @@ func (r *Recorder) ensureEntryCapacityLocked(sessionID string, seq uint64, lineB
 	if err != nil {
 		return err
 	}
+	if r.sessionID != sessionID {
+		return fmt.Errorf("recorder: session changed during rotation (expected %q)", sessionID)
+	}
 	if err := r.ensureFile(sessionID, seq); err != nil {
 		return fmt.Errorf("opening evidence file: %w", err)
 	}
@@ -1761,25 +2184,6 @@ func (r *Recorder) ensureEntryCapacityLocked(sessionID string, seq uint64, lineB
 	return nil
 }
 
-func (r *Recorder) lastEntryOffsetLocked(e Entry) int64 {
-	if r.file == nil {
-		return 0
-	}
-	info, err := r.file.Stat()
-	if err != nil {
-		return 0
-	}
-	data, err := json.Marshal(e)
-	if err != nil {
-		return 0
-	}
-	offset := info.Size() - int64(len(data)+1)
-	if offset < 0 {
-		return 0
-	}
-	return offset
-}
-
 func (r *Recorder) notifyObserver(e Entry) {
 	if r.observer == nil {
 		return
@@ -1788,6 +2192,17 @@ func (r *Recorder) notifyObserver(e Entry) {
 		_ = recover()
 	}()
 	r.observer.ObserveRecorderEntry(e)
+}
+
+// notifyAbandonedSpan tells an optional observer that the current v2 span
+// cannot reach a checkpoint. Only entries already delivered to the observer
+// belong to this notification. Calling it again on an empty span is harmless.
+// As with entry notifications, callers hold mu and fan-out cannot fail a write.
+func (r *Recorder) notifyAbandonedSpan(session string) {
+	if observer, ok := r.observer.(interface{ ObserveAbandonedSpan(string) }); ok {
+		defer func() { _ = recover() }()
+		observer.ObserveAbandonedSpan(session)
+	}
 }
 
 // closeFile flushes and closes the current file.
@@ -1808,11 +2223,13 @@ func (r *Recorder) closeFile() error {
 		}
 	}(r.file.Name())
 	if err := r.writer.Flush(); err != nil {
+		r.releaseUnusedLocked()
 		_ = r.file.Close()
 		r.file = nil
 		r.writer = nil
 		return err
 	}
+	r.releaseUnusedLocked()
 	var verifyErr error
 	if r.groupFileVerifier != nil {
 		info, statErr := r.file.Stat()
@@ -1837,7 +2254,11 @@ func (r *Recorder) rotateFile() error {
 	if r.durableFailure != nil {
 		return fmt.Errorf("rotation refused: %w: %w", ErrDurabilityInherited, r.durableFailure)
 	}
-	return r.closeFile()
+	err := r.closeFile()
+	if r.durableFailure != nil {
+		return errors.Join(fmt.Errorf("rotation refused: %w: %w", ErrDurabilityInherited, r.durableFailure), err)
+	}
+	return err
 }
 
 // awaitRotationLocked waits while a write's size rotation waits for the old
@@ -1852,11 +2273,47 @@ func (r *Recorder) awaitRotationLocked() {
 	}
 }
 
+// awaitMaintenanceReadyLocked waits until no size rotation is in progress and
+// either durability has already failed, terminal shutdown finished, session
+// ownership changed away from sessionID (when non-empty), or no current-file
+// durability sync is pending. Callers hold mu and must re-check ownership,
+// failure state, and counters after this returns.
+func (r *Recorder) awaitMaintenanceReadyLocked(sessionID string) {
+	if r.durableCond == nil {
+		return
+	}
+	for {
+		if r.shutdownDone {
+			return
+		}
+		if sessionID != "" && r.sessionID != sessionID {
+			return
+		}
+		if r.rotating {
+			if r.rotationWaitHook != nil {
+				r.rotationWaitHook()
+			}
+			r.durableCond.Wait()
+			continue
+		}
+		if r.durableFailure != nil || r.file == nil || r.durablePending[r.fileGeneration] <= 0 {
+			return
+		}
+		if r.durableWaitHook != nil {
+			r.durableWaitHook()
+		}
+		r.durableCond.Wait()
+	}
+}
+
 func (r *Recorder) waitDurableForCurrentFileLocked() {
 	if r.durableCond == nil || r.file == nil {
 		return
 	}
 	for r.durablePending[r.fileGeneration] > 0 {
+		if r.durableWaitHook != nil {
+			r.durableWaitHook()
+		}
 		r.durableCond.Wait()
 	}
 }
@@ -1878,7 +2335,130 @@ func (r *Recorder) ExpireOldFiles() (int, error) {
 
 	cutoff := time.Now().Add(-time.Duration(r.cfg.RetentionDays) * 24 * time.Hour)
 	dir := filepath.Clean(r.cfg.Dir)
+	return expireOldFilesInDir(context.Background(), dir, cutoff)
+}
 
+// ExpireHistoricalEpochs removes aged raw escrow sidecars (never .jsonl chain
+// shards) across the evidence root and all earlier managed epoch directories
+// when this recorder writes inside an epoch directory.
+func (r *Recorder) ExpireHistoricalEpochs() (int, error) {
+	return r.ExpireHistoricalEpochsIfDue(0)
+}
+
+// ExpireHistoricalEpochsIfDue sweeps historical epochs when the marker is
+// absent or at least interval old. A nonpositive interval forces a sweep
+// but still checks the marker. A fresh marker costs only a single Lstat.
+func (r *Recorder) ExpireHistoricalEpochsIfDue(interval time.Duration) (int, error) {
+	return r.ExpireHistoricalEpochsIfDueContext(context.Background(), interval)
+}
+
+// ExpireHistoricalEpochsIfDueContext behaves like ExpireHistoricalEpochsIfDue
+// but stops between historical files if ctx is cancelled or its
+// deadline expires, leaving the completion marker untouched so the next due
+// run can finish remaining directories.
+func (r *Recorder) ExpireHistoricalEpochsIfDueContext(ctx context.Context, interval time.Duration) (int, error) {
+	if r.nop || r.cfg.RetentionDays <= 0 {
+		return 0, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	activeDir := filepath.Clean(r.cfg.Dir)
+	root, ok := EpochRootFromDir(activeDir)
+	if !ok {
+		return 0, nil
+	}
+	epochsDir := filepath.Join(root, EpochsDirName)
+	due, err := checkEpochLastExpiryMarker(epochsDir, interval)
+	if err != nil || !due {
+		return 0, err
+	}
+	// A marker records completion. Use the directory lock for work in
+	// progress so a process exit leaves the next startup free to retry.
+	if supportsEvidenceCeremonyLock() {
+		dir, openErr := OpenEvidenceDirectory(epochsDir)
+		if openErr != nil {
+			return 0, fmt.Errorf("opening epochs directory for expiry: %w", openErr)
+		}
+		defer func() { _ = dir.Close() }()
+		locked, lockErr := tryLockEvidenceFileForExpiry(dir)
+		if lockErr != nil {
+			return 0, fmt.Errorf("locking epochs directory for expiry: %w", lockErr)
+		}
+		if !locked {
+			return 0, nil
+		}
+		// A concurrent sweep may have finished since the first check.
+		if due, err := checkEpochLastExpiryMarker(epochsDir, interval); err != nil || !due {
+			return 0, err
+		}
+	}
+	removed, err := ExpireOldFilesAcrossTreeContext(ctx, root, r.cfg.RetentionDays, activeDir)
+	if err != nil {
+		return removed, err
+	}
+	if err := touchEpochLastExpiryMarker(epochsDir); err != nil {
+		return removed, fmt.Errorf("writing historical expiry marker: %w", err)
+	}
+	return removed, nil
+}
+
+// ExpireOldFilesAcrossTree removes aged raw escrow sidecars across root and
+// all managed epoch directories under root/epochs, skipping skipDir if set.
+func ExpireOldFilesAcrossTree(root string, retentionDays int, skipDir string) (int, error) {
+	return ExpireOldFilesAcrossTreeContext(context.Background(), root, retentionDays, skipDir)
+}
+
+// ExpireOldFilesAcrossTreeContext removes aged raw escrow sidecars across root
+// and all managed epoch directories under root/epochs, stopping between
+// files if ctx is done.
+func ExpireOldFilesAcrossTreeContext(ctx context.Context, root string, retentionDays int, skipDir string) (int, error) {
+	if retentionDays <= 0 {
+		return 0, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	cutoff := time.Now().Add(-time.Duration(retentionDays) * 24 * time.Hour)
+	cleanRoot := filepath.Clean(root)
+	cleanSkip := ""
+	if skipDir != "" {
+		cleanSkip = filepath.Clean(skipDir)
+	}
+	dirs := []string{cleanRoot}
+	epochDirs, err := EpochDirs(cleanRoot)
+	if err != nil {
+		return 0, err
+	}
+	dirs = append(dirs, epochDirs...)
+	removed := 0
+	var expiryErrs []error
+	for _, targetDir := range dirs {
+		if err := ctx.Err(); err != nil {
+			return removed, errors.Join(append(expiryErrs, err)...)
+		}
+		if cleanSkip != "" && filepath.Clean(targetDir) == cleanSkip {
+			continue
+		}
+		n, dirErr := expireOldFilesInDir(ctx, targetDir, cutoff)
+		removed += n
+		if dirErr != nil {
+			expiryErrs = append(expiryErrs, dirErr)
+			if ctx.Err() != nil {
+				break
+			}
+		}
+	}
+	return removed, errors.Join(expiryErrs...)
+}
+
+func expireOldFilesInDir(ctx context.Context, dir string, cutoff time.Time) (int, error) {
 	dirEntries, err := os.ReadDir(dir)
 	if err != nil {
 		return 0, fmt.Errorf("reading evidence directory: %w", err)
@@ -1887,6 +2467,9 @@ func (r *Recorder) ExpireOldFiles() (int, error) {
 	removed := 0
 	var expiryErrs []error
 	for _, de := range dirEntries {
+		if err := ctx.Err(); err != nil {
+			return removed, errors.Join(append(expiryErrs, err)...)
+		}
 		if de.IsDir() {
 			continue
 		}
@@ -1899,6 +2482,9 @@ func (r *Recorder) ExpireOldFiles() (int, error) {
 		}
 		info, err := de.Info()
 		if err != nil {
+			if !errors.Is(err, fs.ErrNotExist) {
+				expiryErrs = append(expiryErrs, fmt.Errorf("stat %s: %w", name, err))
+			}
 			continue
 		}
 		if info.ModTime().Before(cutoff) {
@@ -1995,9 +2581,23 @@ func EvidenceDirectoryHealthForDir(dir string, retentionDays int) (EvidenceDirec
 		RetentionDays:      retentionDays,
 		RetentionEnabled:   retentionDays > 0,
 	}
-	dirEntries, err := os.ReadDir(filepath.Clean(dir))
+	directory, err := os.Open(filepath.Clean(dir))
 	if err != nil {
 		return health, fmt.Errorf("reading evidence directory: %w", err)
+	}
+	defer func() { _ = directory.Close() }()
+	info, err := directory.Stat()
+	if err != nil {
+		return health, fmt.Errorf("reading evidence directory: %w", err)
+	}
+	dirEntries, err := directory.ReadDir(-1)
+	if err != nil {
+		return health, fmt.Errorf("reading evidence directory: %w", err)
+	}
+	// Name order decides which of two equally large sessions is reported.
+	slices.SortFunc(dirEntries, func(a, b os.DirEntry) int { return strings.Compare(a.Name(), b.Name()) })
+	if err := refuseReceiptDirectoryEntriesExcept(dir, dirEntries, EvidenceReadMode{}, heldShardCheck(info)); err != nil {
+		return health, err
 	}
 	cutoff := time.Time{}
 	if retentionDays > 0 {
@@ -2102,7 +2702,7 @@ func NewWithScanner(cfg Config, sc *scanner.Scanner, key ed25519.PrivateKey) (*R
 	}
 	var rf RedactFunc
 	if cfg.Redact {
-		rf = sc.ScanTextForDLP
+		rf = sc.ScanTextForReceiptDLP
 	}
 	r, err := New(cfg, rf, key)
 	if err != nil {
@@ -2114,15 +2714,29 @@ func NewWithScanner(cfg Config, sc *scanner.Scanner, key ed25519.PrivateKey) (*R
 		// keeps warn telemetry to the one request scan that owns it. The
 		// scanner generation is immutable for this recorder's lifetime, so a
 		// text it judged clean is remembered across receipts and requests.
-		cached, err := receiptcontent.NewCachedDetector(sc.ScanTextForDLPQuiet, receiptcontent.DefaultCleanCacheEntries)
+		cached, err := receiptcontent.NewCachedDetector(sc.ScanTextForReceiptDLP, receiptcontent.DefaultCleanCacheEntries)
 		if err != nil {
 			_ = r.Close()
 			return nil, err
 		}
+		cached.SetFragmentCleanProver(sc.ProveReceiptFragmentsClean)
 		r.contentCache = cached
-		r.contentDetector = cached.Detect
+		r.contentDetector = nil
+		r.contentScanSlots = make(chan struct{}, runtime.GOMAXPROCS(0))
 	}
 	return r, nil
+}
+
+// ReceiptContentCache returns the clean-result cache that owns this recorder's
+// receipt content detector and exact clean-subsequence reuse, or nil when
+// receipt redaction is disabled or the detector is not scanner-bound. The cache
+// lives and dies with the recorder, so a reload that replaces the request
+// scanner never changes it.
+func (r *Recorder) ReceiptContentCache() *receiptcontent.CachedDetector {
+	if r == nil || r.nop || !r.cfg.Redact {
+		return nil
+	}
+	return r.contentCache
 }
 
 // ImmutableReceiptRedactor returns the recorder's redactor only when its

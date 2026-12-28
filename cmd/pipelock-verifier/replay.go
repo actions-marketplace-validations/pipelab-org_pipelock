@@ -22,6 +22,8 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/luckyPipewrench/pipelock/internal/evidence/receiptinput"
+
 	"github.com/spf13/cobra"
 
 	"github.com/luckyPipewrench/pipelock/internal/cliutil"
@@ -72,10 +74,10 @@ Exit codes:
 		Args:          exactOneArg,
 		SilenceUsage:  true,
 		SilenceErrors: true,
-		RunE: func(cmd *cobra.Command, args []string) error {
+		RunE: cliutil.WithOperatorPaths(func(cmd *cobra.Command, args []string) error {
 			opts.keyProvided = cmd.Flags().Changed("key")
 			return runReplay(cmd.OutOrStdout(), cmd.ErrOrStderr(), args[0], opts)
-		},
+		}),
 	}
 	cmd.SetFlagErrorFunc(usageFlagError)
 
@@ -118,13 +120,17 @@ const (
 )
 
 func runReplay(stdout, stderr io.Writer, receiptPath string, opts replayOptions) error {
-	if strings.TrimSpace(opts.policyPath) == "" {
-		return cliutil.ExitCodeError(exitUsage, fmt.Errorf("--policy is required"))
-	}
-
 	report := replayReport{
 		ReceiptPath: filepath.Clean(receiptPath),
 		PolicyPath:  filepath.Clean(opts.policyPath),
+	}
+	if err := receiptinput.Refuse(receiptPath, "replay", "the replay verifier"); err != nil {
+		report.Error = fmt.Sprintf("read receipt: %v", err)
+		emitReplayReport(stdout, stderr, report, opts.jsonOutput)
+		return cliutil.ExitCodeError(cliutil.ExitConfig, err)
+	}
+	if strings.TrimSpace(opts.policyPath) == "" {
+		return cliutil.ExitCodeError(exitUsage, fmt.Errorf("--policy is required"))
 	}
 
 	// Step 1: load + verify the receipt.

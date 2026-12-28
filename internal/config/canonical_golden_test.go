@@ -29,6 +29,8 @@ import (
 // body. Do not silently regenerate: the whole point of this test is to
 // make the drift visible in review.
 
+// Media-policy fixtures resolve image admission, metadata removal and SVG defaults
+// explicitly, distinguishing them from the earlier nil/empty projection.
 const (
 	// goldenHashDefaults pins CanonicalPolicyHash for a freshly
 	// constructed Defaults() config, post-ApplyDefaults + Validate.
@@ -471,7 +473,19 @@ const (
 	// Re-bumped for request_policy.on_undecodable_encoding: a body in a
 	// coding the request-policy path does not decode is blocked by default,
 	// separate from on_parse_error. The field is present in Defaults().
-	goldenHashDefaults = "18223abfc4915506c11a3a654d76b8262c79a0b6fc18115b5486cc174b02ed2b"
+	// Bumped for the shipped Google route ID-only path-entropy scope.
+	// Bumped for the boundary-preserving canonical card candidate grammar.
+	// CardBareAction is included in the effective DLP policy identity.
+	// Re-bumped for the Google OAuth coding-client audience hosts.
+	// Re-bumped when Memory Persistence Directive and Memory Persistence
+	// Clause left the default response corpus. The pattern set is part of
+	// the canonical policy view, so ph moves.
+	// Re-bumped when Instruction Downgrade left the default response patterns.
+	// Bumped for the two Microsoft Graph drive ID slots.
+	// Re-bumped for the forwarded-header ignore defaults: three end-to-end
+	// carriers now receive full inspection in all mode.
+	// Re-bumped for Extended Private Key Base58Check validation (validator: xprv).
+	goldenHashDefaults = "15b859d0990dc9a4ae27450d7728a3e5f04bb7be69301fdb4297014d023d4cc5"
 
 	// goldenHashRichConfig pins the hash for goldenRichYAML loaded via
 	// config.Load, post-ApplyDefaults + Validate. Covers a broad,
@@ -722,7 +736,15 @@ const (
 	// Re-bumped with goldenHashDefaults for the Vault service base64url body.
 	// Re-bumped for request_policy.on_undecodable_encoding. The rich fixture
 	// omits request_policy, so ApplyDefaults fills the new field.
-	goldenHashRichConfig = "c5cd076024e835e5233c5edc24434f66c3c1bbce37f713022a16dca294486848"
+	// Re-bumped with goldenHashDefaults for the canonical card grammar.
+	// Re-bumped with goldenHashDefaults for Google OAuth audience hosts.
+	// Re-bumped with goldenHashDefaults when the memory-persistence response
+	// patterns left the default corpus. The rich fixture inherits that corpus.
+	// Re-bumped with goldenHashDefaults when Instruction Downgrade left the
+	// default response patterns. The rich fixture inherits that set.
+	// Re-bumped with goldenHashDefaults for the forwarded-header ignore defaults.
+	// Re-bumped with goldenHashDefaults for Extended Private Key validator: xprv.
+	goldenHashRichConfig = "747346c00ebf048472a5aa3870b9d16037e177cc57d8c816962f643b403c9a39"
 )
 
 // goldenRichYAML is the canonical fixture for goldenHashRichConfig. It
@@ -1255,9 +1277,10 @@ func loadGoldenConfig(t *testing.T, yamlSrc string) *Config {
 // policyHashGoldenHint is appended to every policy-hash golden failure. The
 // goldens pin different inputs and stay independent, but one new or changed
 // default config field usually moves all of them.
-const policyHashGoldenHint = "\n\nPolicy hashes are pinned in three places that move separately. Check each:\n" +
+const policyHashGoldenHint = "\n\nPolicy hashes are pinned in four places that move separately. Check each:\n" +
 	"  internal/config/canonical_golden_test.go (goldenHashDefaults, goldenHashRichConfig, TestCanonicalPolicyHash_NewToolAdmissionVocabularyGolden)\n" +
 	"  internal/config/dlp_keywords_test.go (TestDLPKeywordsLegacyPolicyHashGolden)\n" +
+	"  internal/config/taint_form_fields_test.go (TestTaintFormFieldsCloneAndCanonicalPolicyHash)\n" +
 	"  internal/proxy/testdata/decision-inventory-policy.golden.jsonl\n" +
 	"    regenerate: go test ./internal/proxy -run '^TestDecisionInventory$' -update-decision-inventory"
 
@@ -1305,8 +1328,12 @@ func TestCanonicalPolicyHash_NewToolAdmissionVocabularyGolden(t *testing.T) {
 		// Gateway carrier, the publisher SDK Together host and the JWT sign-in
 		// bearer carrier, matching the default and rich-config goldens above.
 		// They inherit the RFC 9110 default URI limit of 8000 octets.
-		{name: "admit remains warn", admission: NewToolAdmit, wantHash: "2e5cfd12fde5a1b67d801124b67d5271d1a0732e22296886f3390ed4b76e0ba6"},
-		{name: "withhold remains block", admission: NewToolWithhold, wantHash: "8a843b58c296a2dc06c2bd8643dd068c5da2e514e72f187ccccc776573b55500"},
+		// Rebaselined when the memory-persistence response patterns left the
+		// default corpus. These fixtures inherit that corpus.
+		// Re-bumped when Instruction Downgrade left the default response patterns.
+		// Re-bumped when Extended Private Key gained Base58Check validator: xprv.
+		{name: "admit remains warn", admission: NewToolAdmit, wantHash: "b50c56fbb06f5601c5ce622c2e784af6547b4979fbfa22c8763a12cfcb0d45b1"},
+		{name: "withhold remains block", admission: NewToolWithhold, wantHash: "10235738e55eb9244fb3f09977394fad5b8c1233ca3ab41c38e4f7910ca4dbf6"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

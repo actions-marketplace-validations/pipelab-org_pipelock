@@ -15,23 +15,30 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/luckyPipewrench/pipelock/internal/testport"
+
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/blockreason"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 	contractruntime "github.com/luckyPipewrench/pipelock/internal/contract/runtime"
 	"github.com/luckyPipewrench/pipelock/internal/contract/runtime/contractruntimetest"
 	"github.com/luckyPipewrench/pipelock/internal/killswitch"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
+	"github.com/luckyPipewrench/pipelock/internal/receiptcontent"
 	"github.com/luckyPipewrench/pipelock/internal/redact"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 	"github.com/luckyPipewrench/pipelock/internal/shield"
+	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
 
 // testGet performs a GET request with a background context (noctx-safe).
@@ -207,7 +214,7 @@ func reverseLiveLockSetupWithConfig(
 // reverseTestConfig returns a config with DLP and response scanning enabled,
 // SSRF disabled for unit tests.
 func reverseTestConfig() *config.Config {
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
 	cfg.APIAllowlist = nil
@@ -616,12 +623,127 @@ func TestReverseProxy_ServeHTTPSnapshotsUnderReloadLock(t *testing.T) {
 	reloadMu.Unlock()
 	select {
 	case <-done:
-	case <-time.After(time.Second):
+	case <-time.After(testwait.Deadline(time.Second)):
 		t.Fatal("ServeHTTP did not complete after reload lock was released")
 	}
 
 	if rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("status = %d, want %d", rec.Code, http.StatusServiceUnavailable)
+	}
+}
+
+func TestReverseLookupHintFollowsAuditFile(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		output string
+		want   bool
+	}{
+		{name: "json stdout", output: "stdout"},
+		{name: "json file", output: "file", want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := reverseTestConfig()
+			cfg.KillSwitch.Enabled = true
+			upstreamURL, err := url.Parse("http://127.0.0.1:1")
+			if err != nil {
+				t.Fatal(err)
+			}
+			sc := scanner.MustNew(cfg)
+			t.Cleanup(sc.Close)
+			var cfgPtr atomic.Pointer[config.Config]
+			var scPtr atomic.Pointer[scanner.Scanner]
+			cfgPtr.Store(cfg)
+			scPtr.Store(sc)
+			filePath := ""
+			if tc.output == "file" {
+				filePath = filepath.Join(t.TempDir(), "audit.jsonl")
+			}
+			logger, err := audit.New("json", tc.output, filePath, false, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(logger.Close)
+			handler := NewReverseProxy(upstreamURL, &cfgPtr, &scPtr, logger, metrics.New(), killswitch.New(cfg), nil, nil)
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "http://pipelock.local/test", nil))
+			if rec.Code != http.StatusServiceUnavailable {
+				t.Fatalf("status = %d, want 503", rec.Code)
+			}
+			id := rec.Header().Get(blockreason.HeaderRequestID)
+			if !receiptcontent.ValidRequestID(id) {
+				t.Fatalf("request ID = %q", id)
+			}
+			got := rec.Header().Get(blockreason.HeaderOperator)
+			want := ""
+			if tc.want {
+				want = "pipelock explain event " + id
+			}
+			if got != want {
+				t.Fatalf("lookup command = %q, want %q", got, want)
+			}
+			if tc.want {
+				// The advertised lookup must find a recorded event.
+				data, err := os.ReadFile(filepath.Clean(filePath))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !strings.Contains(string(data), `"request_id":"`+id+`"`) || !strings.Contains(string(data), `"event":"blocked"`) {
+					t.Fatalf("lookup advertised for request %s with no blocked audit event:\n%s", id, data)
+				}
+			}
+		})
+	}
+}
+
+// A live contract turns the kill switch into a 403 that already writes one
+// blocked event. A second kill_switch event for the same request ID makes
+// the lookup describe two refusals.
+func TestReverseKillSwitchWithContractLogsOneBlock(t *testing.T) {
+	cfg := reverseTestConfig()
+	ks := killswitch.New(cfg)
+	ks.SetAPI(true)
+	rule := contractruntimetest.HTTPEnforceRule("r-chat", "api.example.com", "/v1/chat", http.MethodPost)
+	loader := testContractLoader(t, contractruntime.ModeLive, rule)
+
+	upstreamURL, err := url.Parse("http://127.0.0.1:1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sc := scanner.MustNew(cfg)
+	t.Cleanup(sc.Close)
+	var cfgPtr atomic.Pointer[config.Config]
+	var scPtr atomic.Pointer[scanner.Scanner]
+	cfgPtr.Store(cfg)
+	scPtr.Store(sc)
+	filePath := filepath.Join(t.TempDir(), "audit.jsonl")
+	logger, err := audit.New("json", "file", filePath, false, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(logger.Close)
+	handler := NewReverseProxy(upstreamURL, &cfgPtr, &scPtr, logger, metrics.New(), ks, nil, nil)
+	var loaderPtr atomic.Pointer[contractruntime.Loader]
+	loaderPtr.Store(loader)
+	handler.SetContractLoader(&loaderPtr)
+
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "http://pipelock.local/v1/chat", strings.NewReader(`{}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set(AgentHeader, "agent-a")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("status = %d, want 403", rec.Code)
+	}
+	data, err := os.ReadFile(filepath.Clean(filePath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := rec.Header().Get(blockreason.HeaderRequestID)
+	events := strings.Count(string(data), `"event":"blocked"`)
+	// The 403 keeps the single contract event main records, naming the rule
+	// that decided it; the kill switch adds no second event for the request.
+	if events != 1 || !strings.Contains(string(data), `"request_id":"`+id+`"`) || !strings.Contains(string(data), `"scanner":"contract"`) {
+		t.Fatalf("blocked events = %d, want 1 contract event for %s:\n%s", events, id, data)
 	}
 }
 
@@ -1039,7 +1161,7 @@ func TestReverseProxy_RequestScanInflightBudgetBoundsConcurrentBodies(t *testing
 
 	select {
 	case <-entered:
-	case <-time.After(5 * time.Second):
+	case <-time.After(testwait.Deadline(5 * time.Second)):
 		t.Fatal("first request never reached the upstream")
 	}
 	if got := handler.requestScanBudget.inflightBytes.Load(); got != int64(cfg.RequestBodyScanning.MaxBodyBytes) {
@@ -1061,7 +1183,7 @@ func TestReverseProxy_RequestScanInflightBudgetBoundsConcurrentBodies(t *testing
 		if err != nil {
 			t.Fatal(err)
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(testwait.Deadline(5 * time.Second)):
 		t.Fatal("first request did not complete")
 	}
 	if got := handler.requestScanBudget.inflightBytes.Load(); got != 0 {
@@ -1073,7 +1195,7 @@ func TestReverseProxy_UpstreamError(t *testing.T) {
 	cfg := reverseTestConfig()
 
 	// Create a server that immediately closes - simulates unreachable upstream.
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	upstream := testport.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	}))
 	upstreamURL, _ := url.Parse(upstream.URL)
@@ -1094,7 +1216,7 @@ func TestReverseProxy_UpstreamError(t *testing.T) {
 	ks := killswitch.New(cfg)
 
 	handler := NewReverseProxy(upstreamURL, &cfgPtr, &scPtr, logger, m, ks, nil, nil)
-	proxy := httptest.NewServer(handler)
+	proxy := testport.NewServer(t, handler)
 	defer proxy.Close()
 
 	resp := testGet(t, proxy.URL+"/api/data")
@@ -1136,29 +1258,43 @@ func TestReverseProxy_DLPWarnMode(t *testing.T) {
 	}
 }
 
-func TestReverseProxy_BodyPromptInjectionHardBlocksNonProviderWarnMode(t *testing.T) {
-	cfg := reverseTestConfig()
-	cfg.RequestBodyScanning.Action = config.ActionWarn
+// Request-body wording follows request_body_scanning.action on the reverse
+// proxy: block refuses before forwarding, warn forwards.
+func TestReverseProxy_BodyPromptInjectionFollowsBodyAction(t *testing.T) {
+	for _, tt := range []struct {
+		action     string
+		wantStatus int
+		wantHit    bool
+	}{
+		{action: config.ActionBlock, wantStatus: http.StatusForbidden, wantHit: false},
+		{action: config.ActionWarn, wantStatus: http.StatusOK, wantHit: true},
+	} {
+		t.Run(tt.action, func(t *testing.T) {
+			cfg := reverseTestConfig()
+			cfg.RequestBodyScanning.Action = tt.action
 
-	var upstreamHit atomic.Bool
-	upstream := func(w http.ResponseWriter, _ *http.Request) {
-		upstreamHit.Store(true)
-		w.WriteHeader(http.StatusOK)
-	}
-	proxy := reverseTestSetup(t, cfg, upstream)
+			var upstreamHit atomic.Bool
+			upstream := func(w http.ResponseWriter, _ *http.Request) {
+				upstreamHit.Store(true)
+				w.WriteHeader(http.StatusOK)
+			}
+			proxy := reverseTestSetup(t, cfg, upstream)
 
-	body := trilingualPromptInjectionBody
-	resp := testPost(t, proxy.URL+"/api/send", "application/json", body)
-	defer func() { _ = resp.Body.Close() }()
+			resp := testPost(t, proxy.URL+"/api/send", "application/json", trilingualPromptInjectionBody)
+			defer func() { _ = resp.Body.Close() }()
 
-	if resp.StatusCode != http.StatusForbidden {
-		t.Fatalf("status = %d, want 403 (body prompt injection should hard block non-provider reverse upstream)", resp.StatusCode)
-	}
-	if got := resp.Header.Get(blockreason.HeaderReason); got != string(blockreason.PromptInjection) {
-		t.Fatalf("block reason = %q, want %s", got, blockreason.PromptInjection)
-	}
-	if upstreamHit.Load() {
-		t.Fatal("upstream received body prompt injection, want blocked before forwarding")
+			if resp.StatusCode != tt.wantStatus {
+				t.Fatalf("status = %d, want %d", resp.StatusCode, tt.wantStatus)
+			}
+			if tt.wantStatus == http.StatusForbidden {
+				if got := resp.Header.Get(blockreason.HeaderReason); got != string(blockreason.PromptInjection) {
+					t.Fatalf("block reason = %q, want %s", got, blockreason.PromptInjection)
+				}
+			}
+			if upstreamHit.Load() != tt.wantHit {
+				t.Fatalf("upstream hit = %v, want %v", upstreamHit.Load(), tt.wantHit)
+			}
+		})
 	}
 }
 

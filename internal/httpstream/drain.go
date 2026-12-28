@@ -7,9 +7,13 @@ import (
 	"bufio"
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"sync"
+	"time"
+
+	"github.com/luckyPipewrench/pipelock/internal/ael"
 )
 
 // Gate counts handlers and their asynchronous receipt-producing work. Its zero
@@ -24,6 +28,8 @@ type Gate struct {
 	failed      bool // an earlier drain of this server did not complete
 	handlers    int
 	children    int
+	tail        int           // handlers that have only receipt emission left
+	progress    chan struct{} // closed when counted work finishes, then replaced
 	idle        chan struct{}
 	draining    bool
 	hijackCtx   context.Context
@@ -31,6 +37,16 @@ type Gate struct {
 }
 
 type gateContextKey struct{}
+
+type handlerContextKey struct{}
+
+// handlerRef is one counted handler's place in its gate. inTail and left are
+// guarded by the gate's lock.
+type handlerRef struct {
+	gate   *Gate
+	inTail bool
+	left   bool
+}
 
 // Wrap fences the outermost handler and makes its gate available to child work.
 // A nil handler retains net/http.Server's DefaultServeMux behavior.
@@ -41,12 +57,14 @@ func (g *Gate) Wrap(next http.Handler) http.Handler {
 			http.Error(w, "proxy shutting down", http.StatusServiceUnavailable)
 			return
 		}
-		defer g.leaveHandler()
+		ref := &handlerRef{gate: g}
+		defer g.leaveHandler(ref)
 		handler := next
 		if handler == nil {
 			handler = http.DefaultServeMux
 		}
 		ctx := context.WithValue(r.Context(), gateContextKey{}, g)
+		ctx = context.WithValue(ctx, handlerContextKey{}, ref)
 		if hijacker := findHijacker(w); hijacker != nil {
 			var cancel context.CancelFunc
 			ctx, cancel = context.WithCancel(ctx)
@@ -144,6 +162,29 @@ func Begin(ctx context.Context) (finish func(), admitted bool) {
 	return g.leaveChild, true
 }
 
+// BeginReceiptTail marks the calling handler as done with network I/O: from
+// here it only scans, signs and appends local receipts until ServeHTTP returns.
+// A drain that outlasts its grace period joins handlers that are all in this
+// state instead of abandoning their receipts. The mark lasts until the handler
+// leaves the gate, so trailing receipts and cleanup defers stay covered and
+// cannot flicker out of tail state or reset the stall timer before the handler
+// finishes. Outside a gated handler, after the handler has returned, and for a
+// handler already marked, it is a no-op.
+func BeginReceiptTail(ctx context.Context) {
+	h, _ := ctx.Value(handlerContextKey{}).(*handlerRef)
+	if h == nil {
+		return
+	}
+	g := h.gate
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if h.left || h.inTail {
+		return
+	}
+	h.inTail = true
+	g.tail++
+}
+
 func (g *Gate) enterHandler() bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -154,13 +195,16 @@ func (g *Gate) enterHandler() bool {
 	return true
 }
 
-func (g *Gate) leaveHandler() {
+func (g *Gate) leaveHandler(h *handlerRef) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	h.left = true
 	g.handlers--
-	if g.handlers+g.children == 0 && g.idle != nil {
-		close(g.idle)
+	if h.inTail {
+		h.inTail = false
+		g.tail--
 	}
+	g.workFinishedLocked()
 }
 
 func (g *Gate) enterChild() bool {
@@ -177,6 +221,15 @@ func (g *Gate) leaveChild() {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.children--
+	g.workFinishedLocked()
+}
+
+// workFinishedLocked wakes anything waiting on counted work. Callers hold g.mu.
+func (g *Gate) workFinishedLocked() {
+	if g.progress != nil {
+		close(g.progress)
+		g.progress = nil
+	}
 	if g.handlers+g.children == 0 && g.idle != nil {
 		close(g.idle)
 	}
@@ -229,10 +282,91 @@ func (g *Gate) StopHijacks() {
 	}
 }
 
+// WithCapacityGrace lets an admitted HTTP request settle after capacity stop.
+// At the cutoff, cancel upstream I/O and expire socket reads and writes.
+func WithCapacityGrace(ctx context.Context, w http.ResponseWriter, lease *ael.Lease, grace time.Duration) (context.Context, func()) {
+	if lease == nil {
+		return ctx, func() {}
+	}
+	return withCapacityGrace(ctx, w, grace, lease.OnStopAfter)
+}
+
+// WithCapacityStop bounds listener work that does not hold a native lease.
+func WithCapacityStop(ctx context.Context, w http.ResponseWriter, capacity *ael.Capacity, grace time.Duration) (context.Context, func()) {
+	if capacity == nil {
+		return ctx, func() {}
+	}
+	return withCapacityGrace(ctx, w, grace, capacity.OnStopAfter)
+}
+
+func withCapacityGrace(ctx context.Context, w http.ResponseWriter, grace time.Duration, onStopAfter func(time.Duration, func()) func()) (context.Context, func()) {
+	ctx, cancel := context.WithCancelCause(ctx)
+	stop := onStopAfter(grace, func() {
+		cancel(ael.ErrCapacity)
+		if w != nil {
+			controller := http.NewResponseController(w)
+			deadline := time.Now()
+			_ = controller.SetReadDeadline(deadline)
+			_ = controller.SetWriteDeadline(deadline)
+		}
+	})
+	return ctx, func() {
+		stop()
+		cancel(nil)
+	}
+}
+
 // GatedServer pairs a server with the gate wrapping its outermost handler.
 type GatedServer struct {
 	Server *http.Server
 	Gate   *Gate
+}
+
+// DrainContext times out ordinary shutdown. A native evidence capacity stop
+// disarms the timeout so streams can close and the gate can join deferred
+// evidence work before the recorder seals.
+func DrainContext(timeout time.Duration, capacityStopped <-chan struct{}) (context.Context, context.CancelFunc) {
+	if capacityStopped == nil {
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		return context.WithValue(ctx, drainGraceKey{}, timeout), cancel
+	}
+	select {
+	case <-capacityStopped:
+		return context.WithCancel(context.Background())
+	default:
+	}
+	ctx, cancel := context.WithCancelCause(context.Background())
+	timer := time.AfterFunc(timeout, func() {
+		select {
+		case <-capacityStopped:
+		default:
+			cancel(context.DeadlineExceeded)
+		}
+	})
+	return context.WithValue(drainTimeoutContext{ctx}, drainGraceKey{}, timeout), func() {
+		timer.Stop()
+		cancel(context.Canceled)
+	}
+}
+
+// drainGraceKey carries the grace period a DrainContext was built with, which
+// also sizes how long a drain waits on receipts that are still being emitted.
+type drainGraceKey struct{}
+
+// receiptTailLimitGraces caps a drain's wait on in-flight receipts at this many
+// grace periods after the initial one: 55 s in all with the 5 s default. A
+// joined drain then gives connections at most one more grace period to finish
+// writing their responses, normally milliseconds. One that stalls or hits the
+// cap is incomplete either way; the scanner's own close wait can then add up
+// to 30 s, still under systemd's 90 s default stop timeout.
+const receiptTailLimitGraces = 10
+
+// The timeout is conditional, so Deadline cannot promise a time. Preserve
+// context.DeadlineExceeded for callers that distinguish timeouts from cancellation.
+type drainTimeoutContext struct{ context.Context }
+
+func (ctx drainTimeoutContext) Err() error {
+	return context.Cause(ctx.Context)
 }
 
 // DrainServer joins handlers and registered child work within ctx. net/http
@@ -266,6 +400,81 @@ func DrainServers(ctx context.Context, servers []GatedServer) []error {
 // a later Shutdown can succeed while that work still owes receipts.
 var ErrEarlierDrainIncomplete = errors.New("an earlier drain of this listener did not complete")
 
+// drainStatus reports the counted work still running and whether every
+// remaining handler has only receipt emission left with no child work running.
+func (g *Gate) drainStatus() (remaining int, onlyTail bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.handlers + g.children, g.handlers > 0 && g.handlers == g.tail && g.children == 0
+}
+
+// joinReceiptTail waits for all counted work. Each finished handler restarts
+// the stall timer, so a queue of slow receipts that keeps draining is waited
+// on, while receipts that stop completing fail after one stall period. The
+// limit bounds the whole wait. Admission is closed, so the work only shrinks.
+func (g *Gate) joinReceiptTail(stall, limit time.Duration) error {
+	stalled := time.NewTimer(stall)
+	defer stalled.Stop()
+	deadline := time.NewTimer(limit)
+	defer deadline.Stop()
+	start := time.Now()
+	for {
+		g.mu.Lock()
+		remaining := g.handlers + g.children
+		if remaining == 0 {
+			g.mu.Unlock()
+			return nil
+		}
+		if g.progress == nil {
+			g.progress = make(chan struct{})
+		}
+		progress := g.progress
+		g.mu.Unlock()
+		select {
+		case <-progress:
+			stalled.Reset(stall)
+		case <-stalled.C:
+			// A handler may have finished as the timer fired, and select
+			// picks among ready cases at random.
+			select {
+			case <-progress:
+				stalled.Reset(stall)
+				continue
+			default:
+			}
+			if remaining = g.remaining(); remaining == 0 {
+				return nil
+			}
+			return fmt.Errorf("%d handlers still emitting receipts after %s, none finished in the last %s: %w", remaining, time.Since(start).Round(time.Millisecond), stall, context.DeadlineExceeded)
+		case <-deadline.C:
+			if remaining = g.remaining(); remaining == 0 {
+				return nil
+			}
+			return fmt.Errorf("%d handlers still emitting receipts at the %s limit: %w", remaining, limit, context.DeadlineExceeded)
+		}
+	}
+}
+
+// remaining reports the counted work still running.
+func (g *Gate) remaining() int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.handlers + g.children
+}
+
+// closeAfterJoin lets net/http finish responses whose handlers have already
+// returned, such as the final chunk of a chunked body, which it writes after
+// ServeHTTP and so after the gate stops counting the handler. The wait is
+// bounded by one grace period; anything left is then force-closed.
+func closeAfterJoin(srv *http.Server, grace time.Duration) {
+	if grace > 0 {
+		ctx, cancel := context.WithTimeout(context.Background(), grace)
+		_ = srv.Shutdown(ctx)
+		cancel()
+	}
+	_ = srv.Close()
+}
+
 // settle records a failed drain and keeps every later drain of the same server
 // incomplete, so a retry cannot report a run complete that an earlier attempt
 // could not finish.
@@ -292,11 +501,27 @@ func drainOnce(ctx context.Context, gs GatedServer) error {
 			err = ctx.Err()
 		}
 	}
-	if err != nil {
-		_ = gs.Server.Close()
-		if handlers == 0 && children == 0 && errors.Is(err, context.DeadlineExceeded) {
+	if errors.Is(err, context.DeadlineExceeded) {
+		grace, _ := ctx.Value(drainGraceKey{}).(time.Duration)
+		remaining, onlyTail := gs.Gate.drainStatus()
+		if remaining == 0 {
+			closeAfterJoin(gs.Server, grace)
 			return nil
 		}
+		if grace > 0 && onlyTail {
+			// The grace period bounds work that waits on a peer. These handlers
+			// wait on nothing: their responses are delivered and each has only
+			// its receipts left, so cutting them off would drop receipts the run
+			// already owes. Keep their connections, join them, and fail closed
+			// only if they stop making progress or exceed the limit.
+			if err = gs.Gate.joinReceiptTail(grace, receiptTailLimitGraces*grace); err == nil {
+				closeAfterJoin(gs.Server, grace)
+				return nil
+			}
+		}
+	}
+	if err != nil {
+		_ = gs.Server.Close()
 	}
 	return err
 }

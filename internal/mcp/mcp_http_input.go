@@ -31,6 +31,11 @@ type httpInputDecision struct {
 	Deferred       *DeferredRequest
 	ForwardMessage []byte
 	Outcome        TrackedRequestOutcome
+	admission      receipt.EmitOpts
+	v3Evidence     receipt.EmitOpts
+	taskFrame      MCPFrame
+	taskTaint      taintDecision
+	actions        mcpInputActions
 }
 
 const redirectResultRedirected = "redirected"
@@ -58,6 +63,7 @@ type DeferredRequest struct {
 	authorityRef        string
 	authorityCarrierErr error
 	authorityFrame      MCPFrame
+	taskTaint           taintDecision
 }
 
 // scanHTTPInput checks a single input message for DLP/injection/policy/CEE.
@@ -115,8 +121,8 @@ func scanHTTPInputDecision(msg []byte, logW io.Writer, sessionKey, auditSessionK
 	receiptSessionIDOriginal := ""
 	var receiptContractGate *mcpContractGateOutput
 	redirectReceiptEmitted := false
-	requireReceipts := opts.requireReceipts()
-	var receiptShard receipt.EmitOpts
+	requireReceipts := opts.legacyReceiptsRequired()
+	receiptShard := opts.nativeAdmission
 
 	// Parse the inbound frame once. Every gate below reads ID / Method /
 	// tool fields from this frame instead of re-parsing. Redaction may
@@ -131,10 +137,35 @@ func scanHTTPInputDecision(msg []byte, logW io.Writer, sessionKey, auditSessionK
 			result.Blocked = nil
 		}
 		if result.Blocked != nil {
+			if opts.receiptEffects.enabled {
+				result.Blocked.v3Evidence = result.v3Evidence
+				refusal := mcpV3ReplyEvidence(result.v3Evidence)
+				result.Blocked.v3RefusalErr = opts.refuseV3Reply(opts.warnContext(), refusal)
+				result.Blocked.v3RefusalSigned = result.Blocked.v3RefusalErr == nil
+				if result.Blocked.v3RefusalSigned {
+					result.Blocked.v3RefusalID = refusal.ActionID
+					denialAudit.recordedID = refusal.ActionID
+				}
+			}
+			denialAudit.policyHash = opts.PolicyHash
 			result.Blocked = inputMCPDenial(opts, denialAudit, result.Blocked)
 		}
 	}()
 	defer func() {
+		if result.Blocked == nil && result.Deferred == nil && receiptVerdict != config.ActionRedirect {
+			result.taskFrame = frame
+			result.taskTaint = taintEval
+			if reason := mcpTaskReleaseRefusal(opts, frame, taintEval, false); reason != "" {
+				refusalReason := taintEval.recordTaskReleaseRefusal(reason)
+				receiptLayer, receiptPattern, receiptSeverity = mcpReceiptLayerTaint, refusalReason, taintReceiptSeverity(taintEval)
+				denialAudit = mcpTaintDenialAudit()
+				receiptVerdict = config.ActionBlock
+				result.Blocked = &BlockedRequest{
+					ID: frame.ID, IsNotification: isRPCNotification(frame.ID),
+					ErrorCode: -32002, ErrorMessage: "pipelock: " + reason,
+				}
+			}
+		}
 		if redirectReceiptEmitted && receiptVerdict == config.ActionRedirect {
 			return
 		}
@@ -146,7 +177,7 @@ func scanHTTPInputDecision(msg []byte, logW io.Writer, sessionKey, auditSessionK
 		emitActionID := actionID
 		emitTarget := toolName
 		emitVerdict := receiptVerdict
-		if requireReceipts && result.Blocked == nil && isRequiredReceiptMetadataMethod(mcpMethod) {
+		if result.Blocked == nil && (requireReceipts && isRequiredReceiptMetadataMethod(mcpMethod) || mcpMethod == "initialize" || mcpMethod == "tools/list") {
 			// initialize and tools/list are ordinary mediated handshake actions.
 			// They do not carry a tool name or an envelope, but strict evidence
 			// still needs an action identity before the HTTP bridge forwards them.
@@ -172,7 +203,7 @@ func scanHTTPInputDecision(msg []byte, logW io.Writer, sessionKey, auditSessionK
 					// surfaces. tools/call already carries its own actionID, so that
 					// path never reaches this branch.
 					emitActionID = receipt.NewActionID()
-				case requireReceipts && result.Blocked == nil:
+				case result.Blocked == nil:
 					// A clean A2A allow otherwise leaves both actionID and receiptVerdict
 					// empty, so emitMCPToolReceipt drops the emission (ActionID == "") and
 					// the request forwards with no receipt. Under require_receipts that is
@@ -198,6 +229,7 @@ func scanHTTPInputDecision(msg []byte, logW io.Writer, sessionKey, auditSessionK
 			receiptShard = opts.ReceiptGroup.Shards.Admit(receiptShard)
 		}
 		receiptOpts := mcpToolReceiptOpts{
+			denial:            &denialAudit,
 			ProxyOpts:         opts,
 			Shard:             receiptShard,
 			Log:               logW,
@@ -226,7 +258,26 @@ func scanHTTPInputDecision(msg []byte, logW io.Writer, sessionKey, auditSessionK
 			receiptOpts.ParentActionID = actionID
 			receiptOpts.ActionID = receipt.NewActionID()
 		}
+		if result.Blocked == nil && result.Deferred == nil && emitVerdict == config.ActionAllow && isPairedMCPMethod(mcpMethod) {
+			result.Outcome.Method = mcpMethod
+			receiptOpts.Outcome = &result.Outcome
+		}
+		if opts.receiptEffects.enabled {
+			result.v3Evidence = opts.withReceiptPolicyHash(receiptOpts.receiptOptions())
+			result.v3Evidence.RequestID = canonicalID(frame.ID)
+			result.v3Evidence.Method = frame.Method
+			result.v3Evidence.Target = firstNonEmpty(result.v3Evidence.Target, firstNonEmpty(frame.ToolCallName, frame.Method))
+			if result.Blocked != nil {
+				result.v3Evidence.ActionID, result.v3Evidence.ParentActionID = "", ""
+			}
+		}
+		if opts.receiptEffects.enabled && result.Deferred != nil {
+			return
+		}
 		if err := emitMCPToolReceipt(receiptOpts); err != nil && requiredReceipt && result.Blocked == nil {
+			result.Outcome.Receipt.Layer = "receipt_emission"
+			result.Outcome.settle(logW, opts, mcpOutcomeStatusBlocked, -1, "receipt_emission_failed")
+			result.Outcome = TrackedRequestOutcome{}
 			denialAudit = mcpOperationalBlockAudit(scanner.AuditReceiptEmission, "mcp_input", mcpReceiptEmissionReason)
 			result.Deferred = nil
 			result.Blocked = &BlockedRequest{
@@ -239,56 +290,26 @@ func scanHTTPInputDecision(msg []byte, logW io.Writer, sessionKey, auditSessionK
 			}
 			return
 		}
+		if emitVerdict == config.ActionForward && result.Blocked == nil {
+			result.admission = receiptOpts.receiptOptions()
+		}
 		if result.Deferred != nil {
 			result.Deferred.ShardIndex = receiptShard.ShardIndex
 			result.Deferred.ShardSelected = receiptShard.ShardSelected
-		}
-		// Only a required allow is written as an intent. A best-effort allow is a
-		// single-phase decision, and an outcome naming it reads as a broken chain
-		// ("outcome without matching intent") to the completeness verifier.
-		if requiredReceipt && result.Blocked == nil && receipt.NormalizeVerdict(emitVerdict) == config.ActionAllow {
-			outcomeReceipt := opts.withReceiptPolicyHash(receipt.EmitOpts{
-				ActionID:            emitActionID,
-				Verdict:             emitVerdict,
-				Layer:               receiptLayer,
-				Pattern:             receiptPattern,
-				Severity:            receiptSeverity,
-				RedactionProfile:    redactionCfg.Profile,
-				RedactionReport:     redactionReport,
-				Transport:           opts.Transport,
-				Target:              emitTarget,
-				MCPMethod:           mcpMethod,
-				ToolName:            emitTarget,
-				SessionTaintLevel:   taintEval.Risk.Level.String(),
-				SessionContaminated: taintEval.Risk.Contaminated,
-				RecentTaintSources:  taintEval.Risk.Sources,
-				SessionTaskID:       taintEval.Task.CurrentTaskID,
-				SessionTaskLabel:    taintEval.Task.CurrentTaskLabel,
-				AuthorityKind:       taintEval.Authority.String(),
-				TaintDecision:       taintEval.Result.Decision.String(),
-				TaintDecisionReason: taintEval.Result.Reason,
-				TaskOverrideApplied: taintEval.TaskOverrideApplied,
-				PolicyHash:          opts.receiptPolicyHash(),
-			})
-			if receiptContractGate != nil {
-				outcomeReceipt = mcpWithContractReceipt(outcomeReceipt, *receiptContractGate)
-			}
-			outcomeReceipt.ShardIndex = receiptShard.ShardIndex
-			outcomeReceipt.ShardSelected = receiptShard.ShardSelected
-			result.Outcome = TrackedRequestOutcome{Receipt: outcomeReceipt, Method: mcpMethod}
 		}
 	}()
 	// Registered after the receipt finalizer so it runs first. A failed
 	// authority check clears pending allow evidence and replaces the forward
 	// result before the caller can perform any upstream write.
 	defer func() {
-		if opts.AuthorityVerifier == nil || result.Blocked != nil {
+		if result.Blocked != nil {
 			return
 		}
 		if result.Deferred != nil {
+			// Release needs the effective frame even without an authority verifier.
+			result.Deferred.authorityFrame = frame
 			result.Deferred.authorityRef = authorityRef
 			result.Deferred.authorityCarrierErr = authorityCarrierErr
-			result.Deferred.authorityFrame = frame
 			return
 		}
 		if err := authorizeMCP(opts.warnContext(), authorityRef, authorityCarrierErr, frame, opts); err != nil {
@@ -346,11 +367,12 @@ func scanHTTPInputDecision(msg []byte, logW io.Writer, sessionKey, auditSessionK
 	// (proxy.go, proxy_http.go upstream handler). Forwarding a batch
 	// would produce a response blackhole. Rejecting here also closes the
 	// verdict.Method gap where per-call checks (DoW, chain, A2A) were
-	// silently skipped because the aggregated verdict had no Method.
+	// silently skipped because the aggregated verdict had no Method. The
+	// message format is not evidence about the session, so the refusal adds
+	// no score.
 	if trimmed := bytes.TrimSpace(msg); len(trimmed) > 0 && trimmed[0] == '[' {
 		denialAudit = mcpInputGateBlockAudit(scanner.AuditMCPProtocol, mcpBatchReason, audit.BlockClassProtective)
 		_, _ = fmt.Fprintf(logW, "pipelock: input: blocked batch request (not supported by MCP)\n")
-		recordAdaptiveSignal(session.SignalBlock)
 		receiptVerdict = config.ActionBlock
 		result.Blocked = &BlockedRequest{
 			ID:           frame.ID,
@@ -373,7 +395,7 @@ func scanHTTPInputDecision(msg []byte, logW io.Writer, sessionKey, auditSessionK
 
 	// Build the scan context once so pre-redaction and post-redaction
 	// scans share the same DLPWarnContext.
-	inputScanCtx := opts.warnContext()
+	inputScanCtx := opts.egress.withContext(opts.warnContext())
 	wc := scanner.DLPWarnContextFromCtx(inputScanCtx)
 	if policyHash := opts.receiptPolicyHash(); policyHash != "" {
 		wc.PolicyHash = policyHash
@@ -399,13 +421,16 @@ func scanHTTPInputDecision(msg []byte, logW io.Writer, sessionKey, auditSessionK
 	}
 	var preRedactionDLP []scanner.TextDLPMatch
 	if scanEnabled && redactionCfg.Matcher != nil {
+		inputScanCtx = withEgressMetrics(inputScanCtx, m)
+		originalCheck := m.BeginEgressCheck()
 		originalVerdict := scanRequestForAgent(inputScanCtx, msg, sc, action, onParseError, opts.addressProtectionAgent())
+		originalCheck.Finish(mcpInputObservation(originalVerdict, true))
 		if !originalVerdict.Clean && originalVerdict.Error == "" && preRedactionBlock(originalVerdict, action) &&
 			auditContentAction(opts.auditMode(), originalVerdict, action) == config.ActionBlock {
 			receiptLayer, receiptPattern, receiptSeverity = contentScanAttribution(originalVerdict)
 			_, _ = fmt.Fprintf(logW, "pipelock: input: blocked (%s)\n", joinInputVerdictReasons(originalVerdict))
 			denialAudit = mcpInputBlockAudit(originalVerdict)
-			recordAdaptiveSignal(session.SignalBlock)
+			recordAdaptiveSignal(preRedactionSignal(originalVerdict))
 			receiptVerdict = config.ActionBlock
 			result.Blocked = &BlockedRequest{
 				ID:             originalVerdict.ID,
@@ -475,6 +500,13 @@ func scanHTTPInputDecision(msg []byte, logW io.Writer, sessionKey, auditSessionK
 	// warn so the request forwards scrubbed but the match is still recorded.
 	// Refresh the receipt attribution from the restored verdict.
 	verdict = restoreRedactedDLPEvidence(verdict, preRedactionDLP, redactionReport, action)
+	if opts.egress != nil {
+		opts.egress.transformed = redactionReport != nil && redactionReport.Applied && redactionReport.TotalRedactions > 0
+		opts.egress.redacted = verdict.RedactedDLPOnly
+		if verdict.Error != "" {
+			opts.egress.incomplete = true
+		}
+	}
 	if verdict.RedactedDLPOnly {
 		eval.ContentVerdict = verdict
 		receiptLayer, receiptPattern, receiptSeverity = pickAttribution(eval)
@@ -532,6 +564,8 @@ func scanHTTPInputDecision(msg []byte, logW io.Writer, sessionKey, auditSessionK
 			// on an embedded A2A URL field) block the request (fail-closed)
 			// but must not feed adaptive enforcement. Resolver wobble is not
 			// evidence of agent misbehavior.
+		case eval.a2aWordingOnlyRefusal():
+			recordAdaptiveFinding(session.WordingRefusalSignal(), "a2a", eval.A2AResult.Reason)
 		case eval.A2AResult.IsConfigMismatch():
 			recordAdaptiveFinding(session.SignalNearMiss, "a2a", eval.A2AResult.Reason)
 		default:
@@ -585,6 +619,12 @@ func scanHTTPInputDecision(msg []byte, logW io.Writer, sessionKey, auditSessionK
 		receiptVerdict = config.ActionBlock
 		result.Blocked = &BlockedRequest{ID: verdict.ID, IsNotification: isRPCNotification(verdict.ID), ErrorCode: -32600, ErrorMessage: "pipelock: " + eval.DoWReason}
 		return result
+	case blockingGateToolDefinition:
+		blocked, reason := toolDefinitionCallDenial(opts, eval, logW)
+		denialAudit = reason
+		receiptVerdict = config.ActionBlock
+		result.Blocked = &blocked
+		return result
 	case blockingGateChain:
 		_, _ = fmt.Fprintf(logW, "pipelock: chain detected: %s (severity=%s, action=%s)\n",
 			eval.ChainPatternName, eval.ChainSeverity, eval.ChainAction)
@@ -614,6 +654,7 @@ func scanHTTPInputDecision(msg []byte, logW io.Writer, sessionKey, auditSessionK
 		}
 		return result
 	case blockingGateTaintBlock, blockingGateTaintAskDenied:
+		taintEval = eval.TaintDecision
 		denialAudit = mcpTaintDenialAudit()
 		logTaintDecision()
 		receiptVerdict = config.ActionBlock
@@ -622,7 +663,8 @@ func scanHTTPInputDecision(msg []byte, logW io.Writer, sessionKey, auditSessionK
 			IsNotification: isRPCNotification(verdict.ID),
 			LogMessage:     "blocked by taint policy",
 			ErrorCode:      -32002,
-			ErrorMessage:   "pipelock: " + eval.TaintDecision.Result.Reason,
+			ErrorMessage:   eval.TaintDecision.refusalMessage(),
+			ErrorData:      eval.TaintDecision.refusalData(),
 		}
 		return result
 	}
@@ -632,7 +674,7 @@ func scanHTTPInputDecision(msg []byte, logW io.Writer, sessionKey, auditSessionK
 	// finding is adaptive-neutral; DoW warn logs, records an anomaly,
 	// and records a near-miss. These happen after the switch so block
 	// dispatches skip them.
-	if eval.TaintApproved {
+	if eval.TaintDecision.Result.Reason == session.TaintTrustOverrideAfterHostile {
 		logTaintDecision()
 	}
 	if !eval.A2AResult.Clean && eval.A2AEffectiveAction != "" && eval.A2AEffectiveAction != config.ActionBlock {
@@ -702,8 +744,11 @@ func scanHTTPInputDecision(msg []byte, logW io.Writer, sessionKey, auditSessionK
 
 	// All clean - proceed (with block_all and CEE checks).
 	if verdict.Clean && !policyVerdict.Matched && bindingAction == "" && chainAction == "" {
+		result.actions.original = cleanInputAction
 		if baselineIdentity != "" {
 			baselineDecision := checkMCPToolCallBaselineAttempt(opts, baselineMetricsRecorder(opts, rec), baselineIdentity)
+			result.actions.baseline = baselineDecision.Action
+			result.actions.baselineDeviation = baselineDecision.Deviation
 			switch baselineDecision.Action {
 			case config.ActionBlock, config.ActionAsk:
 				_, _ = fmt.Fprintf(logW, "pipelock: input: blocked (%s)\n", baselineDecision.Detail)
@@ -712,6 +757,7 @@ func scanHTTPInputDecision(msg []byte, logW io.Writer, sessionKey, auditSessionK
 				receiptVerdict = config.ActionBlock
 				errMsg := ""
 				if baselineDecision.Action == config.ActionAsk {
+					result.actions.askFallback = true
 					errMsg = "pipelock: MCP request blocked by behavioral baseline"
 				}
 				result.Blocked = &BlockedRequest{
@@ -729,7 +775,13 @@ func scanHTTPInputDecision(msg []byte, logW io.Writer, sessionKey, auditSessionK
 		}
 		// block_all enforcement: deny ALL traffic (including clean) when the
 		// session is at an escalation level with block_all=true.
-		if rec != nil && decide.UpgradeAction("", rec.EscalationLevel(), adaptiveCfg) == config.ActionBlock {
+		var cleanAction string
+		if rec != nil {
+			cleanAction = decide.UpgradeAction("", rec.EscalationLevel(), adaptiveCfg)
+			result.actions.adaptiveChecked = true
+			result.actions.afterAdaptive = cleanAction
+		}
+		if cleanAction == config.ActionBlock {
 			_, _ = fmt.Fprintf(logW, "pipelock: adaptive upgrade (clean) -> block (level %s)\n", session.EscalationLabel(rec.EscalationLevel()))
 			denialAudit = mcpCleanAdaptiveBlockAudit()
 			if m != nil {
@@ -769,6 +821,7 @@ func scanHTTPInputDecision(msg []byte, logW io.Writer, sessionKey, auditSessionK
 			matchedPattern: &matchedPattern,
 			blockKind:      &ceeBlockKind,
 			contributors:   &ceeContributors,
+			egress:         opts.egress,
 		}
 		if reason := ceeRecordMCP(ceeOpts); reason != "" {
 			// Capture: record CEE verdict.
@@ -894,10 +947,15 @@ func scanHTTPInputDecision(msg []byte, logW io.Writer, sessionKey, auditSessionK
 	}
 	if !verdict.Clean {
 		effectiveAction = auditContentAction(opts.auditMode(), verdict, action)
+		result.actions.content = effectiveAction
 	}
 	if policyVerdict.Matched {
-		effectiveAction = mergeAction(effectiveAction, policyAuditAction(opts.auditMode(), policyVerdict))
+		policyAction := policyAuditAction(opts.auditMode(), policyVerdict)
+		result.actions.policy = policyAction
+		effectiveAction = mergeAction(effectiveAction, policyAction)
 	}
+	result.actions.binding = bindingAction
+	result.actions.chain = chainAction
 	if bindingAction != "" {
 		effectiveAction = mergeAction(effectiveAction, bindingAction)
 	}
@@ -912,7 +970,7 @@ func scanHTTPInputDecision(msg []byte, logW io.Writer, sessionKey, auditSessionK
 	errMsg := ""
 	if verdict.Clean && policyVerdict.Matched {
 		errCode = -32002
-		errMsg = errPolicyBlocked
+		errMsg = policyBlockedMessage(policyVerdict)
 	}
 	if bindingReason != "" && bindingAction == config.ActionBlock {
 		errCode = -32000
@@ -924,8 +982,11 @@ func scanHTTPInputDecision(msg []byte, logW io.Writer, sessionKey, auditSessionK
 	numberOnlyDecision := verdict.IsInformationalCardRuns() && !policyVerdict.Matched && bindingAction == "" && chainAction == ""
 	originalAction := effectiveAction
 	scoringAction := originalAction
+	result.actions.original = originalAction
 	if rec != nil && !entropyOnlyDecision && !numberOnlyDecision {
 		effectiveAction = decide.UpgradeAction(effectiveAction, rec.EscalationLevel(), adaptiveCfg)
+		result.actions.adaptiveChecked = true
+		result.actions.afterAdaptive = effectiveAction
 	}
 	if effectiveAction != originalAction {
 		errMsg = mcpAdaptiveBlockMessage(rec, adaptiveCfg, "mcp_input", logW)
@@ -944,6 +1005,8 @@ func scanHTTPInputDecision(msg []byte, logW io.Writer, sessionKey, auditSessionK
 		baselineDecision := checkMCPToolCallBaselineAttempt(opts, baselineMetricsRecorder(opts, rec), baselineIdentity)
 		if baselineDecision.Action != "" {
 			baselineAction = baselineDecision.Action
+			result.actions.baseline = baselineAction
+			result.actions.baselineDeviation = baselineDecision.Deviation
 			reasons = append(reasons, baselineDecision.Detail)
 			effectiveAction = mergeAction(effectiveAction, baselineDecision.Action)
 			scoringAction = mergeAction(scoringAction, baselineDecision.Action)
@@ -956,7 +1019,7 @@ func scanHTTPInputDecision(msg []byte, logW io.Writer, sessionKey, auditSessionK
 	// Deferral stores its correlation ID before the receipt finalizer runs.
 	// Metadata must share that ID with the deferred receipt and its resolution.
 	if effectiveAction == config.ActionDefer && actionID == "" &&
-		(IsA2AMethod(verdict.Method) || (requireReceipts && isRequiredReceiptMetadataMethod(verdict.Method))) {
+		(opts.receiptEffects.enabled || IsA2AMethod(verdict.Method) || (requireReceipts && isRequiredReceiptMetadataMethod(verdict.Method))) {
 		actionID = receipt.NewActionID()
 	}
 
@@ -1023,7 +1086,11 @@ func scanHTTPInputDecision(msg []byte, logW io.Writer, sessionKey, auditSessionK
 	case config.ActionBlock:
 		_, _ = fmt.Fprintf(logW, "pipelock: input: blocked (%s)\n", joinStrings(reasons))
 		denialAudit = mcpInputDecisionBlockAudit(verdict, contentBlock, policyVerdict, bindingAction, chainAction, eval.ChainPatternName, baselineAction)
-		if !entropyOnlyDecision {
+		switch {
+		case entropyOnlyDecision, eval.plainToolPolicyRefusal(verdict, scoringAction, baselineAction):
+		case eval.neutralInputRefusal(verdict, scoringAction, baselineAction):
+			recordAdaptiveFinding(session.WordingRefusalSignal(), "mcp_input", joinStrings(reasons))
+		default:
 			recordAdaptiveFinding(decide.UpgradedWarningSignal(scoringAction, session.SignalBlock), "mcp_input", joinStrings(reasons))
 		}
 		receiptVerdict = effectiveAction
@@ -1041,6 +1108,26 @@ func scanHTTPInputDecision(msg []byte, logW io.Writer, sessionKey, auditSessionK
 		}
 		return result
 	case config.ActionRedirect:
+		if opts.receiptEffects.enabled {
+			denialAudit = mcpInputGateBlockAudit(scanner.AuditMCPRedirect, mcpV3RedirectRefusal, audit.BlockClassProtective)
+			receiptVerdict = config.ActionBlock
+			result.Blocked = &BlockedRequest{
+				ID: verdict.ID, IsNotification: isNotification,
+				LogMessage: mcpV3RedirectRefusal, ErrorCode: -32002, ErrorMessage: mcpV3RedirectRefusal,
+			}
+			return result
+		}
+		if reason := mcpTaskReleaseRefusal(opts, frame, taintEval, true); reason != "" {
+			refusalReason := taintEval.recordTaskReleaseRefusal(reason)
+			receiptLayer, receiptPattern, receiptSeverity = mcpReceiptLayerTaint, refusalReason, taintReceiptSeverity(taintEval)
+			denialAudit = mcpTaintDenialAudit()
+			receiptVerdict = config.ActionBlock
+			result.Blocked = &BlockedRequest{
+				ID: frame.ID, IsNotification: isRPCNotification(frame.ID),
+				ErrorCode: -32002, ErrorMessage: "pipelock: " + reason,
+			}
+			return result
+		}
 		// Batch requests cannot be redirected element-by-element. Fail closed.
 		trimmedMsg := bytes.TrimSpace(msg)
 		if len(trimmedMsg) > 0 && trimmedMsg[0] == '[' {
@@ -1221,6 +1308,28 @@ func scanHTTPInputDecision(msg []byte, logW io.Writer, sessionKey, auditSessionK
 		result.Blocked = br
 		return result
 	case config.ActionDefer:
+		contractGate, contractErr := evaluateMCPToolGate(frame, effectiveAction, len(reasons) > 0, opts)
+		if contractErr != nil {
+			denialAudit = mcpInputGateBlockAudit(scanner.AuditContract, mcpContractEvalReason, audit.BlockClassInfrastructureError)
+			_, _ = fmt.Fprintf(logW, "pipelock: contract tool-call evaluation failed: %v\n", contractErr)
+			receiptVerdict = config.ActionBlock
+			result.Blocked = &BlockedRequest{
+				ID:             verdict.ID,
+				IsNotification: isRPCNotification(verdict.ID),
+				LogMessage:     "contract tool-call evaluation failed",
+				ErrorCode:      -32006,
+				ErrorMessage:   "pipelock: contract tool-call evaluation failed",
+			}
+			return result
+		}
+		if contractGate.Verdict == config.ActionBlock {
+			denialAudit = mcpInputGateBlockAudit(scanner.AuditContract, mcpContractDenyAuditReason, audit.BlockClassProtective)
+			_, _ = fmt.Fprintf(logW, "pipelock: contract blocked %s %q (%s)\n", enforcementKind, enforcementTarget, contractGate.Reason)
+			receiptVerdict = config.ActionBlock
+			receiptContractGate = &contractGate
+			result.Blocked = ptrMCPBlockedRequest(mcpContractBlockRequest(verdict.ID, contractGate, "pipelock: request blocked by live-lock contract"))
+			return result
+		}
 		manager := opts.deferManager()
 		if err := deferred.ValidateAction(opts.Transport, config.ActionDefer); err != nil {
 			denialAudit = mcpInputGateBlockAudit(scanner.AuditMCPDefer, mcpDeferUnsupportedReason, audit.BlockClassConfigMismatch)
@@ -1236,9 +1345,9 @@ func scanHTTPInputDecision(msg []byte, logW io.Writer, sessionKey, auditSessionK
 			}
 			return result
 		}
-		if manager == nil || !manager.Enabled() {
+		if err := deferredAdmissionError(manager, requireReceipts && !opts.receiptEffects.enabled); err != nil {
 			denialAudit = mcpInputGateBlockAudit(scanner.AuditMCPDefer, mcpDeferDisabledReason, audit.BlockClassConfigMismatch)
-			_, _ = fmt.Fprintf(logW, "pipelock: input: blocked (%s) [defer manager disabled]\n", joinStrings(reasons))
+			_, _ = fmt.Fprintf(logW, "pipelock: input: blocked (%s) [%v]\n", joinStrings(reasons), err)
 			recordAdaptiveSignal(session.SignalBlock)
 			receiptVerdict = config.ActionBlock
 			result.Blocked = &BlockedRequest{
@@ -1246,7 +1355,7 @@ func scanHTTPInputDecision(msg []byte, logW io.Writer, sessionKey, auditSessionK
 				IsNotification: isNotification,
 				LogMessage:     "blocked (defer disabled)",
 				ErrorCode:      -32002,
-				ErrorMessage:   "pipelock: defer is disabled",
+				ErrorMessage:   deferredAdmissionMessage(err),
 			}
 			return result
 		}
@@ -1278,13 +1387,19 @@ func scanHTTPInputDecision(msg []byte, logW io.Writer, sessionKey, auditSessionK
 			ResolverProfileName: resolverProfileName,
 			ArgDigest:           argsDigest(toolArgs),
 			Arguments:           toolArgs,
+			taskTaint:           taintEval,
 		}
 		return result
 	case config.ActionAsk:
 		// HITL for input scanning is impractical - fall back to block (same as stdio proxy).
+		result.actions.askFallback = true
 		_, _ = fmt.Fprintf(logW, "pipelock: input: blocked (%s) [ask not supported for input scanning]\n", joinStrings(reasons))
 		denialAudit = mcpInputDecisionBlockAudit(verdict, contentBlock || (!verdict.Clean && !policyVerdict.Matched && bindingAction == "" && chainAction == "" && baselineAction == ""), policyVerdict, bindingAction, chainAction, eval.ChainPatternName, baselineAction)
-		recordAdaptiveSignal(session.SignalBlock)
+		if eval.neutralInputRefusal(verdict, scoringAction, baselineAction) {
+			recordAdaptiveSignal(session.WordingRefusalSignal())
+		} else {
+			recordAdaptiveSignal(session.SignalBlock)
+		}
 		receiptVerdict = config.ActionBlock
 		result.Blocked = &BlockedRequest{
 			ID:             verdict.ID,
@@ -1325,6 +1440,7 @@ func scanHTTPInputDecision(msg []byte, logW io.Writer, sessionKey, auditSessionK
 			matchedPattern: &matchedPattern,
 			blockKind:      &ceeBlockKind,
 			contributors:   &ceeContributors,
+			egress:         opts.egress,
 		}
 		if reason := ceeRecordMCP(ceeOpts); reason != "" {
 			// Capture: record CEE verdict (warn-path).

@@ -25,12 +25,15 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/blockreason"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/contract/proxydecision"
+	"github.com/luckyPipewrench/pipelock/internal/httpstream"
 	"github.com/luckyPipewrench/pipelock/internal/killswitch"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
+	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
 
 // Block the existing v2 recorder seam, after the v1 outcome but before its
@@ -92,7 +95,7 @@ func TestOutcomeResponseFlushBeforeReceipt(t *testing.T) {
 				v2 := proxydecision.NewEmitter(proxydecision.EmitterConfig{
 					Recorder: storage, Signer: proxydecision.NewKeyedSigner(rph.priv), Principal: "local", Actor: "pipelock",
 				})
-				cfg := config.Defaults()
+				cfg := configtest.Defaults()
 				cfg.Internal = nil
 				cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
 				cfg.APIAllowlist = nil
@@ -205,7 +208,7 @@ func TestOutcomeResponseFlushBeforeReceipt(t *testing.T) {
 				}()
 				select {
 				case <-storage.entered:
-				case <-time.After(5 * time.Second):
+				case <-time.After(testwait.Deadline(5 * time.Second)):
 					t.Fatal("outcome emitter did not enter storage")
 				}
 				select {
@@ -213,7 +216,7 @@ func TestOutcomeResponseFlushBeforeReceipt(t *testing.T) {
 					if err != nil {
 						t.Fatalf("response not delivered while outcome storage blocked: %v", err)
 					}
-				case <-time.After(5 * time.Second):
+				case <-time.After(testwait.Deadline(5 * time.Second)):
 					t.Fatal("response buffered behind outcome storage")
 				}
 				select {
@@ -224,13 +227,13 @@ func TestOutcomeResponseFlushBeforeReceipt(t *testing.T) {
 				// The client has closed its response before the outcome finishes.
 				select {
 				case <-cancelled:
-				case <-time.After(5 * time.Second):
+				case <-time.After(testwait.Deadline(5 * time.Second)):
 					t.Fatal("client disconnect did not cancel the request before outcome completion")
 				}
 				release()
 				select {
 				case <-done:
-				case <-time.After(5 * time.Second):
+				case <-time.After(testwait.Deadline(5 * time.Second)):
 					t.Fatal("handler did not finish outcome emission")
 				}
 				receipts := rph.findReceipts(t)
@@ -327,6 +330,7 @@ func TestOutcomeResponseFlushEarlyReturns(t *testing.T) {
 				},
 			})
 			handler := setupFetchProxyWithReceipts(t, rph, func(cfg *config.Config) {
+				configtest.EnableBuiltInLanguageRules(cfg)
 				cfg.APIAllowlist = nil
 				cfg.FlightRecorder.RequireReceipts = true
 				cfg.ForwardProxy.Enabled = true
@@ -595,7 +599,7 @@ func runOutcomeFlushFailure(t *testing.T, surface string, disconnect bool, write
 			if !errors.Is(err, http.ErrServerClosed) {
 				t.Errorf("server exit: %v", err)
 			}
-		case <-time.After(3 * time.Second):
+		case <-time.After(testwait.Deadline(3 * time.Second)):
 			t.Error("server did not exit")
 		}
 	})
@@ -623,7 +627,7 @@ func runOutcomeFlushFailure(t *testing.T, surface string, disconnect bool, write
 		if !disconnect && writeTimeout == 0 && (len(writer.deadlines) != 1 || writer.deadlines[0].IsZero()) {
 			t.Fatalf("missing bounded flush deadline: %v", writer.deadlines)
 		}
-	case <-time.After(3 * time.Second):
+	case <-time.After(testwait.Deadline(3 * time.Second)):
 		t.Fatal("outcome recording remained blocked on a client that never reads")
 	}
 	var found bool
@@ -636,7 +640,7 @@ func runOutcomeFlushFailure(t *testing.T, surface string, disconnect bool, write
 		if err := receipt.VerifyWithKey(rcpt, rph.pubHex); err != nil {
 			t.Fatal(err)
 		}
-		wantReason, wantVerdict := receiptReasonIncomplete, config.ActionAllow
+		wantReason, wantVerdict := httpstream.Cancelled, config.ActionAllow
 		if surface == "fetch" {
 			wantReason, wantVerdict = "delivery_error", config.ActionWarn
 		} else if !strings.Contains(ar.Pattern, "bytes=unknown") {
@@ -778,7 +782,7 @@ func testOutcomeSyntheticResponseBeforeReceipt(t *testing.T, surface, condition 
 			if err != nil {
 				t.Errorf("server exit: %v", err)
 			}
-		case <-time.After(5 * time.Second):
+		case <-time.After(testwait.Deadline(5 * time.Second)):
 			t.Error("server did not finish after storage release")
 		}
 	})
@@ -816,7 +820,7 @@ func testOutcomeSyntheticResponseBeforeReceipt(t *testing.T, surface, condition 
 	}()
 	select {
 	case <-storage.entered:
-	case <-time.After(4 * time.Second):
+	case <-time.After(testwait.Deadline(4 * time.Second)):
 		t.Fatal("outcome recorder did not enter storage")
 	}
 	if err := <-orderingResult; err != nil {

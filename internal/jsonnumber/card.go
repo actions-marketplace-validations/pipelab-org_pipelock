@@ -8,6 +8,8 @@ import (
 	"io"
 	"regexp"
 	"strings"
+
+	"github.com/luckyPipewrench/pipelock/internal/carddlp"
 )
 
 // NumberBoundary marks a typed scalar join in the card-only view. It is not
@@ -28,6 +30,8 @@ var boundarySeparator = regexp.MustCompile(`,\x1f([sntu]?),`)
 // CardRun retains the provenance of a candidate as well as its digits.
 // NumberOnly requires at least two pieces, all JSON number integer components.
 type CardRun struct {
+	Reconstructed  bool // candidate crosses two or more scalar pieces
+	DerivedNumber  bool // a numeric scalar omitted fraction or exponent syntax
 	Digits         string
 	SpaceCandidate string // complete pieces joined by one ASCII space, or an exact WINDOW hit
 	NumberOnly     bool
@@ -36,55 +40,21 @@ type CardRun struct {
 
 // ShippedCardPattern is the canonical generic card rule. Config and the
 // structured redactor share it; the scanner applies the configured luhn rule.
-const ShippedCardPattern = `\b\d{4}(?:[- ]?\d){11,15}\b`
+const ShippedCardPattern = `\b(?:\d{14,19}|\d{4}(?:[ ._/-]{1,2}\d{4}){2}[ ._/-]{1,2}\d{2,4}|\d{4}[ ._/-]{1,2}\d{6}[ ._/-]{1,2}\d{4,5}|\d{4}(?:[ ._/-]{1,2}\d{4}){3}[ ._/-]{1,2}\d{1,3})\b`
 
-var shippedCardRule = regexp.MustCompile(ShippedCardPattern)
+// LegacyCardPattern remains recognized in existing operator preset copies.
+const LegacyCardPattern = `\b\d{4}(?:[- ]?\d){11,15}\b`
+
+var (
+	shippedCardRule         = regexp.MustCompile(LegacyCardPattern)
+	shippedPresentationRule = regexp.MustCompile(ShippedCardPattern)
+)
 
 // IsShippedCardPattern reports whether regex is the canonical card rule. Only
 // that rule retries shorter candidates; an operator regex that merely carries
 // the luhn validator keeps whole-match semantics.
-func IsShippedCardPattern(regex string) bool { return regex == ShippedCardPattern }
-
-// AcceptedCardEnd returns the end of the card in one ordinary FindAll hit of
-// the shipped rule, judged by accept(end) over hit[:end]. The complete hit is
-// tried first. The rule is greedy and its validator sees only what it is
-// given, so a card followed by a separator and another digit ("12/27",
-// "2 apples", "-3") yields one hit that fails the issuer or Luhn check.
-//
-// On that failure the start stays fixed and the end moves back to each
-// separator already inside the hit, longest first. The separators are the
-// rule's own [- ] class. A retried prefix keeps at least cardRunMinDigits
-// digits, which is both the rule's floor (\d{4} plus eleven repeats) and the
-// validator's, so every retry is itself a complete match of the shipped rule
-// ending on a word boundary. A retry never ends inside a contiguous digit
-// group, never moves the start, and never looks past the original hit.
-func AcceptedCardEnd(hit string, accept func(end int) bool) (int, bool) {
-	if accept(len(hit)) {
-		return len(hit), true
-	}
-	digits := 0
-	for i := range len(hit) {
-		if hit[i] >= '0' && hit[i] <= '9' {
-			digits++
-		}
-	}
-	for end := len(hit) - 1; end > 0; end-- {
-		switch c := hit[end]; {
-		case c >= '0' && c <= '9':
-			digits--
-			continue
-		case c != ' ' && c != '-':
-			// Not a shipped-rule hit; judge only the complete candidate.
-			return 0, false
-		}
-		if digits < cardRunMinDigits {
-			break
-		}
-		if accept(end) {
-			return end, true
-		}
-	}
-	return 0, false
+func IsShippedCardPattern(regex string) bool {
+	return regex == ShippedCardPattern || regex == LegacyCardPattern
 }
 
 // Enforces applies UNION to a validated candidate: either a complete-piece
@@ -99,13 +69,26 @@ func (run CardRun) Enforces(pattern *regexp.Regexp) bool {
 
 // EnforcesShippedRule shares the scanner's default criterion with consumers
 // that cannot import the scanner, such as the structured redactor.
-func (run CardRun) EnforcesShippedRule() bool { return run.Enforces(shippedCardRule) }
+func (run CardRun) EnforcesShippedRule() bool {
+	if run.NumberOnly {
+		return false
+	}
+	if run.Enforces(shippedCardRule) {
+		return true
+	}
+	// Typed scalar joins keep their existing whole-piece grammar; literal
+	// leaf matching separately retains every legacy space/dash presentation.
+	return run.Enforces(shippedPresentationRule)
+}
 
 type cardPiece struct {
+	derived   bool
 	digits    string
 	spelling  string // string piece as written when it contains rule separators
 	number    bool
 	untrusted bool
+	rawStart  int
+	rawEnd    int
 }
 
 // stringCardPiece accepts a whole string value made of digit groups joined by
@@ -152,120 +135,116 @@ func CardBoundary(leftNumber, rightNumber bool) string {
 // These are the existing validateLuhn length bounds. Run enumeration uses
 // them only to cap work; the configured regex and validator decide findings.
 const (
-	cardRunMinDigits = 15
+	cardRunMinDigits = carddlp.MinDigits
 	cardRunMaxDigits = 19
 )
 
+// HasShippedCardCandidate shares the bounded candidate language with the
+// terminal decoder's admission check. The full lane still confirms every span.
+func HasShippedCardCandidate(text string, validate func(string) bool) bool {
+	return carddlp.VisitWindow(text, func(c carddlp.Candidate) bool { return validate(text[c.Start:c.End]) })
+}
+
 // ValidCardNumber applies the card issuer ranges and Luhn checksum used by
 // the scanner's luhn validator. The JSON run pass and redactor share it.
-func ValidCardNumber(s string) bool {
-	var digits [cardRunMaxDigits]byte
-	n := 0
-	for i := range len(s) {
-		if s[i] < '0' || s[i] > '9' {
-			continue
-		}
-		if n >= len(digits) {
-			return false
-		}
-		digits[n] = s[i] - '0'
-		n++
-	}
-	if n < cardRunMinDigits || !ValidCardIssuer(digits[:n], n) {
-		return false
-	}
-	sum := 0
-	for i := n - 1; i >= 0; i-- {
-		d := int(digits[i])
-		if (n-i)%2 == 0 {
-			d *= 2
-			if d > 9 {
-				d -= 9
-			}
-		}
-		sum += d
-	}
-	return sum%10 == 0
-}
+func ValidCardNumber(s string) bool { return carddlp.ValidCardNumber(s) }
 
-// ValidCardIssuer checks the established card network prefixes and lengths.
-func ValidCardIssuer(digits []byte, n int) bool {
-	// Every issuer length below is at least cardRunMinDigits, so shorter
-	// input is never a card; the guard also keeps the prefix reads in bounds.
-	if n < cardRunMinDigits || len(digits) < cardRunMinDigits {
-		return false
-	}
-	prefix4 := int(digits[0])*1000 + int(digits[1])*100 + int(digits[2])*10 + int(digits[3])
-	prefix6 := prefix4*100 + int(digits[4])*10 + int(digits[5])
-	switch digits[0] {
-	case 4:
-		return n == 16 || n == 19
-	case 5:
-		return digits[1] >= 1 && digits[1] <= 5 && n == 16
-	case 3:
-		if digits[1] == 4 || digits[1] == 7 {
-			return n == 15
-		}
-		return prefix4 >= 3528 && prefix4 <= 3589 && n >= 16 && n <= 19
-	case 6:
-		if prefix4 == 6011 || (prefix4 >= 6440 && prefix4 <= 6499) ||
-			(prefix6 >= 622126 && prefix6 <= 622925) || digits[1] == 5 {
-			return n == 16 || n == 19
-		}
-	case 2:
-		return prefix4 >= 2221 && prefix4 <= 2720 && n == 16
-	}
-	return false
-}
+// ValidCardIssuer shares issuer validation with every card consumer.
+func ValidCardIssuer(digits []byte, n int) bool { return carddlp.ValidCardIssuer(digits, n) }
 
 func appendCardSubruns(runs []CardRun, pieces []cardPiece) []CardRun {
+	out, _ := appendCardSubrunsSpans(runs, nil, pieces)
+	return out
+}
+
+func appendCardSubrunsSpans(runs []CardRun, spans [][2]int, pieces []cardPiece) ([]CardRun, [][2]int) {
+	var candBuf [cardRunMaxDigits + 8]byte
+	var spaceBuf [128]byte
 	for start, first := range pieces {
-		var candidate strings.Builder
-		var spaced strings.Builder
+		if len(first.digits) == 0 || !carddlp.ValidIssuerFirstDigit(first.digits[0]) {
+			continue
+		}
+		candLen := 0
+		spaceLen := 0
+		var spaceHeap []byte
 		numberOnly := true
+		derived := false
 		untrusted := false
 		for end := start; end < len(pieces); end++ {
-			candidate.WriteString(pieces[end].digits)
-			if end > start {
-				spaced.WriteByte(' ')
-			}
-			if pieces[end].spelling != "" {
-				spaced.WriteString(pieces[end].spelling)
-			} else {
-				spaced.WriteString(pieces[end].digits)
-			}
-			numberOnly = numberOnly && pieces[end].number
-			untrusted = untrusted || pieces[end].untrusted
-			size := candidate.Len()
-			if size > cardRunMaxDigits {
+			digs := pieces[end].digits
+			if candLen+len(digs) > cardRunMaxDigits {
 				break
 			}
-			if (end > start || first.number) && size >= cardRunMinDigits {
-				if value := candidate.String(); ValidCardNumber(value) {
-					spaceCandidate := spaced.String()
-					if untrusted {
-						spaceCandidate = value
-					}
-					runs = append(runs, CardRun{Digits: value, SpaceCandidate: spaceCandidate, NumberOnly: numberOnly && end > start && !untrusted})
+			copy(candBuf[candLen:], digs)
+			candLen += len(digs)
+
+			sp := pieces[end].spelling
+			if sp == "" {
+				sp = digs
+			}
+			needSpace := len(sp)
+			if end > start {
+				needSpace++
+			}
+			if spaceHeap == nil && spaceLen+needSpace <= len(spaceBuf) {
+				if end > start {
+					spaceBuf[spaceLen] = ' '
+					spaceLen++
+				}
+				copy(spaceBuf[spaceLen:], sp)
+				spaceLen += len(sp)
+			} else {
+				if spaceHeap == nil {
+					spaceHeap = make([]byte, spaceLen)
+					copy(spaceHeap, spaceBuf[:spaceLen])
+				}
+				if end > start {
+					spaceHeap = append(spaceHeap, ' ')
+				}
+				spaceHeap = append(spaceHeap, sp...)
+			}
+
+			derived = derived || pieces[end].derived
+			numberOnly = numberOnly && pieces[end].number
+			untrusted = untrusted || pieces[end].untrusted
+			if (end > start || first.number) && candLen >= cardRunMinDigits && carddlp.ValidCardDigitsASCII(candBuf[:candLen]) {
+				value := string(candBuf[:candLen])
+				var spaceCandidate string
+				if untrusted {
+					spaceCandidate = value
+				} else if spaceHeap != nil {
+					spaceCandidate = string(spaceHeap)
+				} else {
+					spaceCandidate = string(spaceBuf[:spaceLen])
+				}
+				runs = append(runs, CardRun{DerivedNumber: derived, Reconstructed: end > start, Digits: value, SpaceCandidate: spaceCandidate, NumberOnly: numberOnly && end > start && !untrusted})
+				if spans != nil {
+					spans = append(spans, [2]int{first.rawStart, pieces[end].rawEnd})
 				}
 			}
 		}
 	}
-	return runs
+	return runs, spans
 }
 
-// appendCardWindows applies the shipped rule's ordinary greedy FindAll to the
-// typed scalar sequence, accepting each hit's card through AcceptedCardEnd as
-// the scanner does. Keep literal string context and separators: compacting
+// appendCardWindows enumerates overlapping candidates in the typed scalar
+// sequence while retaining its existing whole-match grammar. Keep literal string context and separators: compacting
 // them would invent matches outside that rule. Only hits crossing a typed join
 // belong here; whole-leaf matching remains the caller's ordinary scan.
 func appendCardWindows(runs []CardRun, pieces []cardPiece) []CardRun {
+	out, _ := appendCardWindowsSpans(runs, nil, pieces)
+	return out
+}
+
+func appendCardWindowsSpans(runs []CardRun, runSpans [][2]int, pieces []cardPiece) ([]CardRun, [][2]int) {
 	if len(pieces) < 2 {
-		return runs
+		return runs, runSpans
 	}
 	var joined strings.Builder
 	type span struct {
 		start, end int
+		rawStart   int
+		rawEnd     int
 		number     bool
 	}
 	spans := make([]span, 0, len(pieces))
@@ -279,84 +258,238 @@ func appendCardWindows(runs []CardRun, pieces []cardPiece) []CardRun {
 		} else {
 			joined.WriteString(piece.digits)
 		}
-		spans = append(spans, span{start, joined.Len(), piece.number})
+		spans = append(spans, span{start, joined.Len(), piece.rawStart, piece.rawEnd, piece.number})
 	}
 	text := joined.String()
-	seen := make(map[CardRun]struct{}, len(runs))
-	for _, run := range runs {
-		seen[run] = struct{}{}
+	type runSpanKey struct {
+		run  CardRun
+		span [2]int
 	}
-	next := 0
-	for _, loc := range shippedCardRule.FindAllStringIndex(text, -1) {
-		hit := text[loc[0]:loc[1]]
-		end, ok := AcceptedCardEnd(hit, func(end int) bool { return ValidCardNumber(hit[:end]) })
-		if !ok {
-			continue
+	var seen map[CardRun]struct{}
+	var seenSpan map[runSpanKey]struct{}
+	if runSpans != nil {
+		seenSpan = make(map[runSpanKey]struct{}, len(runs))
+		for i, run := range runs {
+			seenSpan[runSpanKey{run: run, span: runSpans[i]}] = struct{}{}
 		}
-		candidate := hit[:end]
-		for next < len(spans) && spans[next].end <= loc[0] {
+	} else {
+		seen = make(map[CardRun]struct{}, len(runs))
+		for _, run := range runs {
+			seen[run] = struct{}{}
+		}
+	}
+
+	next := 0
+	carddlp.Visit(text, true, func(c carddlp.Candidate) bool {
+		// Typed WINDOW reconstruction retains the original bounded grammar. New
+		// literal group presentations are inspected on each leaf independently.
+		loc := shippedCardRule.FindStringIndex(text[c.Start:c.End])
+		if loc == nil || loc[0] != 0 || loc[1] != c.End-c.Start {
+			return false
+		}
+		if c.Start > 0 {
+			b := text[c.Start-1]
+			if b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '_' {
+				return false
+			}
+		}
+
+		for next < len(spans) && spans[next].end <= c.Start {
 			next++
 		}
-		// Pieces cut off by a shorter accepted end take no part in the run:
-		// a trailing string cannot promote a number-only card to enforcing.
 		count, stringHit := 0, false
-		for i := next; i < len(spans) && spans[i].start < loc[0]+end; i++ {
-			if spans[i].end > loc[0] {
+		rawStart, rawEnd := -1, 0
+		for _, span := range spans[next:] {
+			if span.start >= c.End {
+				break
+			}
+			if span.end > c.Start {
+				if rawStart < 0 {
+					rawStart = span.rawStart
+				}
+				rawEnd = span.rawEnd
 				count++
-				stringHit = stringHit || !spans[i].number
+				stringHit = stringHit || !span.number
 			}
 		}
 		if count > 1 {
-			digits := cardSeparatorRemover.Replace(candidate)
-			run := CardRun{Digits: digits, SpaceCandidate: candidate, NumberOnly: !stringHit, RetryOnly: end != len(hit)}
-			if run.RetryOnly {
-				// A complete-piece run already existed before retry was added.
-				if _, exists := seen[CardRun{Digits: digits, SpaceCandidate: candidate, NumberOnly: !stringHit}]; exists {
-					continue
+			run := CardRun{Reconstructed: true, Digits: c.Digits, SpaceCandidate: text[c.Start:c.End], NumberOnly: !stringHit}
+			// Preserve whole-match semantics for operator Luhn regexes. WINDOW
+			// candidates absent from complete-piece reconstruction are fallback-only.
+			if runSpans != nil {
+				sp := [2]int{rawStart, rawEnd}
+				if _, exists := seenSpan[runSpanKey{run: run, span: sp}]; exists {
+					return false
 				}
+				window := text[c.Start:min(len(text), c.Start+40)]
+				if greedy := shippedCardRule.FindStringIndex(window); greedy != nil && greedy[0] == 0 && greedy[1] > c.End-c.Start {
+					run.RetryOnly = true
+				}
+				key := runSpanKey{run: run, span: sp}
+				if _, exists := seenSpan[key]; !exists {
+					seenSpan[key] = struct{}{}
+					runs = append(runs, run)
+					runSpans = append(runSpans, sp)
+				}
+				return false
+			}
+			if _, exists := seen[run]; exists {
+				return false
+			}
+			// The old greedy grammar could swallow a following digit group. Only
+			// that shortening is canonical-only; ordinary WINDOW hits stay shared.
+			window := text[c.Start:min(len(text), c.Start+40)]
+			if greedy := shippedCardRule.FindStringIndex(window); greedy != nil && greedy[0] == 0 && greedy[1] > c.End-c.Start {
+				run.RetryOnly = true
 			}
 			if _, exists := seen[run]; !exists {
 				seen[run] = struct{}{}
 				runs = append(runs, run)
 			}
 		}
-	}
-	return runs
+		return false
+	})
+
+	return runs, runSpans
 }
 
 // BoundaryCardRuns returns runs made by joining typed scalar atoms. A run
 // needs a typed boundary, so ordinary comma-separated prose is not promoted.
 func BoundaryCardRuns(view string) []CardRun {
-	boundaries := boundarySeparator.FindAllStringSubmatch(view, -1)
-	if len(boundaries) == 0 {
-		return nil
+	runs, _ := boundaryCardRunsInternal(view, false)
+	return runs
+}
+
+// BoundaryCardRunsWithSpans returns every typed boundary card run occurrence
+// plus each occurrence's [rawStart, rawEnd) byte bounds in view for incremental
+// sliding-window reuse. Unlike BoundaryCardRuns, it retains distinct occurrence
+// spans of repeated values so window filtering cannot drop a later occurrence.
+func BoundaryCardRunsWithSpans(view string) ([]CardRun, [][2]int) {
+	return boundaryCardRunsInternal(view, true)
+}
+
+func boundaryCardRunsInternal(view string, trackSpans bool) ([]CardRun, [][2]int) {
+	if strings.IndexByte(view, '\x1f') < 0 {
+		return nil, nil
 	}
-	parts := boundarySeparator.Split(view, -1)
+	var parts []string
+	var partSpans [][2]int
+	var tags []byte
+	pos := 0
+	for {
+		rel := strings.Index(view[pos:], ",\x1f")
+		if rel < 0 {
+			break
+		}
+		at := pos + rel
+		next := at + 2
+		var tag byte
+		if next < len(view) {
+			switch view[next] {
+			case ',':
+				parts = append(parts, view[pos:at])
+				if trackSpans {
+					partSpans = append(partSpans, [2]int{pos, at})
+				}
+				tags = append(tags, 0)
+				pos = next + 1
+				continue
+			case 's', 'n', 't', 'u':
+				if next+1 < len(view) && view[next+1] == ',' {
+					tag = view[next]
+					parts = append(parts, view[pos:at])
+					if trackSpans {
+						partSpans = append(partSpans, [2]int{pos, at})
+					}
+					tags = append(tags, tag)
+					pos = next + 2
+					continue
+				}
+			}
+		}
+		// Not a valid boundary separator; search past this ",\x1f".
+		if at+2 >= len(view) {
+			break
+		}
+		// Keep searching for the next separator while preserving pos as part start.
+		scan := at + 2
+		found := false
+		for scan < len(view) {
+			r2 := strings.Index(view[scan:], ",\x1f")
+			if r2 < 0 {
+				break
+			}
+			a2 := scan + r2
+			n2 := a2 + 2
+			if n2 < len(view) {
+				if view[n2] == ',' {
+					parts = append(parts, view[pos:a2])
+					if trackSpans {
+						partSpans = append(partSpans, [2]int{pos, a2})
+					}
+					tags = append(tags, 0)
+					pos = n2 + 1
+					found = true
+					break
+				}
+				if (view[n2] == 's' || view[n2] == 'n' || view[n2] == 't' || view[n2] == 'u') && n2+1 < len(view) && view[n2+1] == ',' {
+					parts = append(parts, view[pos:a2])
+					if trackSpans {
+						partSpans = append(partSpans, [2]int{pos, a2})
+					}
+					tags = append(tags, view[n2])
+					pos = n2 + 2
+					found = true
+					break
+				}
+			}
+			scan = a2 + 2
+		}
+		if !found {
+			break
+		}
+	}
+	if len(tags) == 0 {
+		return nil, nil
+	}
+	parts = append(parts, view[pos:])
+	if trackSpans {
+		partSpans = append(partSpans, [2]int{pos, len(view)})
+	}
 	var runs []CardRun
+	var runSpans [][2]int
+	if trackSpans {
+		runSpans = make([][2]int, 0, 8)
+	}
 	var pieces []cardPiece
 	var windows []cardPiece
 	flush := func() {
-		if len(pieces) > 1 {
-			runs = appendCardSubruns(runs, pieces)
+		if len(pieces) > 1 || len(pieces) == 1 && pieces[0].derived {
+			runs, runSpans = appendCardSubrunsSpans(runs, runSpans, pieces)
 		}
-		pieces = nil
+		pieces = pieces[:0]
 	}
 	for i, part := range parts {
 		number := true
-		if i > 0 && (boundaries[i-1][1] == "s" || boundaries[i-1][1] == "t") {
+		if i > 0 && (tags[i-1] == 's' || tags[i-1] == 't') {
 			number = false
 		}
-		if i < len(boundaries) && (boundaries[i][1] == "n" || boundaries[i][1] == "t") {
+		if i < len(tags) && (tags[i] == 'n' || tags[i] == 't') {
 			number = false
 		}
-		untrusted := i > 0 && boundaries[i-1][1] == "u" || i < len(boundaries) && boundaries[i][1] == "u"
+		untrusted := i > 0 && tags[i-1] == 'u' || i < len(tags) && tags[i] == 'u'
 		// Only numeric atoms carry IntegralView's trailing comma mask. A string
 		// prefix, suffix, sign or comma must not be cropped into a new piece.
+		derived := number && !untrusted && strings.HasSuffix(part, ",")
 		if number || untrusted {
 			part = strings.TrimRight(part, ",")
 		}
-		windows = append(windows, cardPiece{spelling: part, number: number && !untrusted})
-		piece := cardPiece{digits: part}
+		var rs, re int
+		if trackSpans {
+			rs, re = partSpans[i][0], partSpans[i][1]
+		}
+		windows = append(windows, cardPiece{spelling: part, number: number && !untrusted, derived: derived, rawStart: rs, rawEnd: re})
+		piece := cardPiece{digits: part, derived: derived, rawStart: rs, rawEnd: re}
 		if number && !untrusted {
 			if !allDigits(part) {
 				flush()
@@ -364,6 +497,7 @@ func BoundaryCardRuns(view string) []CardRun {
 			}
 		} else if grouped, ok := stringCardPiece(part); ok {
 			piece = grouped
+			piece.rawStart, piece.rawEnd = rs, re
 		} else {
 			flush()
 			continue
@@ -373,7 +507,7 @@ func BoundaryCardRuns(view string) []CardRun {
 		pieces = append(pieces, piece)
 	}
 	flush()
-	return appendCardWindows(runs, windows)
+	return appendCardWindowsSpans(runs, runSpans, windows)
 }
 
 // CardRuns returns adjacent scalar candidates and single numeric cards.
@@ -399,11 +533,28 @@ const (
 	CardRunNumberLimit
 )
 
+// mayBeJSONStart reports whether text can begin a valid JSON document: only
+// JSON whitespace, then a byte that opens an object, array, string, number or
+// literal. It lets callers skip json.Valid for plain prose.
+func mayBeJSONStart(text string) bool {
+	for i := 0; i < len(text); i++ {
+		switch text[i] {
+		case ' ', '\t', '\r', '\n':
+			continue
+		case '{', '[', '"', '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 't', 'f', 'n':
+			return true
+		default:
+			return false
+		}
+	}
+	return false
+}
+
 // CardRunsWithLimit also reports a valid document whose number or nesting
 // exceeds the typed inspection budget. Callers must refuse that document.
 // Invalid JSON is left to the transport parser or the ordinary text scan.
 func CardRunsWithLimit(text string, maxDepth int) ([]CardRun, CardRunLimit) {
-	if !json.Valid([]byte(text)) {
+	if !mayBeJSONStart(text) || !json.Valid([]byte(text)) {
 		return nil, CardRunWithinBudget
 	}
 	dec := json.NewDecoder(strings.NewReader(text))
@@ -460,12 +611,12 @@ func CardRunsWithLimit(text string, maxDepth int) ([]CardRun, CardRunLimit) {
 			integer, _, _ = strings.Cut(integer, "E")
 			windows = append(windows, cardPiece{spelling: integer, number: true})
 			if allDigits(integer) {
-				pieces = append(pieces, cardPiece{digits: integer, number: true})
+				pieces = append(pieces, cardPiece{digits: integer, number: true, derived: strings.ContainsAny(v.String(), ".eE")})
 			} else {
 				flush()
 				// A minus sign ends adjacency, but does not exempt a single card.
 				if unsigned, signed := strings.CutPrefix(integer, "-"); signed && allDigits(unsigned) {
-					runs = appendCardSubruns(runs, []cardPiece{{digits: unsigned, number: true}})
+					runs = appendCardSubruns(runs, []cardPiece{{digits: unsigned, number: true, derived: strings.ContainsAny(v.String(), ".eE")}})
 				}
 			}
 		default:
@@ -492,7 +643,7 @@ func ScalarIntegerCardRuns(number string) []CardRun {
 	if !allDigits(integer) || len(integer) > cardRunMaxDigits {
 		return nil
 	}
-	return appendCardSubruns(nil, []cardPiece{{digits: integer, number: true}})
+	return appendCardSubruns(nil, []cardPiece{{digits: integer, number: true, derived: strings.ContainsAny(number, ".eE")}})
 }
 
 func allDigits(value string) bool {

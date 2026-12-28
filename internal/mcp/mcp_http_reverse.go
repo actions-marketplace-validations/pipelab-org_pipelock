@@ -4,6 +4,7 @@
 package mcp
 
 import (
+	"bufio"
 	"bytes"
 	"cmp"
 	"context"
@@ -26,11 +27,13 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/luckyPipewrench/pipelock/internal/ael"
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/authlimit"
 	"github.com/luckyPipewrench/pipelock/internal/blockreason"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/decide"
+	"github.com/luckyPipewrench/pipelock/internal/deferred"
 	"github.com/luckyPipewrench/pipelock/internal/httpstream"
 	"github.com/luckyPipewrench/pipelock/internal/killswitch"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/jsonrpc"
@@ -84,19 +87,20 @@ const (
 )
 
 type mcpListenerBlockDecision struct {
-	reason          blockreason.Reason
-	headerSeverity  blockreason.Severity
-	retry           blockreason.Retry
-	layer           string
-	pattern         string
-	target          string
-	receiptSeverity string
-	mutateReceipt   func(receipt.EmitOpts) receipt.EmitOpts
+	reason            blockreason.Reason
+	headerSeverity    blockreason.Severity
+	retry             blockreason.Retry
+	layer             string
+	pattern           string
+	target            string
+	receiptSeverity   string
+	mutateReceipt     func(receipt.EmitOpts) receipt.EmitOpts
+	skipLegacyReceipt bool
 	// intent, when it has an action ID, is the allowed intent already written
 	// for this call. The refusal is then recorded as that intent's blocked
 	// outcome under the same action ID, so the chain ties the block to the call
 	// instead of holding an allow intent next to an unrelated block.
-	intent receipt.EmitOpts
+	intent TrackedRequestOutcome
 	// outcomeReason is the reason recorded in that blocked outcome; empty uses
 	// pattern. Free-text detail belongs in the receipt's other fields.
 	outcomeReason string
@@ -196,9 +200,15 @@ func RunHTTPListenerProxy(
 	// startup race. A launcher can still exit before this first syscall; closing
 	// that earlier window needs a harness-owned lifetime primitive.
 	startupParentWatch := parentWatchOpts{startPPID: os.Getppid()}
-	safeLogW := &syncWriter{w: logW}
+	safeLogW := &syncWriter{w: logW, receiptMetrics: opts.Metrics}
+	defer safeLogW.flushReceiptFailures()
 	ctx, stopSession, _ := newSessionBoundContext(ctx, startupParentWatch, nil, safeLogW, opts.sessionExitForTest)
 	defer stopSession()
+	if opts.ListenerDoor != nil {
+		if opts.ListenerBearerToken != "" || opts.ListenerBearerTokenFn != nil || opts.ListenerAllowUnauthenticated || opts.ListenerPrincipalResolver != nil {
+			return fmt.Errorf("MCP door cannot be combined with static, anonymous or alternate principal authentication")
+		}
+	}
 	opts.UpstreamHeaders = canonicalizeListenerUpstreamHeaders(opts.UpstreamHeaders)
 	if err := validateListenerBearerToken(opts.ListenerBearerToken); err != nil {
 		return err
@@ -211,7 +221,7 @@ func RunHTTPListenerProxy(
 		return err
 	}
 	opts.ListenerAllowedOrigins = allowedOrigins
-	if !listenerIsLoopback(ln) && opts.ListenerBearerToken == "" && !opts.ListenerAllowUnauthenticated {
+	if !listenerIsLoopback(ln) && opts.ListenerBearerToken == "" && !opts.ListenerAllowUnauthenticated && opts.ListenerDoor == nil {
 		return fmt.Errorf("non-loopback MCP listener requires bearer authentication or explicit unauthenticated acknowledgement")
 	}
 	if opts.ContractServer == "" {
@@ -225,7 +235,7 @@ func RunHTTPListenerProxy(
 	}
 	startupAuditOpts := opts
 	startupAuditOpts.Transport = "mcp_http_listener"
-	if gate, gateErr := evaluateMCPUpstreamGate(ctx, upstreamURL, opts); gateErr != nil {
+	if gate, gateErr := mcpStartupGate(ctx, upstreamURL, opts); gateErr != nil {
 		dropMCPDenial(startupAuditOpts, mcpStartupDenialAudit(mcpListenerContractEvalDenialAudit()), "startup")
 		return fmt.Errorf("contract upstream evaluation: %w", gateErr)
 	} else if gate.Verdict == config.ActionBlock {
@@ -256,18 +266,27 @@ func RunHTTPListenerProxy(
 	// once here so we do not re-run opts.redactionConfig() three times.
 	baseRedactionCfg := opts.redactionConfig()
 	baseOpts := MCPProxyOpts{
+		EgressEvidenceRun:           opts.EgressEvidenceRun,
+		EgressEvidenceRotate:        opts.EgressEvidenceRotate,
+		EgressEvidenceTransport:     opts.EgressEvidenceTransport,
+		EgressEvidenceDestRef:       opts.EgressEvidenceDestRef,
+		EgressEvidenceDestRedaction: opts.EgressEvidenceDestRedaction,
+
+		receiptEffects:            opts.receiptEffects,
+		TaskOperatorAPI:           opts.TaskOperatorAPI,
+		TaskOperatorAPIFn:         opts.TaskOperatorAPIFn,
 		Scanner:                   opts.scanner(),
 		ScannerFn:                 opts.ScannerFn,
 		AuditMode:                 opts.AuditMode,
 		AuditModeFn:               opts.AuditModeFn,
 		ReloadMu:                  opts.ReloadMu,
-		Approver:                  opts.Approver,
 		InputCfg:                  opts.inputCfg(),
 		InputCfgFn:                opts.InputCfgFn,
 		ToolCfg:                   nil,
 		ToolCfgFn:                 nil,
 		PolicyCfg:                 opts.policyCfg(),
 		PolicyCfgFn:               opts.PolicyCfgFn,
+		ListenerDoor:              opts.ListenerDoor,
 		KillSwitch:                opts.KillSwitch,
 		ChainMatcher:              opts.chainMatcher(),
 		ChainMatcherFn:            opts.ChainMatcherFn,
@@ -366,7 +385,7 @@ func RunHTTPListenerProxy(
 
 	mux.HandleFunc("/health", func(rawWriter http.ResponseWriter, r *http.Request) {
 		var denialAudit mcpDenialAudit
-		w := &mcpListenerDenialWriter{ResponseWriter: rawWriter, opts: opts, descriptor: &denialAudit}
+		w := newListenerDenialWriter(rawWriter, opts, &denialAudit)
 		if loopbackListener && opts.ListenerBearerToken == "" && opts.ListenerBearerTokenFn == nil &&
 			!listenerLoopbackHostAllowed(r.Host, ln.Addr()) {
 			denialAudit = mcpListenerAdmissionDenialAudit()
@@ -379,7 +398,10 @@ func RunHTTPListenerProxy(
 
 	mux.HandleFunc("/", func(rawWriter http.ResponseWriter, r *http.Request) {
 		var denialAudit mcpDenialAudit
-		w := &mcpListenerDenialWriter{ResponseWriter: rawWriter, opts: opts, descriptor: &denialAudit}
+		w := newListenerDenialWriter(rawWriter, opts, &denialAudit)
+		if r.Method == http.MethodPost {
+			defer w.explainInputRefusal(safeLogW)
+		}
 		// MCP responses are never storable by an intermediary. Protocol revision
 		// 2026-07-28 lets a server mark list and read results cacheScope "public",
 		// and a retained tools/list is the tool-poisoning surface: a poisoned or
@@ -404,6 +426,12 @@ func RunHTTPListenerProxy(
 				w.WriteHeader(http.StatusNoContent)
 				return
 			}
+		}
+		// Protected-resource metadata is public, but follows the same origin
+		// policy so an allowed browser client can read it.
+		if opts.ListenerDoor != nil && r.URL.Path == opts.ListenerDoor.MetadataPath() && r.Method == http.MethodGet {
+			opts.ListenerDoor.WriteMetadata(w)
+			return
 		}
 		// Bearer guessing bound. Runs BEFORE the bearer compare so a spent
 		// budget yields no oracle and a parallel burst cannot outrun the count.
@@ -452,14 +480,18 @@ func RunHTTPListenerProxy(
 			}
 			_, _ = fmt.Fprintf(safeLogW, "pipelock: listener authentication unavailable\n")
 			denialAudit = mcpListenerAdmissionDenialAudit()
-			http.Error(w, "listener authentication unavailable", http.StatusServiceUnavailable)
+			if opts.ListenerDoor != nil {
+				opts.ListenerDoor.WriteFailure(w, tokenErr)
+			} else {
+				http.Error(w, "listener authentication unavailable", http.StatusServiceUnavailable)
+			}
 			return
 		}
 		// A loopback bind is not an authentication boundary when a browser can
 		// reach it through a DNS-rebound hostname. Tokenless loopback listeners
 		// accept only literal loopback authorities or localhost on the actual
 		// bound port. Authenticated listeners may use deployment-specific names.
-		if loopbackListener && listenerToken == "" && !listenerLoopbackHostAllowed(r.Host, ln.Addr()) {
+		if loopbackListener && listenerToken == "" && opts.ListenerDoor == nil && !listenerLoopbackHostAllowed(r.Host, ln.Addr()) {
 			denialAudit = mcpListenerAdmissionDenialAudit()
 			http.Error(w, "host not allowed", http.StatusForbidden)
 			return
@@ -491,6 +523,9 @@ func RunHTTPListenerProxy(
 		// forwarded regardless of the auth outcome, so drop it unconditionally,
 		// and scrub Authorization whenever it also carries the listener token.
 		r.Header.Del(listenerProxyAuthorization)
+		if opts.ListenerDoor != nil {
+			r.Header.Del(listenerAuthorization)
+		}
 		if consumedAuthHeader != "" {
 			r.Header.Del(consumedAuthHeader)
 		}
@@ -557,7 +592,37 @@ func RunHTTPListenerProxy(
 		// without restarting the long-lived listener.
 		adaptiveCfg := opts.adaptiveCfg()
 		requestBaseOpts := baseOpts.snapshotScanPolicy()
+		requestBaseOpts.requestID = w.opts.requestID
+		if listenerPrincipal.doorIdentity != nil {
+			requestBaseOpts.v3DoorIdentity = listenerPrincipal.doorIdentity
+			requestBaseOpts.AuthorityActor = listenerPrincipal.actor
+		}
+		admission, admissionErr := requestBaseOpts.admitNativeRequest(safeLogW)
+		if admissionErr != nil {
+			denialAudit = mcpOperationalBlockAudit(scanner.AuditReceiptEmission, "mcp_input", mcpReceiptEmissionReason)
+			http.Error(w, receipt.NativeAdmissionRefusalText(admissionErr), http.StatusServiceUnavailable)
+			return
+		}
+		requestBaseOpts.nativeAdmission = admission
+		defer admission.ReleaseNativeAdmission()
+		requestCtx, stopCapacity := httpstream.WithCapacityGrace(r.Context(), w, admission.NativeLease, opts.shutdownGrace())
+		defer stopCapacity()
+		admissionCtx, finishWarnings := requestBaseOpts.nativeWarningContext(requestCtx, admission)
+		defer finishWarnings()
+		if requestBaseOpts.receiptEffects.enabled {
+			w.localReply = &mcpListenerLocalReply{
+				ctx: admissionCtx, writer: w, opts: requestBaseOpts, log: safeLogW,
+				evidence: receipt.EmitOpts{Method: r.Method, Transport: deferred.SurfaceMCPHTTPListener},
+			}
+			defer w.localReply.finish()
+		}
+		r = r.WithContext(admissionCtx)
+		requestBaseOpts.WarnContext = admissionCtx
 		reqScanner := requestBaseOpts.scanner()
+		evidence := requestBaseOpts.beginEgress()
+		defer evidence.close()
+		requestBaseOpts.egress = evidence
+		r = r.WithContext(evidence.withContext(r.Context()))
 		if reqScanner == nil {
 			_, _ = fmt.Fprintf(safeLogW, "pipelock: scanner unavailable\n")
 			denialAudit = mcpOperationalBlockAudit(scanner.AuditScannerUnavailable, "mcp_input", "MCP scanner unavailable")
@@ -570,6 +635,15 @@ func RunHTTPListenerProxy(
 			_, _ = w.Write(resp)
 			return
 		}
+		// Per-request audit logger carrying the vetted correlation tag, so
+		// every event this HTTP request emits can be matched to the client's
+		// tag. The JSON-RPC id is client-chosen and not unique, so it cannot
+		// key this; the logger copy is scoped to this request instead. Vet it
+		// as soon as the scanner is ready so later refusals, including a
+		// server identity refusal, carry it.
+		requestBaseOpts.AuditLogger = baseOpts.AuditLogger.WithCorrelation(
+			audit.CorrelationIDFromHeader(r.Context(), r.Header, opts.CorrelationHeader, reqScanner))
+		w.opts.AuditLogger = requestBaseOpts.AuditLogger
 		if opts.ServerIdentityHeadersFn != nil {
 			// Use the same header merger as the actual upstream request. Bind only
 			// operator/client-selected headers, not transport-generated framing.
@@ -600,13 +674,6 @@ func RunHTTPListenerProxy(
 			}
 			requestBaseOpts = requestBaseOpts.withServerIdentity(identity)
 		}
-		// Per-request audit logger carrying the vetted correlation tag, so
-		// every event this HTTP request emits can be matched to the client's
-		// tag. The JSON-RPC id is client-chosen and not unique, so it cannot
-		// key this; the logger copy is scoped to this request instead.
-		requestBaseOpts.AuditLogger = baseOpts.AuditLogger.WithCorrelation(
-			audit.CorrelationIDFromHeader(r.Context(), r.Header, opts.CorrelationHeader, reqScanner))
-		w.opts.AuditLogger = requestBaseOpts.AuditLogger
 		fullRequestBaseOpts := requestBaseOpts
 		reset := listenerClients.resetUpstreamToolDriftStateIfRequested(opts.toolCfg(), io.Discard)
 		reportReset := reset.Result == ResetAuthorityAccepted
@@ -653,32 +720,41 @@ func RunHTTPListenerProxy(
 		stateBound := false
 		principalBound := false
 		var sessionCapacityErr error
+		var clientRecorder session.Recorder
 		// The HTTP adapter projects refusals from the recorder that scores this
 		// request. Every state the request binds, unbound ones included, sets it.
-		bindRefusalRecorder := func(state *mcpListenerClientState) {
-			w.opts.Rec = state.recorder
+		bindRefusalRecorder := func(rec session.Recorder) {
+			clientRecorder = rec
+			w.opts.Rec = rec
 			w.opts.AdaptiveCfg = adaptiveCfg
 			w.opts.AdaptiveCfgFn = nil
 		}
-		setClientState := func(state *mcpListenerClientState) {
+		setClientState := func(state *mcpListenerClientState, recorder session.Recorder) {
 			clientState = state
 			clientStateKey = state.key
-			bindRefusalRecorder(state)
+			bindRefusalRecorder(recorder)
 			listenerToolCfgFn := func() *tools.ToolScanConfig {
 				return listenerClients.toolConfigAtDriftEpoch(clientState, opts.toolCfg(), upstreamDriftEpoch)
 			}
 			requestBaseOpts.ToolCfg = listenerToolCfgFn()
 			requestBaseOpts.ToolCfgFn = listenerToolCfgFn
 		}
+		bindClientState := func(state *mcpListenerClientState) {
+			var recorder session.Recorder
+			recorder, sessionCapacityErr = listenerClients.recorderForRequest(state)
+			setClientState(state, recorder)
+		}
 		// Bind this request to the shared drift baseline after any pending signed
 		// reset above and before the request reaches the upstream.
 		upstreamDriftEpoch = listenerClients.upstreamDriftEpoch()
-		setClientState(clientState)
+		setClientState(clientState, nil)
 		if statefulControls && listenerPrincipal.key != "" {
 			if state, ok := listenerClients.stateForPrincipal(listenerPrincipal); ok {
-				setClientState(state)
+				bindClientState(state)
 				stateBound = true
 				principalBound = true
+				requestBaseOpts.taskSubject = listenerPrincipal.key
+				session.BindTaskSubject(clientRecorder, listenerPrincipal.key)
 			}
 		}
 		// The legacy session-header partition is only safe for a client that
@@ -687,8 +763,10 @@ func RunHTTPListenerProxy(
 		// keyed by client-controlled routing data; it goes to the unbound
 		// stateless path below instead.
 		if statefulControls && !requireStateToken && !stateBound && listenerPrincipal.key == "" {
-			if state, err := listenerClients.stateForLegacySessionWithCapacity(r.Header.Get("Mcp-Session-Id")); state != nil {
-				setClientState(state)
+			if legacyID := r.Header.Get("Mcp-Session-Id"); legacyID == "" {
+				stateBound = true // Keep the request-local state without allocating a store entry.
+			} else if state, err := listenerClients.stateForLegacySessionWithCapacity(legacyID); state != nil {
+				bindClientState(state)
 				stateBound = true
 			} else {
 				// A nil state always refuses, even if a future path omits the error.
@@ -697,7 +775,7 @@ func RunHTTPListenerProxy(
 		}
 		if requireStateToken && !stateBound && listenerPrincipal.key == "" && listenerSessionToken != "" {
 			if state, ok := listenerClients.stateForToken(listenerSessionToken); ok {
-				setClientState(state)
+				bindClientState(state)
 				stateBound = true
 			}
 		}
@@ -711,7 +789,7 @@ func RunHTTPListenerProxy(
 			if state := listenerClients.newUnboundState(); state != nil {
 				clientState = state
 				clientStateKey = state.key
-				bindRefusalRecorder(state)
+				bindRefusalRecorder(state.recorder)
 				defer listenerClients.discardUnboundState(state)
 			} else {
 				sessionCapacityErr = session.ErrCapacity
@@ -740,27 +818,37 @@ func RunHTTPListenerProxy(
 				Transport: requestBaseOpts.Transport,
 				Target:    dec.target,
 			})
-			if dec.intent.ActionID != "" {
-				actionID = dec.intent.ActionID
-				receiptOpts = mcpOutcomeReceiptOpts(dec.intent, mcpOutcomeStatusBlocked, -1, firstNonEmpty(dec.outcomeReason, dec.pattern))
+			if dec.intent.Receipt.ActionID != "" {
+				actionID = dec.intent.Receipt.ActionID
+				receiptOpts = mcpOutcomeReceiptOpts(dec.intent.Receipt, mcpOutcomeStatusBlocked, -1, firstNonEmpty(dec.outcomeReason, dec.pattern))
 				receiptOpts.Verdict = config.ActionBlock
 				receiptOpts.Layer = dec.layer
 			}
 			if dec.mutateReceipt != nil {
 				receiptOpts = dec.mutateReceipt(receiptOpts)
 			}
+			if local := w.localReply; local != nil {
+				evidence := receiptOpts
+				evidence.ActionID, evidence.ParentActionID = "", ""
+				evidence.Method, evidence.RequestID = local.evidence.Method, local.evidence.RequestID
+				local.evidence = evidence
+			}
 			receiptEmitted := false
 			emitter := requestBaseOpts.receiptEmitter()
 			v2Emitter := requestBaseOpts.v2ReceiptEmitter()
-			if emitter != nil || v2Emitter != nil || requestBaseOpts.ReceiptGroup != nil || requestBaseOpts.requireReceipts() {
+			if dec.intent.handle != nil {
+				if dec.intent.handle.settled.CompareAndSwap(false, true) {
+					receiptEmitted = dec.intent.handle.emit(safeLogW, receiptOpts, true) == nil
+				}
+			} else if !dec.skipLegacyReceipt && (emitter != nil || v2Emitter != nil || requestBaseOpts.ReceiptGroup != nil || requestBaseOpts.legacyReceiptsRequired()) {
 				if _, emitErr := requestBaseOpts.emitReceiptDecision(MCPDecision{
 					Receipt:        receiptOpts,
-					RequireReceipt: requestBaseOpts.requireReceipts(),
+					RequireReceipt: requestBaseOpts.legacyReceiptsRequired(),
 					// A blocked outcome closes an intent written durably under
 					// required recording; sync it the same way.
-					Durable: requestBaseOpts.requireReceipts() && dec.intent.ActionID != "",
+					Durable: requestBaseOpts.legacyReceiptsRequired() && dec.intent.Receipt.ActionID != "",
 				}); emitErr != nil {
-					logReceiptEmitFailure(safeLogW, emitErr, requestBaseOpts.requireReceipts(), config.ActionBlock)
+					logReceiptEmitFailure(safeLogW, emitErr, requestBaseOpts.legacyReceiptsRequired(), config.ActionBlock)
 				} else if emitter != nil || v2Emitter != nil || requestBaseOpts.ReceiptGroup != nil {
 					receiptEmitted = true
 				}
@@ -792,15 +880,16 @@ func RunHTTPListenerProxy(
 			_, _ = w.Write(upstreamErrorResponse(nil, sessionCapacityErr))
 			return
 		}
-		rejectMissingListenerState := func(id json.RawMessage) {
+		rejectMissingListenerState := func(id json.RawMessage, intent TrackedRequestOutcome) {
 			emitListenerBlockDecision(mcpListenerBlockDecision{
 				reason:          blockreason.SessionBinding,
 				headerSeverity:  blockreason.SeverityCritical,
 				retry:           blockreason.RetryPolicy,
 				layer:           "mcp_listener_session",
-				pattern:         "listener_session_token_required",
+				pattern:         listenerSessionRequiredPattern,
 				target:          "mcp:listener-session",
 				receiptSeverity: config.SeverityHigh,
+				intent:          intent,
 			})
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusForbidden)
@@ -887,7 +976,11 @@ func RunHTTPListenerProxy(
 		}
 		// intent is the call's allowed intent when the input scan wrote one; it
 		// is zero for GET and DELETE, which have none.
-		blockedByUpstreamContract := func(rpcID json.RawMessage, gateOpts MCPProxyOpts, intent receipt.EmitOpts) bool {
+		// intent is read only on refusal so a held best-effort receipt becomes an
+		// intent only for a call that is actually refused.
+		// It returns the reason the contract refused the request, or "".
+		upstreamContractRefusal := func(rpcID json.RawMessage, gateOpts MCPProxyOpts, intent func() TrackedRequestOutcome) string {
+			gateOpts.egress = evidence
 			if gate, gateErr := evaluateMCPUpstreamGateForMethod(r.Context(), upstreamURL, r.Method, gateOpts); gateErr != nil {
 				denialAudit = mcpListenerContractEvalDenialAudit()
 				_, _ = fmt.Fprintf(safeLogW, "pipelock: contract upstream evaluation failed: %v\n", gateErr)
@@ -899,19 +992,20 @@ func RunHTTPListenerProxy(
 					pattern:         mcpContractEvaluationFailedReason,
 					target:          "mcp:contract:upstream",
 					receiptSeverity: config.SeverityHigh,
-					intent:          intent,
+					intent:          intent(),
 				})
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(http.StatusForbidden)
 				_, _ = w.Write(blockRequestResponse(mcpContractBlockRequest(rpcID, mcpContractGateOutput{}, "pipelock: contract upstream evaluation failed")))
-				return true
+				return mcpContractEvaluationFailedReason
 			} else if gate.Verdict == config.ActionBlock {
 				denialAudit = mcpUpstreamGateDenialAudit(gate)
 				_, _ = fmt.Fprintf(safeLogW, "pipelock: contract upstream denied: %s\n", gate.Reason)
+				reason := mcpContractBlockReason(gate)
 				emitListenerBlockDecision(mcpListenerBlockDecision{
-					reason:          mcpContractBlockReason(gate),
+					reason:          reason,
 					headerSeverity:  blockreason.SeverityCritical,
-					retry:           blockreason.RetryNone,
+					retry:           blockreason.RetryFor(reason),
 					layer:           mcpContractReceiptLayer,
 					pattern:         firstNonEmpty(gate.Reason, mcpContractDeniedReason),
 					target:          "mcp:contract:upstream",
@@ -919,15 +1013,15 @@ func RunHTTPListenerProxy(
 					mutateReceipt: func(opts receipt.EmitOpts) receipt.EmitOpts {
 						return mcpWithContractReceipt(opts, gate)
 					},
-					intent:        intent,
+					intent:        intent(),
 					outcomeReason: mcpContractDeniedReason,
 				})
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(http.StatusForbidden)
 				_, _ = w.Write(blockRequestResponse(mcpContractBlockRequest(rpcID, gate, "pipelock: upstream URL blocked by live-lock contract")))
-				return true
+				return mcpContractDeniedReason
 			}
-			return false
+			return ""
 		}
 
 		// GET and DELETE forward client Authorization / A2A headers to the
@@ -956,6 +1050,67 @@ func RunHTTPListenerProxy(
 				PolicyHash:    requestBaseOpts.receiptPolicyHash(),
 			})
 		}
+		effect := mcpV3NetworkExchange{ctx: r.Context(), opts: requestBaseOpts, log: safeLogW}
+		if w.localReply != nil {
+			w.localReply.exchange = &effect
+			effect.beforeDeniedWrite = w.recordV3RefusalID
+		}
+		var endDeletedSession func()
+		defer func() {
+			effect.finish()
+			if endDeletedSession != nil {
+				endDeletedSession()
+			}
+		}()
+		clearReplySession := func() {
+			w.Header().Del("Mcp-Session-Id")
+			w.Header().Del(listenerSessionTokenHeader)
+		}
+		refuseReceipt := func(err error) {
+			logMCPV3Error(safeLogW, err)
+			clearReplySession()
+			if w.localReply != nil {
+				w.localReply.receiptFailure = true
+			}
+			http.Error(w, "pipelock: receipt admission failed", http.StatusServiceUnavailable)
+		}
+		refuseSend := func(frame MCPFrame, err error) {
+			logMCPV3Error(safeLogW, err)
+			clearReplySession()
+			effect.opts.WarnContext = effect.ctx
+			if deliveryErr := effect.opts.writeV3SendDenial(safeLogW, w, frame, effect.refusedSend, err); deliveryErr != nil {
+				_ = httpstream.Abort(r.Context(), deliveryErr)
+				return
+			}
+			if frame.Method != "" && isRPCNotification(frame.ID) {
+				if w.localReply != nil {
+					w.localReply.receiptFailure = true
+				}
+				w.WriteHeader(http.StatusAccepted)
+			}
+		}
+		admitReply := func() bool {
+			if err := effect.admitReply(); err != nil {
+				refuseReceipt(err)
+				return false
+			}
+			return effect.send == nil || effect.ctx.Err() == nil
+		}
+
+		writeEffectStatus := func(status int) {
+			if !w.claimEffectReply() {
+				return
+			}
+			effect.wrote = true
+			if effect.send != nil && status != http.StatusNoContent && status != http.StatusNotModified {
+				w.Header().Set("Content-Length", "0")
+			}
+			w.WriteHeader(status)
+			if effect.send != nil {
+				effect.framed = http.NewResponseController(w.ResponseWriter).Flush() == nil
+			}
+		}
+
 		// relayUpstreamClientError answers the client with the upstream's own
 		// 4xx: its status, the headers a client acts on (the OAuth challenge in
 		// WWW-Authenticate above all) and its body, once the response scanner
@@ -964,15 +1119,14 @@ func RunHTTPListenerProxy(
 		// that means "no GET stream", or read a JSON-RPC error. Anything the
 		// scanner flags or cannot read gets the sanitized 502 instead. It
 		// returns false for any other status so the caller carries on.
-		relayUpstreamClientError := func(upResp *http.Response, rpcID json.RawMessage, reqRec session.Recorder, auditSessionKey string, intent receipt.EmitOpts) bool {
+		relayUpstreamClientError := func(upResp *http.Response, rpcID json.RawMessage, reqRec session.Recorder, auditSessionKey string, intent TrackedRequestOutcome) bool {
 			if !transport.IsClientError(upResp.StatusCode) {
 				return false
 			}
+			effect.observed = true
 			outcomeReason := "upstream_http_client_error"
 			defer func() {
-				if intent.ActionID != "" {
-					emitMCPOutcomeReceipt(requestBaseOpts.receiptEmitter(), requestBaseOpts.v2ReceiptEmitter(), requestBaseOpts.ReceiptGroup, safeLogW, intent, "error", -1, outcomeReason, requestBaseOpts.requireReceipts())
-				}
+				intent.settle(safeLogW, requestBaseOpts, "error", -1, outcomeReason)
 			}()
 			withhold := func(reason string, callerDetail ...string) {
 				w.setResponseDenial(reason)
@@ -1008,37 +1162,46 @@ func RunHTTPListenerProxy(
 			}
 			if problem := reply.framingProblem(rpcID); problem != "" {
 				if problem == refusalFramingDisguised {
-					recordListenerFinding(reqRec, upstreamContentSignal(), auditSessionKey, mcpReceiptLayerResponse, problem)
+					recordListenerFinding(reqRec, session.SignalZeroPointEnforcement, auditSessionKey, mcpReceiptLayerResponse, problem)
 				}
 				withhold(problem)
 				return true
 			}
-			if ok, finding := reply.scan(requestBaseOpts); !ok {
+			if ok, finding, wordingOnly := reply.scanClassified(requestBaseOpts); !ok {
 				denialAudit = mcpListenerReplyBlockAudit(finding)
 				// The clean-only error relay refuses independently of adaptive
-				// upgrades and the tool-result response action. The withheld
-				// reply is upstream content, so the finding stays an observation
-				// in every response-scanning mode.
-				recordListenerFinding(reqRec, upstreamContentSignal(), auditSessionKey, mcpReceiptLayerResponse, finding)
+				// upgrades and the tool-result response action. Withholding
+				// upstream content interrupts recovery without adding points,
+				// except a refusal caused only by wording, which leaves it alone.
+				replySig := session.SignalZeroPointEnforcement
+				if wordingOnly {
+					replySig = session.WordingRefusalSignal()
+				}
+				recordListenerFinding(reqRec, replySig, auditSessionKey, mcpReceiptLayerResponse, finding)
 				withhold(finding)
+				return true
+			}
+			if !admitReply() {
 				return true
 			}
 			relayOpts := requestBaseOpts
 			relayOpts.Rec = reqRec
 			relayOpts.AdaptiveCfg = adaptiveCfg
 			relayOpts.AdaptiveCfgFn = nil
-			if ok, reason, detail := reply.writeIfActive(w, clientState, relayOpts); !ok {
+			if ok, framed, reason, detail := reply.writeIfActive(w, clientState, relayOpts); !ok {
 				if detail != "" {
 					withhold(reason, detail)
 				} else {
 					withhold(reason)
 				}
+			} else {
+				effect.wrote, effect.framed = true, framed
 			}
 			return true
 		}
 		blockedByAdaptiveLockdown := func() bool {
 			reqOpts := requestBaseOpts
-			reqOpts.Rec = clientState.recorder
+			reqOpts.Rec = clientRecorder
 			reqOpts.AdaptiveCfg = adaptiveCfg
 			reqOpts.AdaptiveCfgFn = nil
 			tryRecoverSession(reqOpts.Rec, adaptiveCfg, adaptiveRecoveryContext{sessionKey: listenerStateAuditKey(), logger: reqOpts.AuditLogger, metrics: opts.Metrics})
@@ -1055,7 +1218,7 @@ func RunHTTPListenerProxy(
 			return true
 		}
 		blockedByForwardedHeaderDLP := func() bool {
-			headerResult := scanMCPListenerHeadersForTarget(r.Context(), r.Header, reqScanner, opts.requestBodyCfg(), upstreamURL)
+			headerResult := scanMCPListenerHeadersForTarget(withEgressMetrics(r.Context(), opts.Metrics), r.Header, reqScanner, opts.requestBodyCfg(), upstreamURL)
 			if headerResult == nil {
 				return false
 			}
@@ -1071,7 +1234,7 @@ func RunHTTPListenerProxy(
 				target:          "mcp:listener-header:" + http.CanonicalHeaderKey(headerResult.header),
 				receiptSeverity: config.SeverityHigh,
 			})
-			recordListenerFinding(clientState.recorder, session.SignalBlock, listenerStateAuditKey(), mcpReceiptLayerInput, pattern)
+			recordListenerFinding(clientRecorder, session.SignalBlock, listenerStateAuditKey(), mcpReceiptLayerInput, pattern)
 			w.Header().Set("Content-Type", "application/json")
 			resp, _ := json.Marshal(rpcError{
 				JSONRPC: jsonrpc.Version,
@@ -1084,7 +1247,10 @@ func RunHTTPListenerProxy(
 			if reqA2ACfg == nil || !reqA2ACfg.Enabled {
 				return false
 			}
+			headerCheck := BeginA2AHeaderCheck(opts.Metrics, r.Header)
 			headerResult := ScanA2AHeaders(r.Context(), r.Header, reqScanner, reqA2ACfg)
+			headerCheck.Finish(headerResult.EgressObservation())
+			evidence.observe(a2aHeadersSite, headerResult.EgressObservation(), headerResult.DLPFindings)
 			if headerResult.Clean {
 				return false
 			}
@@ -1094,10 +1260,11 @@ func RunHTTPListenerProxy(
 				_, _ = fmt.Fprintf(safeLogW, "pipelock: a2a header blocked: %s\n", headerResult.Reason)
 			}
 			denialAudit = mcpA2AHeaderDenialAudit(headerResult)
+			reason := a2aHeaderBlockReason(headerResult)
 			emitListenerBlockDecision(mcpListenerBlockDecision{
-				reason:          a2aHeaderBlockReason(headerResult),
+				reason:          reason,
 				headerSeverity:  blockreason.SeverityCritical,
-				retry:           blockreason.RetryNone,
+				retry:           blockreason.RetryFor(reason),
 				layer:           mcpReceiptLayerA2A,
 				pattern:         firstNonEmpty(headerResult.Reason, mcpReceiptA2AHeaderPattern),
 				target:          mcpReceiptA2AHeaderTarget,
@@ -1109,9 +1276,9 @@ func RunHTTPListenerProxy(
 				// (e.g., DNS timeout resolving an Extensions URL) are
 				// not evidence of agent misbehavior.
 			case headerResult.IsConfigMismatch():
-				recordListenerFinding(clientState.recorder, session.SignalNearMiss, listenerStateAuditKey(), "a2a", headerResult.Reason)
+				recordListenerFinding(clientRecorder, session.SignalNearMiss, listenerStateAuditKey(), "a2a", headerResult.Reason)
 			default:
-				recordListenerFinding(clientState.recorder, session.SignalBlock, listenerStateAuditKey(), "a2a", headerResult.Reason)
+				recordListenerFinding(clientRecorder, session.SignalBlock, listenerStateAuditKey(), "a2a", headerResult.Reason)
 			}
 			w.Header().Set("Content-Type", "application/json")
 			resp, _ := json.Marshal(rpcError{
@@ -1138,16 +1305,25 @@ func RunHTTPListenerProxy(
 			}
 		}
 
-		admitLegacyMethod := func() bool {
-			if !requestBaseOpts.requireReceipts() {
-				return true
+		// A legacy transport or notification can already have a durable
+		// admission. Record why it did not leave, and give a paired POST
+		// its own terminal status for the existing deferred settlement.
+		refuseOutgoingHeaders := func(o MCPProxyOpts, admission receipt.EmitOpts) (string, string) {
+			status, reason := mcpOutcomeStatusBlocked, mcpEvidenceRefusedReason
+			if evidence.cancelled {
+				status, reason = "cancelled", mcpEvidenceCanceledReason
+				recordTransportAdmissionResult(safeLogW, o, admission, status, reason)
+			} else {
+				warnTransportAdmission(safeLogW, o, admission, reason)
 			}
-			admission := requestBaseOpts.withReceiptPolicyHash(receipt.EmitOpts{
-				ActionID: receipt.NewActionID(), Verdict: config.ActionForward,
-				Transport: requestBaseOpts.Transport, Method: r.Method, Target: upstreamURL,
-				Layer: "mcp_transport_admission",
-			})
-			if _, err := requestBaseOpts.emitReceiptDecision(MCPDecision{Receipt: admission, RequireReceipt: true}); err != nil {
+			denialAudit = mcpReceiptMcpInputDenialAudit()
+			http.Error(w, "required egress evidence unavailable", http.StatusServiceUnavailable)
+			return status, reason
+		}
+
+		admitLegacyMethod := func() (receipt.EmitOpts, bool) {
+			admission, err := admitDurableTransport(requestBaseOpts, r.Method, upstreamURL)
+			if err != nil {
 				logReceiptEmitFailure(safeLogW, err, true, config.ActionForward)
 				denialAudit = mcpOperationalBlockAudit(scanner.AuditReceiptEmission, "mcp_input", mcpReceiptEmissionReason)
 				emitListenerBlockDecision(mcpListenerBlockDecision{
@@ -1159,10 +1335,12 @@ func RunHTTPListenerProxy(
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(http.StatusForbidden)
 				_, _ = w.Write(upstreamErrorResponse(nil, fmt.Errorf("receipt emission failed")))
-				return false
+				return receipt.EmitOpts{}, false
 			}
-			blockreason.SetRecordedReceipt(w.Header(), admission.ActionID)
-			return true
+			if admission.ActionID != "" {
+				blockreason.SetRecordedReceipt(w.Header(), admission.ActionID)
+			}
+			return admission, true
 		}
 
 		if r.Method == http.MethodGet {
@@ -1195,7 +1373,7 @@ func RunHTTPListenerProxy(
 					return
 				}
 			}
-			if blockedByUpstreamContract(nil, requestBaseOpts, receipt.EmitOpts{}) {
+			if upstreamContractRefusal(nil, requestBaseOpts, noListenerIntent) != "" {
 				return
 			}
 			if blockedByForwardedHeaderDLP() {
@@ -1212,7 +1390,7 @@ func RunHTTPListenerProxy(
 				return
 			}
 			if !stateBound && (requireStateToken || (principalControls && listenerPrincipal.key == "")) {
-				rejectMissingListenerState(nil)
+				rejectMissingListenerState(nil, TrackedRequestOutcome{})
 				return
 			}
 			bindStateRequestContext()
@@ -1232,12 +1410,28 @@ func RunHTTPListenerProxy(
 			forwardListenerUpstreamHeaders(upReq, r, true)
 			responseencoding.RequestIdentity(upReq.Header)
 
-			// A GET opens the legacy server-to-client event stream. It carries no
-			// tool call, so it is not a mediated action and gets no admission
-			// receipt; every message delivered on the stream is scanned and its
-			// decision is confirmed before delivery.
-			upResp, err := upstreamStreamClient.Do(upReq)
+			// Opening a GET subscription is a transport action. Its durable
+			// admission does not create a paired tool-call outcome.
+			admission, admitted := admitLegacyMethod()
+			if !admitted {
+				return
+			}
+			effect.ctx = upReq.Context()
+			if err := effect.admit(MCPFrame{Method: http.MethodGet}, admission); err != nil {
+				refuseReceipt(err)
+				return
+			}
+			if effect.send != nil && effect.ctx.Err() != nil {
+				return
+			}
+			if !evidence.outgoingHeaders(upReq, reqScanner) {
+				refuseOutgoingHeaders(requestBaseOpts, admission)
+				return
+			}
+			effect.sent = true
+			upResp, err := evidence.do(upstreamStreamClient, upReq)
 			if err != nil {
+				warnTransportAdmission(safeLogW, requestBaseOpts, admission, "upstream_error")
 				if handleMetadataDialError(err, nil) {
 					return
 				}
@@ -1247,6 +1441,7 @@ func RunHTTPListenerProxy(
 				_, _ = w.Write(upstreamErrorResponse(nil, fmt.Errorf("upstream HTTP request failed")))
 				return
 			}
+			effect.observe()
 			// Upstream replies stay response-side even when a live gate reuses
 			// an admission or inspection descriptor.
 			w.direction = "response"
@@ -1256,10 +1451,16 @@ func RunHTTPListenerProxy(
 			upResp.Body = newIdleTimeoutReader(upResp.Body, upstreamIdleReadTimeout)
 			defer func() { _ = upResp.Body.Close() }()
 
-			if relayUpstreamClientError(upResp, nil, clientState.recorder, listenerStateAuditKey(), receipt.EmitOpts{}) {
+			if relayUpstreamClientError(upResp, nil, clientRecorder, listenerStateAuditKey(), TrackedRequestOutcome{}) {
+				warnTransportAdmission(safeLogW, requestBaseOpts, admission, "upstream_http_client_error")
 				return
 			}
 			if upResp.StatusCode >= 400 {
+				reason := "upstream_http_unexpected_status"
+				if upResp.StatusCode >= 500 && upResp.StatusCode < 600 {
+					reason = "upstream_http_server_error"
+				}
+				warnTransportAdmission(safeLogW, requestBaseOpts, admission, reason)
 				_, _ = fmt.Fprintf(safeLogW, "pipelock: upstream HTTP %d\n", upResp.StatusCode)
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(http.StatusBadGateway)
@@ -1267,6 +1468,11 @@ func RunHTTPListenerProxy(
 				return
 			}
 			if upResp.StatusCode != http.StatusOK {
+				reason := "upstream_http_unexpected_status"
+				if upResp.StatusCode >= 300 && upResp.StatusCode < 400 {
+					reason = "upstream_http_redirect"
+				}
+				warnTransportAdmission(safeLogW, requestBaseOpts, admission, reason)
 				_, _ = fmt.Fprintf(safeLogW, "pipelock: upstream GET returned HTTP %d\n", upResp.StatusCode)
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(http.StatusBadGateway)
@@ -1284,6 +1490,7 @@ func RunHTTPListenerProxy(
 				if denialAudit.kind == "" {
 					denialAudit = mcpListenerInspectionDenialAudit()
 				}
+				warnTransportAdmission(safeLogW, requestBaseOpts, admission, "upstream_http_compressed_response")
 				w.WriteHeader(http.StatusForbidden)
 				_, _ = w.Write(upstreamErrorResponse(nil, fmt.Errorf("compressed response cannot be scanned")))
 				return
@@ -1291,12 +1498,13 @@ func RunHTTPListenerProxy(
 			if !transport.HasSingleSSEContentType(upResp.Header) {
 				_, _ = fmt.Fprintf(safeLogW, "pipelock: upstream GET returned non-SSE Content-Type %q\n", upResp.Header.Get("Content-Type"))
 				w.Header().Set("Content-Type", "application/json")
+				warnTransportAdmission(safeLogW, requestBaseOpts, admission, "upstream_sse_validation_failed")
 				w.WriteHeader(http.StatusBadGateway)
 				_, _ = w.Write(upstreamErrorResponse(nil, fmt.Errorf("upstream HTTP request failed")))
 				return
 			}
 
-			reqRec := clientState.recorder
+			reqRec := clientRecorder
 			baselineRec := newMCPRequestBaselineRecorder()
 			baselineRec.activityRecorder, _ = reqRec.(session.ToolCallActivityRecorder)
 			baselineOpts := requestBaseOpts
@@ -1326,11 +1534,36 @@ func RunHTTPListenerProxy(
 				streamWriter.flusher = flusher
 			}
 			stateWriter := &listenerStateMessageWriter{state: clientState, writer: streamWriter, opts: reqOpts}
-			foundInjection, scanErr := ForwardScanned(transport.NewSSEReader(upResp.Body), stateWriter, safeLogW, NewStrictRequestTracker(), reqOpts)
+			reqOpts.nativeSSE = true
+			foundInjection, scanErr := ForwardScanned(transport.NewSSEReader(upResp.Body), effect.streamWriter(stateWriter, streamWriter.flusher != nil && httpstream.CanObserveFlush(streamWriter.responseWriter)), safeLogW, NewStrictRequestTracker(), reqOpts)
+			if errors.Is(scanErr, ael.ErrCapacity) {
+				if admission.ActionID != "" {
+					recordTransportAdmissionResult(safeLogW, reqOpts, admission, "cancelled", nativeCapacityReason)
+				} else {
+					recordListenerStreamError(r.Context(), safeLogW, reqOpts, TrackedRequestOutcome{Receipt: mcpStreamReceipt(reqOpts, r.Method)}, true, scanErr)
+				}
+				refuseListenerStreamCapacity(w, r, streamWriter)
+				return
+			}
 			if scanErr != nil {
 				_, _ = fmt.Fprintf(safeLogW, "pipelock: scan error: %v\n", scanErr)
+				streamReceipt := admission
+				if streamReceipt.ActionID == "" && streamWriter.Wrote() {
+					streamReceipt = mcpStreamReceipt(reqOpts, r.Method)
+				}
+				if streamReceipt.ActionID != "" {
+					recordListenerStreamError(r.Context(), safeLogW, reqOpts, TrackedRequestOutcome{Receipt: streamReceipt}, true, scanErr)
+				}
+			} else if admission.ActionID != "" {
+				recordTransportAdmissionResult(safeLogW, reqOpts, admission, "completed", "stream_completed")
+			}
+			if errors.Is(scanErr, errMCPV3ReplyAdmission) && w.localReply != nil {
+				w.localReply.receiptFailure = true
 			}
 			if scanErr != nil && !streamWriter.Wrote() {
+				if effect.send != nil {
+					clearReplySession()
+				}
 				w.Header().Set("Cache-Control", "no-store")
 				w.Header().Set("Content-Type", "application/json")
 				if !stateWriter.denied && !mcpDenialWasFinalized(scanErr) {
@@ -1341,12 +1574,11 @@ func RunHTTPListenerProxy(
 				return
 			}
 			if scanErr != nil {
-				recordListenerStreamError(r.Context(), safeLogW, reqOpts, mcpStreamReceipt(reqOpts, r.Method), true, scanErr)
 				_ = httpstream.Abort(r.Context(), scanErr)
 				return
 			}
-			if !streamWriter.Wrote() && !foundInjection {
-				w.WriteHeader(http.StatusOK)
+			if !streamWriter.Wrote() && !foundInjection && admitReply() {
+				writeEffectStatus(http.StatusOK)
 			}
 			return
 		}
@@ -1367,7 +1599,7 @@ func RunHTTPListenerProxy(
 					return
 				}
 			}
-			if blockedByUpstreamContract(nil, requestBaseOpts, receipt.EmitOpts{}) {
+			if upstreamContractRefusal(nil, requestBaseOpts, noListenerIntent) != "" {
 				return
 			}
 			if blockedByForwardedHeaderDLP() {
@@ -1384,7 +1616,7 @@ func RunHTTPListenerProxy(
 				return
 			}
 			if !stateBound && (requireStateToken || (principalControls && listenerPrincipal.key == "")) {
-				rejectMissingListenerState(nil)
+				rejectMissingListenerState(nil, TrackedRequestOutcome{})
 				return
 			}
 			bindStateRequestContext()
@@ -1403,11 +1635,26 @@ func RunHTTPListenerProxy(
 			forwardListenerUpstreamHeaders(upReq, r, false)
 			responseencoding.RequestIdentity(upReq.Header)
 
-			if !admitLegacyMethod() {
+			admission, admitted := admitLegacyMethod()
+			if !admitted {
 				return
 			}
-			upResp, err := upstreamClient.Do(upReq)
+			effect.ctx = upReq.Context()
+			if err := effect.admit(MCPFrame{Method: http.MethodDelete}, admission); err != nil {
+				refuseReceipt(err)
+				return
+			}
+			if effect.send != nil && effect.ctx.Err() != nil {
+				return
+			}
+			if !evidence.outgoingHeaders(upReq, reqScanner) {
+				refuseOutgoingHeaders(requestBaseOpts, admission)
+				return
+			}
+			effect.sent = true
+			upResp, err := evidence.do(upstreamClient, upReq)
 			if err != nil {
+				warnTransportAdmission(safeLogW, requestBaseOpts, admission, "upstream_error")
 				if handleMetadataDialError(err, nil) {
 					return
 				}
@@ -1417,6 +1664,7 @@ func RunHTTPListenerProxy(
 				_, _ = w.Write(upstreamErrorResponse(nil, fmt.Errorf("upstream HTTP request failed")))
 				return
 			}
+			effect.observe()
 			// Upstream replies stay response-side even when a live gate reuses
 			// an admission or inspection descriptor.
 			w.direction = "response"
@@ -1431,33 +1679,48 @@ func RunHTTPListenerProxy(
 			// A refused DELETE (405 when the server does not let clients end
 			// sessions, 404 for an unknown one) is relayed, and the session
 			// state below is kept because nothing was terminated.
-			if relayUpstreamClientError(upResp, nil, clientState.recorder, listenerStateAuditKey(), receipt.EmitOpts{}) {
+			if relayUpstreamClientError(upResp, nil, clientRecorder, listenerStateAuditKey(), TrackedRequestOutcome{}) {
+				warnTransportAdmission(safeLogW, requestBaseOpts, admission, "upstream_http_client_error")
 				return
 			}
 			if !validMCPSessionDeleteStatus(upResp.StatusCode) {
 				_, _ = fmt.Fprintf(safeLogW, "pipelock: upstream DELETE returned unsupported HTTP %d\n", upResp.StatusCode)
 				w.Header().Set("Content-Type", "application/json")
+				reason := "upstream_http_unexpected_status"
+				if upResp.StatusCode >= 500 && upResp.StatusCode < 600 {
+					reason = "upstream_http_server_error"
+				} else if upResp.StatusCode >= 300 && upResp.StatusCode < 400 {
+					reason = "upstream_http_redirect"
+				}
+				warnTransportAdmission(safeLogW, requestBaseOpts, admission, reason)
 				w.WriteHeader(http.StatusBadGateway)
 				_, _ = w.Write(upstreamErrorResponse(nil, fmt.Errorf("upstream HTTP request failed")))
 				return
 			}
-			if opts.DoWForgetSession != nil {
-				opts.DoWForgetSession(r.Header.Get("Mcp-Session-Id"))
+			recordTransportAdmissionResult(safeLogW, requestBaseOpts, admission, "completed", "session_deleted")
+			if admitReply() {
+				withListenerWriteDeadline(w, func() { writeEffectStatus(upResp.StatusCode) })
 			}
-			if principalBound {
-				// Current MCP DELETE terminates upstream transport resources. It
-				// does not revoke the authenticated principal or erase firewall
-				// history shared by that principal's later requests.
-			} else if requireStateToken {
-				listenerClients.forget(listenerSessionToken)
-			} else if listenerPrincipal.key == "" {
-				listenerClients.forgetLegacySession(r.Header.Get("Mcp-Session-Id"))
+			// Let the DELETE finish delivering and settling its own reply before
+			// revoking the state that owns the request's context.
+			endDeletedSession = func() {
+				if opts.DoWForgetSession != nil {
+					opts.DoWForgetSession(r.Header.Get("Mcp-Session-Id"))
+				}
+				if principalBound {
+					// Current MCP DELETE terminates upstream transport resources. It
+					// does not revoke the authenticated principal or erase firewall
+					// history shared by that principal's later requests.
+				} else if requireStateToken {
+					listenerClients.forget(listenerSessionToken)
+				} else if listenerPrincipal.key == "" {
+					listenerClients.forgetLegacySession(r.Header.Get("Mcp-Session-Id"))
+				}
+				// An authenticated principal whose state was not admitted holds no
+				// partition of its own, so it must not erase a legacy partition
+				// selected by a client-supplied session header that belongs to
+				// someone else.
 			}
-			// An authenticated principal whose state was not admitted holds no
-			// partition of its own, so it must not erase a legacy partition
-			// selected by a client-supplied session header that belongs to
-			// someone else.
-			w.WriteHeader(upResp.StatusCode)
 			return
 		}
 		if r.Method != http.MethodPost {
@@ -1516,6 +1779,11 @@ func RunHTTPListenerProxy(
 		// and upstream-error response below reads frame.ID instead of
 		// re-parsing the body bytes.
 		frame := ParseMCPFrame(body)
+		if w.localReply != nil {
+			w.localReply.evidence.RequestID = canonicalID(frame.ID)
+			w.localReply.evidence.Method = frame.Method
+			w.localReply.evidence.Target = firstNonEmpty(frame.ToolCallName, frame.Method)
+		}
 		w.notification = frame.Method != "" && isRPCNotification(frame.ID)
 		headerVersion := r.Header.Get(listenerProtocolVersion)
 		if headerVersion > currentMCPVersion || frame.ProtocolVersion > currentMCPVersion {
@@ -1551,7 +1819,8 @@ func RunHTTPListenerProxy(
 		// 2026-07-28 allocates HeaderMismatch (-32020) for this condition;
 		// refusing locally also keeps the failure legible instead of surfacing
 		// as a generic upstream error.
-		if !routingHeaderMatchesFrame(r.Header, frame) || !currentProtocolHeadersMatchFrame(r.Header, frame) {
+		clientReply := requestBaseOpts.receiptEffects.enabled && isResponse(body)
+		if !routingHeaderMatchesFrame(r.Header, frame) || (!clientReply && !currentProtocolHeadersMatchFrame(r.Header, frame)) {
 			_, _ = fmt.Fprintf(safeLogW, "pipelock: MCP routing header disagrees with request body\n")
 			w.Header().Set("Content-Type", "application/json")
 			denialAudit = mcpListenerProtocolDenialAudit()
@@ -1576,18 +1845,6 @@ func RunHTTPListenerProxy(
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusServiceUnavailable)
 			_, _ = w.Write(upstreamErrorResponse(frame.ID, fmt.Errorf("pipelock tool contract state busy")))
-		}
-		// Every list on this principal records header contracts into the same
-		// registry, ordered by reservation. A legacy list reserving inside a
-		// modern list's window would commit first, then discard the modern
-		// contract that is delivered last, so lists of every version serialize.
-		if frame.Method == "tools/list" {
-			if err := clientState.contractMu.Lock(r.Context()); err != nil {
-				refuseContractWait(err)
-				return
-			}
-			releaseContract = sync.OnceFunc(clientState.contractMu.Unlock)
-			defer releaseContract()
 		}
 		refuseParamMismatch := func(headerBaseline *tools.ToolBaseline) {
 			message := "pipelock: MCP parameter header does not match the request body"
@@ -1648,12 +1905,14 @@ func RunHTTPListenerProxy(
 			return
 		}
 
-		// Validate JSON-RPC 2.0 structure for single requests: version
-		// must be "2.0", method must be present and a string. Batch
-		// requests (JSON arrays) are validated per-element by scanHTTPInput.
-		// Uses JSON-RPC 2.0 standard code -32600 (Invalid Request).
+		// Batch input retains its own validation. A v3 listener POST can
+		// also carry a reply to a server-initiated request.
 		if body[0] != '[' {
-			if reason := validateRPCStructure(body); reason != "" {
+			validate := validateRPCStructure
+			if clientReply {
+				validate = validateMCPClientReply
+			}
+			if reason := validate(body); reason != "" {
 				w.Header().Set("Content-Type", "application/json")
 				denialAudit = mcpListenerProtocolDenialAudit()
 				w.WriteHeader(http.StatusBadRequest)
@@ -1685,7 +1944,7 @@ func RunHTTPListenerProxy(
 					return false
 				}
 				requestBaseOpts = fullRequestBaseOpts
-				setClientState(state)
+				setClientState(state, nil)
 				setupState = true
 				stateBound = true
 				return true
@@ -1735,6 +1994,18 @@ func RunHTTPListenerProxy(
 					_, _ = w.Write(batchResp)
 					return
 				}
+				if !frame.IsBatch {
+					emitListenerBlockDecision(mcpListenerBlockDecision{
+						reason:            blockreason.KillSwitchActive,
+						headerSeverity:    blockreason.SeverityCritical,
+						retry:             blockreason.RetryTransient,
+						layer:             "kill_switch",
+						pattern:           firstNonEmpty(d.Source, "kill_switch"),
+						target:            "mcp:kill-switch",
+						receiptSeverity:   config.SeverityCritical,
+						skipLegacyReceipt: true,
+					})
+				}
 				if d.IsNotification {
 					w.WriteHeader(http.StatusAccepted)
 					_, _ = fmt.Fprintf(safeLogW, "pipelock: kill switch dropped notification (source=%s)\n", d.Source)
@@ -1751,7 +2022,7 @@ func RunHTTPListenerProxy(
 		// and cannot select chain, adaptive, taint, or baseline state.
 		chainSessionKey := clientStateKey
 		auditSessionKey := listenerStateAuditKey()
-		reqRec := clientState.recorder
+		reqRec := clientRecorder
 		baselineRec := newMCPRequestBaselineRecorder()
 		baselineRec.activityRecorder, _ = reqRec.(session.ToolCallActivityRecorder)
 		baselineOpts := requestBaseOpts
@@ -1776,7 +2047,7 @@ func RunHTTPListenerProxy(
 		// Scan configured sensitive listener headers for DLP patterns. The
 		// body scanner doesn't see HTTP headers, so an agent could leak
 		// credentials via MCP listener headers without triggering DLP.
-		if headerResult := scanMCPListenerHeadersForTarget(r.Context(), r.Header, reqScanner, opts.requestBodyCfg(), upstreamURL); headerResult != nil {
+		if headerResult := scanMCPListenerHeadersForTarget(withEgressMetrics(r.Context(), opts.Metrics), r.Header, reqScanner, opts.requestBodyCfg(), upstreamURL); headerResult != nil {
 			reason, pattern := listenerHeaderBlockClassification(headerResult)
 			_, _ = fmt.Fprintf(safeLogW, "pipelock: %s in %s header: %s\n", reason, headerResult.header, pattern)
 			denialAudit = mcpListenerHeaderBlockAudit(headerResult)
@@ -1805,7 +2076,10 @@ func RunHTTPListenerProxy(
 		// SSRF-scanned. A2A-Version is informational and passes through
 		// without scanning.
 		if reqA2ACfg != nil && reqA2ACfg.Enabled {
+			headerCheck := BeginA2AHeaderCheck(opts.Metrics, r.Header)
 			headerResult := ScanA2AHeaders(r.Context(), r.Header, reqScanner, reqA2ACfg)
+			headerCheck.Finish(headerResult.EgressObservation())
+			evidence.observe(a2aHeadersSite, headerResult.EgressObservation(), headerResult.DLPFindings)
 			if !headerResult.Clean {
 				denialAudit = mcpA2AHeaderDenialAudit(headerResult)
 				_, _ = fmt.Fprintf(safeLogW, "pipelock: a2a header blocked: %s\n", headerResult.Reason)
@@ -1829,7 +2103,7 @@ func RunHTTPListenerProxy(
 				v2Emitter := requestBaseOpts.v2ReceiptEmitter()
 				actionID := receipt.NewActionID()
 				receiptEmitted := false
-				if emitter != nil || v2Emitter != nil || requestBaseOpts.ReceiptGroup != nil || requestBaseOpts.requireReceipts() {
+				if emitter != nil || v2Emitter != nil || requestBaseOpts.ReceiptGroup != nil || requestBaseOpts.legacyReceiptsRequired() {
 					if _, emitErr := requestBaseOpts.emitReceiptDecision(MCPDecision{
 						Receipt: requestBaseOpts.withReceiptPolicyHash(receipt.EmitOpts{
 							ActionID:  actionID,
@@ -1844,9 +2118,9 @@ func RunHTTPListenerProxy(
 							// carry the A2A-header attribution.
 							Target: mcpReceiptA2AHeaderTarget,
 						}),
-						RequireReceipt: requestBaseOpts.requireReceipts(),
+						RequireReceipt: requestBaseOpts.legacyReceiptsRequired(),
 					}); emitErr != nil {
-						logReceiptEmitFailure(safeLogW, emitErr, requestBaseOpts.requireReceipts(), config.ActionBlock)
+						logReceiptEmitFailure(safeLogW, emitErr, requestBaseOpts.legacyReceiptsRequired(), config.ActionBlock)
 					} else if emitter != nil || v2Emitter != nil || requestBaseOpts.ReceiptGroup != nil {
 						receiptEmitted = true
 					}
@@ -1899,27 +2173,55 @@ func RunHTTPListenerProxy(
 			scanOpts.AuthorityActor = listenerPrincipal.actor
 		}
 		decision := scanHTTPInputDecision(body, safeLogW, chainSessionKey, auditSessionKey, scanOpts)
+		w.inputActions = decision.actions
+		refusalIntent := func() TrackedRequestOutcome { return decision.Outcome }
+		terminalStatus, terminalReason := "incomplete", "listener_request_ended"
+		terminalSize := int64(-1)
+		defer func() {
+			if terminalStatus == "error" {
+				warnTransportAdmission(safeLogW, scanOpts, decision.admission, terminalReason)
+			}
+			decision.Outcome.settle(safeLogW, scanOpts, terminalStatus, terminalSize, terminalReason)
+		}()
+		if err := r.Context().Err(); frame.Method == "tools/list" && err != nil {
+			terminalReason = "inventory_wait_ended"
+			refuseContractWait(err)
+			return
+		}
 		if decision.Synthetic != nil {
 			w.Header().Set("Content-Type", "application/json")
 			if decision.Synthetic.notification {
 				w.WriteHeader(http.StatusAccepted)
 			} else {
-				_, _ = w.Write(decision.Synthetic.response)
+				withListenerWriteDeadline(w, func() {
+					_, _ = w.Write(decision.Synthetic.response)
+				})
 			}
 			return
 		}
 
 		if blocked := decision.Blocked; blocked != nil {
+			w.inputRefusal = blocked.terminal
+			if scanOpts.receiptEffects.enabled && !blocked.v3RefusalSigned && scanOpts.receiptEffects.gate.RequiresReceipts() {
+				refuseReceipt(errMCPV3ReplyAdmission)
+				return
+			}
+			if w.localReply != nil {
+				w.localReply.blocked = blocked
+			}
+			scanOpts.ListenerDoor = opts.ListenerDoor
 			writeMCPHTTPInputResult(scanOpts, *blocked, w)
 			return
 		}
 
 		if !stateBound && (requireStateToken || (principalControls && listenerPrincipal.key == "")) && listenerMethodRequiresPrincipal(frame.Method) {
-			rejectMissingListenerState(frame.ID)
+			warnTransportAdmission(safeLogW, scanOpts, decision.admission, listenerSessionRequiredPattern)
+			rejectMissingListenerState(frame.ID, refusalIntent())
 			return
 		}
 
-		if blockedByUpstreamContract(frame.ID, scanOpts, decision.Outcome.Receipt) {
+		if reason := upstreamContractRefusal(frame.ID, scanOpts, refusalIntent); reason != "" {
+			warnTransportAdmission(safeLogW, scanOpts, decision.admission, reason)
 			return
 		}
 		if requestBaseOpts.validateToolHeaders && frame.Method == methodToolsCall {
@@ -1927,13 +2229,12 @@ func RunHTTPListenerProxy(
 			if toolCfg := requestBaseOpts.toolCfg(); toolCfg != nil {
 				headerBaseline = clientState.baseline
 			}
-			// The input scan already wrote this call's allowed intent. A refusal
-			// here must close it as blocked, or the chain shows a bare allow.
+			// The input scan admitted this call. A refusal here must close its
+			// intent as blocked, or the chain shows a bare allow.
 			closeContractIntent := func(reason string) {
-				if intent := decision.Outcome.Receipt; intent.ActionID != "" {
-					intent.Layer = mcpReceiptLayerHeaderContract
-					emitMCPBlockedOutcomeReceipt(requestBaseOpts.receiptEmitter(), requestBaseOpts.v2ReceiptEmitter(), requestBaseOpts.ReceiptGroup, safeLogW, intent, -1, reason, requestBaseOpts.requireReceipts())
-				}
+				intent := refusalIntent()
+				intent.Receipt.Layer = mcpReceiptLayerHeaderContract
+				intent.settle(safeLogW, scanOpts, mcpOutcomeStatusBlocked, -1, reason)
 			}
 			if headerBaseline != nil && frame.RoutingNameErr == nil && frame.RoutingName != "" {
 				var contractErr error
@@ -1941,7 +2242,11 @@ func RunHTTPListenerProxy(
 				// must use the same operator-pinned credentials as the real call.
 				discoveryOpts := scanOpts
 				discoveryOpts.UpstreamHeaders = opts.UpstreamHeaders
-				releaseContract, contractErr = clientState.acquireToolContract(r.Context(), frame.RoutingName, func() error {
+				acquireContract := clientState.acquireToolContract
+				if discoveryOpts.receiptEffects.enabled {
+					acquireContract = clientState.acquireToolContractWithDiscovery
+				}
+				releaseContract, contractErr = acquireContract(r.Context(), frame.RoutingName, func() error {
 					return discoverMCPToolContract(mcpContractDiscoveryRequest{
 						request: r, client: upstreamClient, upstream: upstreamURL,
 						opts: discoveryOpts, state: clientState, log: safeLogW, tool: frame.RoutingName,
@@ -1985,6 +2290,7 @@ func RunHTTPListenerProxy(
 		// Build upstream request with passthrough headers.
 		upReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, upstreamURL, bytes.NewReader(decision.ForwardMessage))
 		if err != nil {
+			terminalStatus, terminalReason = "error", "upstream_request_build_failed"
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusBadGateway)
 			_, _ = w.Write(upstreamErrorResponse(frame.ID, fmt.Errorf("upstream HTTP request failed")))
@@ -2001,8 +2307,76 @@ func RunHTTPListenerProxy(
 		forwardListenerUpstreamHeaders(upReq, r, false)
 		responseencoding.RequestIdentity(upReq.Header)
 
-		upResp, err := upstreamClient.Do(upReq)
+		// Tool-header discovery can wait after admission. Recheck the task at
+		// the send boundary using the same effective call that admission checked.
+		if refusal := mcpTaskReleaseRefusal(scanOpts, decision.taskFrame, decision.taskTaint, false); refusal != "" {
+			blocked := inputMCPDenial(scanOpts, mcpTaintDenialAudit(), &BlockedRequest{
+				ID: frame.ID, IsNotification: isRPCNotification(frame.ID),
+				ErrorCode: -32002, ErrorMessage: "pipelock: " + refusal,
+			})
+			reason := decision.taskTaint.recordTaskReleaseRefusal(refusal)
+			refusalReceipt := refusalIntent()
+			refusalReceipt.Receipt.Layer = mcpReceiptLayerTaint
+			refusalReceipt.Receipt.TaintDecision = config.ActionBlock
+			refusalReceipt.Receipt.TaintDecisionReason = reason
+			refusalReceipt.settle(safeLogW, scanOpts, mcpOutcomeStatusBlocked, -1, reason)
+			scanOpts.ListenerDoor = opts.ListenerDoor
+			writeMCPHTTPInputResult(scanOpts, *blocked, w)
+			return
+		}
+		effect.opts = scanOpts
+		// Every list on this principal records header contracts into the same
+		// registry, ordered by reservation. A legacy list reserving inside a
+		// modern list's window would commit first, then discard the modern
+		// contract that is delivered last, so lists of every version serialize.
+		if frame.Method == "tools/list" {
+			effect.ctx = r.Context()
+			admissionErr, lockErr := effect.admitList(frame, decision.v3Evidence, &clientState.contractMu)
+			if admissionErr != nil {
+				if effect.send == nil {
+					refuseSend(frame, admissionErr)
+				} else {
+					refuseReceipt(admissionErr)
+				}
+				return
+			}
+			if lockErr != nil {
+				refuseContractWait(lockErr)
+				return
+			}
+			releaseContract = sync.OnceFunc(clientState.contractMu.Unlock)
+			defer releaseContract()
+		}
+		effect.ctx = upReq.Context()
+		if effect.send == nil {
+			if err := effect.admit(frame, decision.v3Evidence); err != nil {
+				refuseSend(frame, err)
+				return
+			}
+		}
+		if abortCancelledMCPListenerSend(r.Context(), &effect) {
+			return
+		}
+		var wroteReply func() bool
+		if effect.send != nil && isResponse(decision.ForwardMessage) {
+			var sendCtx context.Context
+			sendCtx, wroteReply = observeMCPHTTPWrite(upReq.Context())
+			upReq = upReq.WithContext(sendCtx)
+		}
+		if !evidence.outgoingHeaders(upReq, reqScanner) {
+			terminalStatus, terminalReason = refuseOutgoingHeaders(scanOpts, decision.admission)
+			return
+		}
+		effect.sent = true
+		upResp, err := evidence.do(upstreamClient, upReq)
+		if err == nil && wroteReply != nil && wroteReply() {
+			effect.observe()
+		}
 		if err != nil {
+			terminalStatus, terminalReason = "error", "upstream_error"
+			if errors.Is(context.Cause(upReq.Context()), ael.ErrCapacity) {
+				terminalReason = nativeCapacityReason
+			}
 			if handleMetadataDialError(err, frame.ID) {
 				return
 			}
@@ -2011,6 +2385,9 @@ func RunHTTPListenerProxy(
 			w.WriteHeader(http.StatusBadGateway)
 			_, _ = w.Write(upstreamErrorResponse(frame.ID, fmt.Errorf("upstream HTTP request failed")))
 			return
+		}
+		if wroteReply == nil {
+			effect.observe()
 		}
 		// Upstream replies stay response-side even when a live gate reuses
 		// an admission or inspection descriptor.
@@ -2021,7 +2398,8 @@ func RunHTTPListenerProxy(
 		upResp.Body = newIdleTimeoutReader(upResp.Body, upstreamIdleReadTimeout)
 		defer func() { _ = upResp.Body.Close() }()
 		if clientState.revoked.Load() {
-			rejectMissingListenerState(frame.ID)
+			terminalReason = "listener_state_revoked"
+			rejectMissingListenerState(frame.ID, TrackedRequestOutcome{})
 			return
 		}
 
@@ -2031,11 +2409,18 @@ func RunHTTPListenerProxy(
 		// A request is owed an answer, so only the legacy 202 acknowledges
 		// one; any other empty 2xx falls through to the sanitized 502.
 		if transport.AcceptedWithoutBody(upResp) && (upResp.StatusCode == http.StatusAccepted || !transport.ExpectsReply(decision.ForwardMessage)) {
+			if !admitReply() {
+				return
+			}
+			terminalReason = "upstream_accepted_without_response"
+			if isRPCNotification(frame.ID) {
+				terminalStatus, terminalReason = "forwarded", "notification_forwarded"
+			}
 			if !clientState.commitIfActive(func() {
 				commitMCPToolCall(baselineRec, mcpFrameBaselineIdentity(frame))
-				w.WriteHeader(http.StatusAccepted)
+				withListenerWriteDeadline(w, func() { writeEffectStatus(http.StatusAccepted) })
 			}) {
-				rejectMissingListenerState(frame.ID)
+				rejectMissingListenerState(frame.ID, TrackedRequestOutcome{})
 			}
 			return
 		}
@@ -2045,6 +2430,7 @@ func RunHTTPListenerProxy(
 		// to follow redirects; forwarding a 3xx body would let an upstream
 		// smuggle arbitrary response content around the normal status contract.
 		if upResp.StatusCode >= 300 && upResp.StatusCode < 400 {
+			terminalStatus, terminalReason = "error", "upstream_http_redirect"
 			_, _ = fmt.Fprintf(safeLogW, "pipelock: upstream POST returned HTTP %d redirect\n", upResp.StatusCode)
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusBadGateway)
@@ -2053,13 +2439,15 @@ func RunHTTPListenerProxy(
 		}
 
 		// A 4xx is relayed once scanned; see relayUpstreamClientError.
-		if relayUpstreamClientError(upResp, frame.ID, reqRec, auditSessionKey, decision.Outcome.Receipt) {
+		if relayUpstreamClientError(upResp, frame.ID, reqRec, auditSessionKey, decision.Outcome) {
+			terminalStatus, terminalReason = "error", "upstream_http_client_error"
 			return
 		}
 
 		// Upstream failure (5xx): sanitize before forwarding (don't leak body
 		// content that could contain injection payloads).
-		if upResp.StatusCode >= 400 {
+		if upResp.StatusCode >= 500 && upResp.StatusCode < 600 {
+			terminalStatus, terminalReason = "error", "upstream_http_server_error"
 			_, _ = fmt.Fprintf(safeLogW, "pipelock: upstream HTTP %d\n", upResp.StatusCode)
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusBadGateway)
@@ -2067,6 +2455,7 @@ func RunHTTPListenerProxy(
 			return
 		}
 		if upResp.StatusCode != http.StatusOK {
+			terminalStatus, terminalReason = "error", "upstream_http_unexpected_status"
 			_, _ = fmt.Fprintf(safeLogW, "pipelock: upstream POST returned unexpected HTTP %d\n", upResp.StatusCode)
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusBadGateway)
@@ -2101,6 +2490,7 @@ func RunHTTPListenerProxy(
 				compressedErr = responseencoding.DecodeResponse(upResp)
 			}
 			if compressedErr != nil {
+				terminalStatus, terminalReason = "error", "upstream_http_compressed_response"
 				contentEncoding := strings.Join(upResp.Header.Values("Content-Encoding"), ",")
 				_, _ = fmt.Fprintf(safeLogW, "pipelock: blocking compressed upstream response (Content-Encoding=%q)\n", contentEncoding)
 				info := blockreason.MustNew(blockreason.CompressedResponse, blockreason.SeverityWarn, blockreason.RetryPolicy)
@@ -2137,9 +2527,14 @@ func RunHTTPListenerProxy(
 		if outcome.Method == "" {
 			outcome.Method = frame.Method
 		}
+		// The response can settle against the request admission even if its
+		// SSE envelope arrives after capacity stopped admitting new events.
+		outcome.firstToolListPage = frame.isFirstToolListPage()
+		outcome.Receipt = outcome.Receipt.InheritAdmission(admission)
 		responseTracker.TrackOutcome(frame.ID, outcome)
 		upstreamIsSSE := transport.HasSingleSSEContentType(upResp.Header)
 		if setupState && upstreamIsSSE {
+			terminalStatus, terminalReason = "error", "upstream_sse_session_setup"
 			w.Header().Set("Content-Type", "application/json")
 			denialAudit = mcpListenerInspectionDenialAudit()
 			w.WriteHeader(http.StatusBadGateway)
@@ -2157,6 +2552,7 @@ func RunHTTPListenerProxy(
 		reqOpts := requestBaseOpts
 		reqOpts.A2ACardAuthFingerprint = CardCacheKeyFromRequest("", upReq.Header.Get("Authorization")).authFingerprint
 		reqOpts.responseDenial = w.responseDenial
+		reqOpts.listenerOwnsResponseOutcome = true
 		reqOpts.Rec = reqRec
 		reqOpts.BaselineRec = baselineRec
 		reqOpts.AdaptiveCfg = adaptiveCfg
@@ -2195,7 +2591,19 @@ func RunHTTPListenerProxy(
 			}
 			revocableWriter := &listenerStateMessageWriter{state: clientState, writer: streamWriter, opts: reqOpts}
 			streamReader := &requestDoneReader{MessageReader: reader, tracker: responseTracker, release: releaseContract}
-			foundInjection, scanErr := ForwardScanned(streamReader, revocableWriter, safeLogW, responseTracker, reqOpts)
+			reqOpts.nativeSSE = true
+			reqOpts.nativeSSEPending = responseTracker.HasPending
+			foundInjection, scanErr := ForwardScanned(streamReader, effect.streamWriter(revocableWriter, streamWriter.flusher != nil && httpstream.CanObserveFlush(streamWriter.responseWriter)), safeLogW, responseTracker, reqOpts)
+			if errors.Is(scanErr, ael.ErrCapacity) {
+				streamOutcome := decision.Outcome
+				standalone := streamOutcome.Receipt.ActionID == "" || streamOutcome.handle != nil && streamOutcome.handle.settled.Load()
+				if standalone {
+					streamOutcome = TrackedRequestOutcome{Receipt: mcpStreamReceipt(reqOpts, r.Method)}
+				}
+				recordListenerStreamError(r.Context(), safeLogW, reqOpts, streamOutcome, standalone, scanErr)
+				refuseListenerStreamCapacity(w, r, streamWriter)
+				return
+			}
 			if scanErr != nil {
 				_, _ = fmt.Fprintf(safeLogW, "pipelock: scan error: %v\n", scanErr)
 			}
@@ -2206,7 +2614,18 @@ func RunHTTPListenerProxy(
 			// because sseMessageWriter never wrote, so override the SSE
 			// content-type set above with the standard application/json
 			// upstream-error envelope.
+			if errors.Is(scanErr, errMCPV3ReplyAdmission) && w.localReply != nil {
+				w.localReply.receiptFailure = true
+			}
 			if scanErr != nil && !streamWriter.Wrote() {
+				if effect.send != nil {
+					clearReplySession()
+				}
+				terminalStatus, terminalReason = "error", "upstream_sse_validation_failed"
+				// The SSE reader also wraps scanner line-limit errors as incomplete.
+				if errors.Is(scanErr, transport.ErrIncompleteResponse) && !errors.Is(scanErr, bufio.ErrTooLong) {
+					terminalStatus, terminalReason = "incomplete", httpstream.Incomplete
+				}
 				w.Header().Set("Cache-Control", "no-store")
 				w.Header().Set("Content-Type", "application/json")
 				if !revocableWriter.denied && !mcpDenialWasFinalized(scanErr) {
@@ -2217,11 +2636,12 @@ func RunHTTPListenerProxy(
 				return
 			}
 			if scanErr != nil {
-				streamOutcome := decision.Outcome.Receipt
-				_, pending := responseTracker.Consume(frame.ID)
-				standalone := !pending || streamOutcome.ActionID == ""
+				streamOutcome := decision.Outcome
+				// Correlation can consume the ID before a write fails. Use the
+				// receipt handle to tell whether the intent still needs settling.
+				standalone := streamOutcome.handle == nil || streamOutcome.handle.settled.Load()
 				if standalone {
-					streamOutcome = mcpStreamReceipt(reqOpts, r.Method)
+					streamOutcome = TrackedRequestOutcome{Receipt: mcpStreamReceipt(reqOpts, r.Method)}
 				}
 				recordListenerStreamError(r.Context(), safeLogW, reqOpts, streamOutcome, standalone, scanErr)
 				_ = httpstream.Abort(r.Context(), scanErr)
@@ -2232,16 +2652,44 @@ func RunHTTPListenerProxy(
 					commitMCPToolCall(baselineRec, mcpFrameBaselineIdentity(frame))
 				})
 			}
-			if !streamWriter.Wrote() {
-				w.WriteHeader(http.StatusAccepted)
+			if !streamWriter.Wrote() && admitReply() {
+				writeEffectStatus(http.StatusAccepted)
 			}
 			return
 		}
+		var cardDeliveries []*mcpV3EffectToken
+		var cardAttempted bool
+		reqOpts.bufferedCardDelivery = func(token *mcpV3EffectToken) {
+			cardDeliveries = append(cardDeliveries, token)
+		}
+		defer func() {
+			for _, token := range cardDeliveries {
+				if cardAttempted {
+					logMCPV3Error(safeLogW, confirmMCPV3Effect(effect.ctx, token, effect.framed))
+				} else {
+					logMCPV3Error(safeLogW, token.Refuse(effect.ctx))
+				}
+			}
+		}()
+		responseBlocked := false
+		responseDropped := false
+		reqOpts.responseDropped = func() { responseDropped = true }
+		reqOpts.responseDenial = func(terminal *mcpTerminalDecision) {
+			responseBlocked = true
+			w.responseDenial(terminal)
+		}
 		var responseTerminal mcpDeferredTerminal
+		var responseStatus, responseReason string
+		var responseSize int64
+		reqOpts.bufferedResponseOutcome = func(status, reason string, size int64) {
+			responseStatus, responseReason, responseSize = status, reason, size
+		}
 		reqOpts.denialTerminal = &responseTerminal
 		w.opts.denialTerminal = &responseTerminal
 		var inventoryCommits []func()
 		var inventoryReleases []func()
+		var confirmDefinitions func()
+		reqOpts.bufferedDefinitionRecovery = func(confirm func()) { confirmDefinitions = confirm }
 		reqOpts.toolInventoryDelivery = func(commit, release func()) {
 			inventoryCommits = append(inventoryCommits, commit)
 			inventoryReleases = append(inventoryReleases, release)
@@ -2258,10 +2706,10 @@ func RunHTTPListenerProxy(
 			}
 		}()
 		writeOutput := func(output []byte) {
-			withListenerWriteDeadline(w, listenerDownstreamWriteTimeout, func() {
+			withListenerWriteDeadline(w, func() {
 				w.Header().Set("Content-Type", "application/json")
 				if len(output) == 0 {
-					w.WriteHeader(http.StatusAccepted)
+					writeEffectStatus(http.StatusAccepted)
 					return
 				}
 				if commitBeforeWrite {
@@ -2269,14 +2717,35 @@ func RunHTTPListenerProxy(
 						commit()
 					}
 				}
-				n, err := w.Write(output)
-				if err == nil && n == len(output) && !commitBeforeWrite {
-					// net/http buffers small writes. Flush before treating delivery as
-					// successful, so a failed socket write cannot seed client-seen state.
-					if flushErr := http.NewResponseController(w.ResponseWriter).Flush(); flushErr == nil {
-						for _, commit := range inventoryCommits {
-							commit()
-						}
+				if responseStatus != "" {
+					terminalReason = "response_not_delivered"
+				}
+				if !w.claimEffectReply() {
+					return
+				}
+				effect.wrote = true
+				cardAttempted = len(cardDeliveries) != 0 && !responseBlocked
+				if confirmDefinitions != nil && !responseBlocked {
+					confirmDefinitions()
+				}
+				n, err := w.writeBuffered(output)
+				if err != nil || n != len(output) {
+					return
+				}
+				if responseStatus != "" || !commitBeforeWrite || effect.send != nil || cardAttempted || confirmDefinitions != nil {
+					// The known-length body needs no terminal chunk after
+					// this checked flush.
+					if err := http.NewResponseController(w.ResponseWriter).Flush(); err != nil {
+						return
+					}
+				}
+				effect.framed = httpstream.CanObserveFlush(w.ResponseWriter)
+				if responseStatus != "" {
+					terminalStatus, terminalReason, terminalSize = responseStatus, responseReason, responseSize
+				}
+				if !commitBeforeWrite {
+					for _, commit := range inventoryCommits {
+						commit()
 					}
 				}
 			})
@@ -2289,6 +2758,10 @@ func RunHTTPListenerProxy(
 			}
 		}
 		if scanErr != nil {
+			terminalStatus, terminalReason = "error", "upstream_response_validation_failed"
+			if errors.Is(scanErr, transport.ErrIncompleteResponse) {
+				terminalStatus, terminalReason = "incomplete", httpstream.Incomplete
+			}
 			_, _ = fmt.Fprintf(safeLogW, "pipelock: scan error: %v\n", scanErr)
 			w.Header().Set("Content-Type", "application/json")
 			if denialAudit.kind == "" && !mcpDenialWasFinalized(scanErr) {
@@ -2298,12 +2771,51 @@ func RunHTTPListenerProxy(
 			_, _ = w.Write(upstreamErrorResponse(frame.ID, fmt.Errorf("upstream response failed validation")))
 			return
 		}
+		if effect.send != nil && !responseBlocked && responseDropped && buf.Len() == 0 {
+			releaseContract()
+			clearReplySession()
+			err := effect.opts.refuseV3Reply(effect.ctx, effect.replyEvidence)
+			id := ""
+			if err == nil {
+				id = effect.replyEvidence.ActionID
+			}
+			w.recordV3RefusalID(id)
+			logMCPV3Error(safeLogW, err)
+			if err != nil && effect.opts.receiptEffects.gate.RequiresReceipts() {
+				_ = httpstream.Abort(r.Context(), err)
+				return
+			}
+			if !clientState.commitIfActive(func() {
+				if w.claimEffectReply() {
+					w.WriteHeader(http.StatusAccepted)
+				}
+			}) {
+				_ = httpstream.Abort(r.Context(), context.Canceled)
+			}
+			return
+		}
+		if responseBlocked && effect.send != nil {
+			releaseContract()
+			clearReplySession()
+			output := bytes.TrimSpace(buf.Bytes())
+			revocableWriter := &listenerStateMessageWriter{state: clientState, writer: w, opts: reqOpts}
+			var deliveryErr error
+			withListenerWriteDeadline(w, func() {
+				deliveryErr = effect.deliverDeniedReply(revocableWriter, output)
+			})
+			logMCPV3Error(safeLogW, deliveryErr)
+			_ = httpstream.Abort(r.Context(), deliveryErr)
+			return
+		}
+		if !admitReply() {
+			return
+		}
 		if foundInjection {
 			output := bytes.TrimSpace(buf.Bytes())
 			if !clientState.commitIfActive(func() {
 				writeOutput(output)
 			}) {
-				rejectMissingListenerState(frame.ID)
+				rejectMissingListenerState(frame.ID, TrackedRequestOutcome{})
 			}
 			return
 		}
@@ -2329,7 +2841,7 @@ func RunHTTPListenerProxy(
 			return
 		}
 		if !clientState.commitIfActive(commitResponse) {
-			rejectMissingListenerState(frame.ID)
+			rejectMissingListenerState(frame.ID, TrackedRequestOutcome{})
 		}
 	})
 
@@ -2342,12 +2854,8 @@ func RunHTTPListenerProxy(
 	}
 
 	_, _ = fmt.Fprintf(safeLogW, "pipelock: MCP reverse proxy listening on %s\n", ln.Addr())
-	timeout := opts.ListenerShutdownTimeout
-	if timeout <= 0 {
-		timeout = 5 * time.Second
-	}
 	serveErr := httpstream.ServeUntilShutdown(ctx, func() error { return srv.Serve(ln) }, func() error { //nolint:gosec // G118: fresh context preserves the shutdown grace period after cancellation
-		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), timeout)
+		shutdownCtx, shutdownCancel := httpstream.DrainContext(opts.shutdownGrace(), opts.nativeCapacity().Stopped())
 		defer shutdownCancel()
 		return httpstream.DrainServer(shutdownCtx, httpstream.GatedServer{Server: srv, Gate: gate})
 	})
@@ -2357,9 +2865,22 @@ func RunHTTPListenerProxy(
 	return nil
 }
 
-func withListenerWriteDeadline(w http.ResponseWriter, timeout time.Duration, write func()) {
+// A cancelled send must not leave net/http to synthesize an empty success.
+func abortCancelledMCPListenerSend(ctx context.Context, effect *mcpV3NetworkExchange) bool {
+	if effect.send == nil {
+		return false
+	}
+	err := effect.ctx.Err()
+	if err == nil {
+		return false
+	}
+	_ = httpstream.Abort(ctx, err)
+	return true
+}
+
+func withListenerWriteDeadline(w http.ResponseWriter, write func()) {
 	controller := http.NewResponseController(w)
-	if err := controller.SetWriteDeadline(time.Now().Add(timeout)); err == nil {
+	if err := controller.SetWriteDeadline(time.Now().Add(listenerDownstreamWriteTimeout)); err == nil {
 		defer func() { _ = controller.SetWriteDeadline(time.Time{}) }()
 	}
 	write()
@@ -2648,6 +3169,19 @@ func listenerAuthenticationForRequest(r *http.Request, opts MCPProxyOpts, states
 }
 
 func listenerPrincipalForRequest(r *http.Request, opts MCPProxyOpts, states *mcpListenerClientStates) (mcpListenerPrincipal, error) {
+	if opts.ListenerDoor != nil {
+		identity, err := opts.ListenerDoor.Verify(r)
+		if err != nil {
+			return mcpListenerPrincipal{}, err
+		}
+		provider, subject := identity.Partition()
+		principal, err := states.principal("verified-principal-v1:"+provider, subject, 1)
+		if err != nil {
+			return mcpListenerPrincipal{}, err
+		}
+		principal.doorIdentity = &identity
+		return principal, nil
+	}
 	if opts.ListenerPrincipalResolver != nil {
 		principal, err := opts.ListenerPrincipalResolver(r)
 		if err != nil {
@@ -2670,7 +3204,7 @@ func setListenerCORSHeaders(headers http.Header, origin string) {
 	headers.Set("Access-Control-Allow-Origin", origin)
 	headers.Set("Access-Control-Allow-Methods", strings.Join([]string{http.MethodPost, http.MethodGet, http.MethodDelete}, ", "))
 	headers.Set("Access-Control-Allow-Headers", listenerCORSAllowedHeaders)
-	headers.Set("Access-Control-Expose-Headers", strings.Join([]string{"Mcp-Session-Id", "Pipelock-Session-Token", "X-Pipelock-Receipt", blockreason.HeaderReason, blockreason.HeaderVersion, blockreason.HeaderSeverity, blockreason.HeaderRetry, blockreason.HeaderLayer}, ", "))
+	headers.Set("Access-Control-Expose-Headers", strings.Join([]string{"Mcp-Session-Id", "Pipelock-Session-Token", blockreason.HeaderRecordedReceipt, blockreason.HeaderRequestID, blockreason.HeaderOperator, "WWW-Authenticate", blockreason.HeaderReason, blockreason.HeaderVersion, blockreason.HeaderSeverity, blockreason.HeaderRetry, blockreason.HeaderLayer}, ", "))
 	headers.Add("Vary", "Origin")
 	headers.Add("Vary", "Access-Control-Request-Method")
 	headers.Add("Vary", "Access-Control-Request-Headers")
@@ -2820,7 +3354,7 @@ func listenerHasSessionScopedControls(opts MCPProxyOpts) bool {
 	if opts.chainMatcher() != nil || opts.cee() != nil {
 		return true
 	}
-	if opts.Store == nil {
+	if listenerStoreSnapshot(opts.Store) == nil {
 		return false
 	}
 	if airlockCfg := opts.airlockCfg(); airlockCfg != nil && airlockCfg.Enabled {
@@ -2967,6 +3501,14 @@ func validMCPRoutingHeader(values []string) bool {
 	// per-field bound for memory safety without imposing the legacy session-ID
 	// cap on current routing data.
 	return validVisibleSingletonHeader(values, 8192)
+}
+
+// MatchesHTTPRoutingHeaders checks whether present routing headers have valid
+// syntax and agree with the parsed JSON-RPC method and routing name.
+func (frame MCPFrame) MatchesHTTPRoutingHeaders(headers http.Header) bool {
+	return validMCPRoutingHeader(headers.Values(listenerMCPMethod)) &&
+		validMCPRoutingHeader(headers.Values(listenerMCPName)) &&
+		routingHeaderMatchesFrame(headers, frame)
 }
 
 // routingHeaderMatchesFrame reports whether the client's routing headers agree
@@ -3148,7 +3690,7 @@ func a2aHeaderBlockReason(result A2AScanResult) blockreason.Reason {
 			}
 			return blockreason.PatternUnavailable
 		}
-		return mcpURLBlockReason(result.URLFindings[0])
+		return decide.URLBlockReason(result.URLFindings[0])
 	}
 	return blockreason.ParseError
 }
@@ -3222,3 +3764,6 @@ func listenerLoopbackHostAllowed(authority string, addr net.Addr) bool {
 	ip := net.ParseIP(host)
 	return ip != nil && ip.IsLoopback()
 }
+
+// noListenerIntent marks a listener refusal with no admitted call to close.
+func noListenerIntent() TrackedRequestOutcome { return TrackedRequestOutcome{} }

@@ -8,10 +8,13 @@ import (
 	"fmt"
 	"io"
 
+	"github.com/luckyPipewrench/pipelock/internal/ael"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/contract/proxydecision"
 	"github.com/luckyPipewrench/pipelock/internal/envelope"
+	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
+	"github.com/luckyPipewrench/pipelock/internal/recorder"
 )
 
 var ErrReceiptRequired = errors.New("receipt required but not emitted")
@@ -73,6 +76,11 @@ type MCPDecision struct {
 	// the receipt is written. When RequireReceipt is set, every configured
 	// family must confirm this write before the caller can commit its state.
 	Durable bool
+
+	receiptMetrics     *metrics.Metrics
+	outcome            *TrackedRequestOutcome
+	retryV1NotAppended bool
+	denial             *mcpDenialAudit
 }
 
 // EmitMCPDecision emits the receipt and (optionally) injects the
@@ -127,24 +135,35 @@ func EmitMCPGroupDecision(group MCPReceiptGroup, envelopeEmitter *envelope.Emitt
 	if d.RequiredMode {
 		d.RequireReceipt = true
 	}
-	if group.Shards == nil || !d.Receipt.ShardSelected || d.Receipt.ShardIndex < 0 || d.Receipt.ShardIndex >= len(group.V2) {
-		return d.InboundMsg, fmt.Errorf("%w: receipt group shard was not selected at admission", ErrReceiptRequired)
+	v1, v2, err := group.selectedEmitters(d.Receipt)
+	if err != nil {
+		return d.InboundMsg, err
 	}
-	if len(group.V2) != group.Shards.ShardCount() || group.V2[d.Receipt.ShardIndex] == nil {
-		return d.InboundMsg, fmt.Errorf("%w: receipt group shard pair unavailable", ErrReceiptRequired)
+	out, err := emitMCPDecision(v1, v2, envelopeEmitter, d, true)
+	if d.outcome != nil && d.outcome.handle != nil {
+		d.outcome.handle.group = &group
 	}
-	v1, selectErr := group.Shards.SelectedEmitter(d.Receipt)
-	if selectErr != nil {
-		return d.InboundMsg, fmt.Errorf("%w: %w", ErrReceiptRequired, selectErr)
-	}
-	out, err := emitMCPDecision(v1, group.V2[d.Receipt.ShardIndex], envelopeEmitter, d, true)
-	if d.RequiredMode && err != nil && (errors.Is(err, receipt.ErrReceiptPostAdvance) || v1.HealthError() != nil || group.V2[d.Receipt.ShardIndex].HealthError() != nil) {
+	if d.RequiredMode && err != nil && (errors.Is(err, receipt.ErrReceiptPostAdvance) || v1.HealthError() != nil || v2.HealthError() != nil) {
 		group.Shards.MarkUnhealthy(err)
 		if group.OnRequiredFailure != nil {
 			group.OnRequiredFailure(err)
 		}
 	}
 	return out, err
+}
+
+func (group MCPReceiptGroup) selectedEmitters(opts receipt.EmitOpts) (*receipt.Emitter, *proxydecision.Emitter, error) {
+	if group.Shards == nil || !opts.ShardSelected || opts.ShardIndex < 0 || opts.ShardIndex >= len(group.V2) {
+		return nil, nil, fmt.Errorf("%w: receipt group shard was not selected at admission", ErrReceiptRequired)
+	}
+	if len(group.V2) != group.Shards.ShardCount() || group.V2[opts.ShardIndex] == nil {
+		return nil, nil, fmt.Errorf("%w: receipt group shard pair unavailable", ErrReceiptRequired)
+	}
+	v1, selectErr := group.Shards.SelectedEmitter(opts)
+	if selectErr != nil {
+		return nil, nil, fmt.Errorf("%w: %w", ErrReceiptRequired, selectErr)
+	}
+	return v1, group.V2[opts.ShardIndex], nil
 }
 
 func emitMCPDecision(
@@ -193,7 +212,7 @@ func emitMCPDecision(
 	// set a phase (e.g. a deferred-resolution receipt carrying
 	// DecisionPhaseResolution with a final allow verdict) keeps its phase instead
 	// of being overwritten to intent.
-	markIntent := receiptRequired && verdict == config.ActionAllow && d.Receipt.DecisionPhase == ""
+	markIntent := (receiptRequired || d.outcome != nil) && verdict == config.ActionAllow && d.Receipt.DecisionPhase == ""
 	// The intent phase is a property of the decision itself, so mark it before
 	// either emitter is attempted rather than only on the v1 path. This keeps the
 	// v1 and v2 emitters (which both consume d.Receipt) consistent even when v1 is
@@ -202,23 +221,55 @@ func emitMCPDecision(
 		d.Receipt.DecisionPhase = receipt.DecisionPhaseIntent
 	}
 	syncReceipt := durableReceipt || d.Durable
+	d.Receipt.RequireStorage = durableReceipt && d.Receipt.DecisionPhase != receipt.DecisionPhaseOutcome
 	if receiptRequired && d.Receipt.ActionID == "" {
 		err = fmt.Errorf("empty action id: %w", ErrReceiptRequired)
 	} else if receiptEmitter != nil && d.Receipt.ActionID != "" {
-		if syncReceipt {
-			err = receiptEmitter.EmitDurable(d.Receipt)
-		} else {
-			err = receiptEmitter.Emit(d.Receipt)
+		for attempt := 0; ; attempt++ {
+			if syncReceipt {
+				err = receiptEmitter.EmitDurable(d.Receipt)
+			} else {
+				err = receiptEmitter.Emit(d.Receipt)
+			}
+			// A pre-append refusal leaves the v1 chain unchanged. Quarantined
+			// writers and errors after advancement must never be retried.
+			if errors.Is(err, recorder.ErrReservation) || attempt != 0 || !d.retryV1NotAppended || !errors.Is(err, receipt.ErrReceiptNotAppended) {
+				break
+			}
 		}
 		v1Emitted = err == nil
+		// Optional emitters can skip or absorb errors. Only a successful
+		// action receipt write supplies an ID for the terminal block.
+		if v1Emitted && d.denial != nil && verdict == config.ActionBlock {
+			d.denial.recordedID = d.Receipt.ActionID
+			d.denial.policyHash = d.Receipt.PolicyHash
+		}
+		if v1Emitted && d.outcome != nil && d.Receipt.DecisionPhase == receipt.DecisionPhaseIntent {
+			d.outcome.Receipt = d.Receipt
+			d.outcome.handle = &mcpOutcomeHandle{v1: receiptEmitter, v2: v2Emitter, required: d.RequiredMode}
+		}
 		// Optional receipt errors continue to envelope injection; the
 		// RequireReceipt gate below upgrades errors to fail-closed before
 		// envelope mutation.
 	}
+	// Native admission failures precede the v1 write. A compatibility
+	// receipt must not advance after the native writer refuses the decision.
+	// A best-effort decision still forwards when only disk space is missing.
+	if (receiptRequired && errors.Is(err, recorder.ErrReservation)) || errors.Is(err, ael.ErrCapacity) || errors.Is(err, ael.ErrInvalidLease) || errors.Is(err, ael.ErrRecordTooLarge) {
+		return outbound, fmt.Errorf("%w: %w", ErrReceiptRequired, err)
+	}
 	if d.Receipt.ActionID != "" && v2Emitter != nil {
-		if v2Err := emitMCPV2Decision(v2Emitter, d.Receipt, receiptRequired, syncReceipt); v2Err != nil {
+		if v2Err := emitMCPV2Decision(v2Emitter, d.Receipt, receiptRequired, syncReceipt, d.receiptMetrics); v2Err != nil {
 			if err == nil || syncReceipt {
 				err = v2Err
+			}
+			if receiptRequired && v1Emitted && d.Receipt.ReserveResult {
+				// The v1 admission is durable, but nothing can be sent.
+				// Preserve the refusal on that writer before group quarantine.
+				refusal := transportAdmissionResult(d.Receipt, "error", "admission_receipt_failed")
+				if refusalErr := receiptEmitter.EmitDurable(refusal); refusalErr != nil {
+					err = errors.Join(err, refusalErr)
+				}
 			}
 		} else {
 			v2Emitted = true
@@ -266,13 +317,14 @@ func emitMCPDecision(
 // emitMCPV2Decision writes the v2 proxy_decision receipt for opts. durable
 // selects the fsync-confirmed write; required turns an underivable v2 payload
 // into an error instead of a skip.
-func emitMCPV2Decision(v2Emitter *proxydecision.Emitter, opts receipt.EmitOpts, required, durable bool) error {
+func emitMCPV2Decision(v2Emitter *proxydecision.Emitter, opts receipt.EmitOpts, required, durable bool, m *metrics.Metrics) error {
 	if v2Emitter == nil {
 		return nil
 	}
 	v2Decision, ok := mcpV2DecisionFromReceipt(opts)
 	if !ok {
 		if required {
+			m.RecordEmitFailure(receipt.FailReasonRecord)
 			return fmt.Errorf("%w: could not derive v2 decision action_id=%s transport=%s target=%q",
 				errMCPV2ReceiptEmit, opts.ActionID, opts.Transport, opts.Target)
 		}
@@ -285,6 +337,9 @@ func emitMCPV2Decision(v2Emitter *proxydecision.Emitter, opts receipt.EmitOpts, 
 		emitErr = v2Emitter.Emit(v2Decision)
 	}
 	if err := emitErr; err != nil {
+		// Count the attempt before error selection. An optional decision
+		// can return a concurrent v1 error instead of this one.
+		m.RecordEmitFailure(receipt.FailReasonRecord)
 		return fmt.Errorf("%w: %w", errMCPV2ReceiptEmit, err)
 	}
 	return nil
@@ -353,12 +408,12 @@ func emitMCPOutcome(
 	if (receiptEmitter == nil && group == nil) || opts.ActionID == "" {
 		return
 	}
-	opts = mcpOutcomeReceiptOpts(opts, status, bytesTransferred, reason)
+	opts = mcpOutcomeReceiptOpts(opts.NativeTerminal(), status, bytesTransferred, reason)
 	// A blocked outcome closes an intent that required recording wrote
 	// durably, so it is synced too: losing it would leave that allow intent
 	// unmatched for a call that was refused.
 	durable := requireReceipts && opts.Verdict == config.ActionBlock
-	d := MCPDecision{Receipt: opts, Durable: durable, RequireReceipt: requireReceipts && group != nil, RequiredMode: requireReceipts}
+	d := MCPDecision{Receipt: opts, receiptMetrics: receiptLogMetrics(logW), Durable: durable, RequireReceipt: requireReceipts && group != nil, RequiredMode: requireReceipts}
 	var err error
 	if group != nil {
 		_, err = EmitMCPGroupDecision(*group, nil, d)
@@ -366,7 +421,7 @@ func emitMCPOutcome(
 		_, err = EmitMCPDecision(receiptEmitter, v2Emitter, nil, d)
 	}
 	if err != nil {
-		logReceiptEmitFailure(logW, err, requireReceipts, opts.Verdict)
+		logOutcomeReceiptFailure(logW, err, requireReceipts, opts.Verdict)
 	}
 }
 
@@ -389,25 +444,29 @@ func mcpOutcomeReceiptOpts(opts receipt.EmitOpts, status string, bytesTransferre
 	return opts
 }
 
-// A stream can fail before an admitted JSON-RPC request exists. In a group,
-// record that event as a single-phase diagnostic so it cannot appear to close
-// an intent. Preserve the legacy single-chain outcome bytes.
+// A stream can fail without an admitted request. Grouped recorders use a
+// single-phase warning for this diagnostic. Keep the legacy single-chain shape.
 func emitMCPStandaloneStreamReceipt(proxyOpts MCPProxyOpts, logW io.Writer, opts receipt.EmitOpts, status, reason string) {
-	opts = proxyOpts.withReceiptPolicyHash(opts)
 	if proxyOpts.ReceiptGroup == nil {
-		emitMCPOutcomeReceipt(proxyOpts.receiptEmitter(), proxyOpts.v2ReceiptEmitter(), nil, logW, opts, status, -1, reason, proxyOpts.requireReceipts())
+		emitMCPOutcomeReceipt(proxyOpts.receiptEmitter(), proxyOpts.v2ReceiptEmitter(), nil, logW, proxyOpts.withReceiptPolicyHash(opts), status, -1, reason, proxyOpts.legacyReceiptsRequired())
 		return
 	}
+	emitMCPStreamDiagnostic(proxyOpts, logW, opts, status, reason)
+}
+
+// emitMCPStreamDiagnostic records a stream-lifetime warning without opening
+// or settling a request intent.
+func emitMCPStreamDiagnostic(proxyOpts MCPProxyOpts, logW io.Writer, opts receipt.EmitOpts, status, reason string) {
 	if opts.ActionID == "" {
 		return
 	}
-	opts = mcpOutcomeReceiptOpts(opts, status, -1, reason)
+	opts = mcpOutcomeReceiptOpts(proxyOpts.withReceiptPolicyHash(opts).NativeTerminal(), status, -1, reason)
 	opts.DecisionPhase = ""
 	opts.Verdict = config.ActionWarn
 	opts.Layer = mcpOutcomeLayer
-	_, err := EmitMCPGroupDecision(*proxyOpts.ReceiptGroup, nil, MCPDecision{Receipt: opts, RequireReceipt: proxyOpts.requireReceipts(), RequiredMode: proxyOpts.requireReceipts()})
+	_, err := proxyOpts.emitReceiptDecision(MCPDecision{Receipt: opts, RequireReceipt: proxyOpts.legacyReceiptsRequired(), RequiredMode: proxyOpts.legacyReceiptsRequired()})
 	if err != nil {
-		logReceiptEmitFailure(logW, err, proxyOpts.requireReceipts(), opts.Verdict)
+		logReceiptEmitFailure(logW, err, proxyOpts.legacyReceiptsRequired(), opts.Verdict)
 	}
 }
 
@@ -422,6 +481,7 @@ func mcpV2DecisionFromReceipt(opts receipt.EmitOpts) (proxydecision.Decision, bo
 		return proxydecision.Decision{}, false
 	}
 	d := proxydecision.Decision{
+		Storage:    opts.StorageRequest(),
 		ActionType: "mcp_tool_call",
 		Transport:  opts.Transport,
 		Target:     opts.Target,

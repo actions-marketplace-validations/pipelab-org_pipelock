@@ -8,6 +8,8 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -60,6 +62,30 @@ func TestStreamErrors(t *testing.T) {
 	}
 }
 
+type flushFunc func() error
+
+func (f flushFunc) FlushError() error { return f() }
+
+func TestFlushTagsClientFailure(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		err    error
+		client bool
+	}{
+		{"flushed", nil, false},
+		{"client_closed", io.ErrClosedPipe, true},
+		{"write_deadline", os.ErrDeadlineExceeded, true},
+		{"unsupported", http.ErrNotSupported, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			err := Flush(flushFunc(func() error { return tt.err }))
+			if !errors.Is(err, tt.err) || ClientWriteFailed(err) != tt.client {
+				t.Fatalf("flush error = %v, client failure = %t", err, ClientWriteFailed(err))
+			}
+		})
+	}
+}
+
 func TestAbortServerContext(t *testing.T) {
 	for _, server := range []bool{false, true} {
 		ctx := t.Context()
@@ -88,4 +114,54 @@ func TestAbortServerContext(t *testing.T) {
 			}
 		}()
 	}
+}
+
+func TestCanObserveFlushThroughResponseWriters(t *testing.T) {
+	observable := failedFlushWriter{}
+	for _, tc := range []struct {
+		name   string
+		writer any
+		want   bool
+	}{
+		{"no flusher", nil, false},
+		{"plain flusher", httptest.NewRecorder(), false},
+		{"error flusher", observable, true},
+		{"transparent wrapper", flushUnwrapper{observable}, true},
+		{"plain flusher overrides underlying", plainFlushWrapper{flushUnwrapper{observable}}, false},
+		{"observability override", flushObservationOverride{observable}, false},
+		{"flush error wrapper over observable writer", flushErrorWrapper{flushUnwrapper{observable}}, true},
+		{"flush error wrapper over plain flusher", flushErrorWrapper{flushUnwrapper{httptest.NewRecorder()}}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := CanObserveFlush(tc.writer); got != tc.want {
+				t.Fatalf("CanObserveFlush = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+type flushUnwrapper struct {
+	http.ResponseWriter
+}
+
+func (w flushUnwrapper) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+type plainFlushWrapper struct {
+	flushUnwrapper
+}
+
+func (plainFlushWrapper) Flush() {}
+
+type flushObservationOverride struct {
+	failedFlushWriter
+}
+
+func (flushObservationOverride) CanObserveFlush() bool { return false }
+
+type flushErrorWrapper struct {
+	flushUnwrapper
+}
+
+func (w flushErrorWrapper) FlushError() error {
+	return http.NewResponseController(w.ResponseWriter).Flush()
 }
